@@ -12,6 +12,7 @@ import type { BaseConfig, EmbeddingProvider, KnowledgeConfig, SearchMode } from 
 import type { DocumentProcessor, MineruTier } from './processing-types.js'
 
 export interface Config {
+  autoSetupLocalModels?: boolean
   ocrEnabled?: boolean
   deferredPhotoCaptions?: boolean
   deferredPhotoCaptionModel?: string
@@ -117,6 +118,7 @@ export interface Config {
 }
 
 export const Config: Schema<Config> = Schema.object({
+  autoSetupLocalModels: Schema.boolean().default(true),
   ocrEnabled: Schema.boolean().default(true),
   deferredPhotoCaptions: Schema.boolean().default(false),
   deferredPhotoCaptionModel: Schema.string().default(''),

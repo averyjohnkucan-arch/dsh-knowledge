@@ -1,7 +1,9 @@
 """One pinned FP16 export across CPU, Intel NPU/iGPU and optional NVIDIA CUDA."""
 import argparse,json,pathlib,sys,time,numpy as np
 from tokenizers import Tokenizer
-p=argparse.ArgumentParser();p.add_argument('--models',required=True);p.add_argument('--device',default='CPU');p.add_argument('--threads',type=int,default=8);p.add_argument('--calibrate',action='store_true');p.add_argument('--vendor',default='intel');args=p.parse_args()
+p=argparse.ArgumentParser();p.add_argument('--models',required=True);p.add_argument('--device',default='CPU');p.add_argument('--threads',type=int,default=8);p.add_argument('--calibrate',action='store_true');p.add_argument('--vendor',default='intel')
+p.add_argument('--defer-accelerators',action='store_true',help='Qualify accelerators through the idle-device scheduler')
+args=p.parse_args()
 root=pathlib.Path(args.models);tokenizer=Tokenizer.from_file(str(root/'tokenizer.json'));tokenizer.no_padding();tokenizer.no_truncation();sessions={};base=None;core=None
 MODEL_ID='dsh-local/Qwen3-Embedding-0.6B-FP16-Accelerated'
 def intel_engine(device,bucket):
@@ -77,7 +79,7 @@ def encode(texts,device):
 if args.calibrate:
  texts=['The Apollo program landed astronauts on the Moon.','An invoice is required before expense reimbursement.','Ocean temperatures influence weather and climate.','This document describes a telescope and its detector.','The research document describes telescope sensors and astronomy observations. '*12,'A scientific article compares ocean temperature measurements and climate records. '*35]
  reference=[encode([t],'CPU')[0] for t in texts];devices=[]
- for device in ['CPU','NPU','GPU']:
+ for device in (['CPU'] if args.defer_accelerators else ['CPU','NPU','GPU']):
   try:
    times=[];cos=[]
    for text,ref in zip(texts,reference):
@@ -90,6 +92,7 @@ if args.calibrate:
    qualified=min(cos)>=.995 and ranking
    devices.append({'device':device,'name':core.get_property(device,'FULL_DEVICE_NAME') if core is not None else 'CPU','qualified':qualified,'minimumCosine':min(cos),'medianMs':float(np.median(times[1:])),'retrievalSanityPassed':ranking,**({'maxTokens':256} if device=='NPU' else {})})
   except Exception as e:devices.append({'device':device,'qualified':False,'error':str(e)[-1500:]})
+ if args.defer_accelerators:devices.append({'device':'NPU','qualified':False,'deferred':True,'maxTokens':256,'blockedReason':'Waiting for idle NPU qualification'})
  receipt={'schema':1,'format':'canonical-fp16-v1','modelId':MODEL_ID,'devices':devices,'validatedAt':int(time.time()*1000)}
  (root.parent/'ready.json').write_text(json.dumps(receipt));print(json.dumps(receipt),flush=True)
 else:

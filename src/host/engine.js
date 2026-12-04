@@ -91,7 +91,8 @@ export class Engine {
     const detect = new ModelProcess();
     let devices;
     try {
-      devices = await detect.call('devices', [], 12_000);
+      if (this.usesParallel?.()) await this.workers.accelerator.stop('Parallel indexing selected');
+      devices = this.usesParallel?.() ? [] : await detect.call('devices', [], 12_000);
     } catch {
       devices = [];
     } finally {
@@ -158,7 +159,10 @@ export class Engine {
     this.update({ status: 'ready', backend: this.selected, device: label, progress: null });
   }
   async candidates(devices) {
-    const preference = this.store.settings().device;
+    const choice = this.store.settings().device;
+    const preference = choice === 'single' ? 'auto' : choice;
+    // The shared scheduler owns accelerator workers in automatic mode.
+    if (this.usesParallel?.()) return [];
     if (preference === 'cpu') return [];
     const choices = [];
     // CUDA is optional in the Node distribution. Skip a busy discrete GPU.

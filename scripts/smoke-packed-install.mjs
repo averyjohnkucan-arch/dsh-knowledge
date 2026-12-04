@@ -130,16 +130,14 @@ async function main() {
     ...process.env,
     DSH_HOME: home,
     DSH_TELEMETRY_DISABLED: '1',
+    DSH_KNOWLEDGE_AUTO_SETUP: '0',
     NO_COLOR: '1',
     PATH: process.env.PATH ?? process.env.Path ?? '',
   }
   let child
   let output = ''
   try {
-    // Let the official CLI create the built-in profile manifest and bundle
-    // stack first. We then extend its own workspace file with this plugin's
-    // native build approvals — writing a workspace one directory above the
-    // profile would not affect the pnpm command whose cwd is profiles/web.
+    // Use the stock profile and the same per-command settings as the release installer.
     run(dsh, [...dshPrefix, '--profile', 'web', '--dump-config'], { env })
     // The legacy public CLI checks for HMR before its dynamic fallback has
     // finished loading. Newer hosts own a different HMR configuration.
@@ -153,21 +151,6 @@ async function main() {
         '',
       ].join('\n'))
     }
-    await writeFile(join(profiles, 'web', 'pnpm-workspace.yaml'), [
-      'packages:',
-      '  - .',
-      '',
-      'nodeLinker: hoisted',
-      'autoInstallPeers: false',
-      '',
-      'allowBuilds:',
-      '  esbuild: true',
-      '  onnxruntime-node: true',
-      '  protobufjs: true',
-      '  sharp: true',
-      '  tesseract.js: false',
-      '',
-    ].join('\n'))
     const [npmCommand, npmArgs] = npmInvocation([
       'pack', '--json', '--ignore-scripts', '--pack-destination', packDir, '--cache', join(root, 'npm-cache'),
     ])
@@ -176,7 +159,7 @@ async function main() {
     if (packed?.filename === undefined) throw new Error('npm pack did not return a tarball filename')
     const tarball = resolve(packDir, packed.filename)
     run(dsh, [...dshPrefix, 'plugin', '--profile', 'web', 'add', tarball], {
-      env,
+      env: {...env, pnpm_config_ignore_scripts:'true', npm_config_ignore_scripts:'true'},
       stdio: 'inherit',
       timeout: 10 * 60_000,
     })

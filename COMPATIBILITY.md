@@ -1,6 +1,6 @@
-# DeepSeek Harness RC4
+# DeepSeek Harness compatibility
 
-This build targets DSH 0.2.2-rc.4 and Node.js 24.9 or newer. The following notes describe validation of the previous release.
+Knowledge 1.4.0 declares DSH 0.2.2-rc.4, 0.2.2-rc.5 and 0.2.3-alpha.3. RC5 uses Cordis 4.1 and the alpha uses Cordis 4.2 alpha. Both use the published plugin bundle. Use Node.js 24.22.3 for a shared Linux x64 baseline. [Restore and test matrix](docs/restore-and-handoff.md)
 
 # DSH compatibility — 0.5.27
 

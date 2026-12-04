@@ -16,3 +16,20 @@ jobs:
       - run: pnpm exec tsc --noEmit
       - run: pnpm exec vitest run --maxWorkers=4
       - run: node build.mjs
+      - run: node scripts/verify-release.mjs && node scripts/verify-package.mjs
+  harness:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['0.2.2-rc.5', '0.2.3-alpha.3']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+      - uses: pnpm/action-setup@v4
+      - run: npm install --prefix "$RUNNER_TEMP/harness" --no-audit --no-fund --ignore-scripts "@deepseek-ai/dsh@$HARNESS_VERSION"
+        env:
+          HARNESS_VERSION: ${{ matrix.version }}
+      - run: DSH_CMD="$RUNNER_TEMP/harness/node_modules/.bin/dsh" node scripts/smoke-packed-install.mjs

@@ -26,7 +26,7 @@ export function DocumentSetupSection({ api, id, t, configured, onReady }: {
         setState(next); setError('')
         if (next.status === 'running') changed.current = true
         if (next.status === 'ready' && changed.current) { changed.current = false; callback.current() }
-        if (next.status === 'running') timer = setTimeout(() => void poll(), 1200)
+        if (next.status === 'running' || next.parallel?.status === 'preparing') timer = setTimeout(() => void poll(), 1200)
       } catch (e) {
         if (live) { setError(e instanceof Error ? e.message : String(e)); timer = setTimeout(() => void poll(), 4000) }
       }
@@ -52,5 +52,8 @@ export function DocumentSetupSection({ api, id, t, configured, onReady }: {
       {state.progress && <progress aria-label={t('documentSetupRunning')} style={{display:'block'}} value={state.progress.received} max={state.progress.total} />}
     </div>}
     {(error || state?.error) && <p role="alert" style={{color:C.danger}}>{error || state?.error}</p>}
+    {state?.status === 'ready' && state.parallel && state.parallel.status !== 'waiting' &&
+      <p role="status" style={style.hint}>{t(state.parallel.status === 'ready' ? 'parallelIndexReady'
+        : state.parallel.status === 'preparing' ? 'parallelIndexPreparing' : 'parallelIndexFallback')}</p>}
   </section>
 }

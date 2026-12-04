@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Install the released Knowledge package in a DSH profile and check its sidebar registration."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+
+
+VERSION = '1.4.0'
+NAME = 'dsh-knowledge'
+ARCHIVE = f'{NAME}-{VERSION}.tgz'
+RELEASE = f'https://github.com/averyjohnkucan-arch/dsh-knowledge/releases/download/v{VERSION}'
+
+
+def digest(path):
+    checksum = hashlib.sha256()
+    with path.open('rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            checksum.update(block)
+    return checksum.hexdigest()
+
+
+def package_file(local, expected, cache):
+    if expected is None:
+        adjacent = local.with_suffix('.tgz.sha256') if local else cache / (ARCHIVE + '.sha256')
+        if adjacent.is_file():
+            receipt = adjacent.read_text().split()
+        else:
+            with urllib.request.urlopen(f'{RELEASE}/{ARCHIVE}.sha256', timeout=60) as response:
+                receipt = response.read(2048).decode('ascii').split()
+        if len(receipt) != 2 or receipt[1].lstrip('*') != ARCHIVE:
+            raise ValueError('Invalid release checksum file.')
+        expected = receipt[0]
+    if not re.fullmatch(r'[0-9a-fA-F]{64}', expected):
+        raise ValueError('Expected a SHA-256 checksum.')
+    expected = expected.lower()
+    cache.mkdir(parents=True, exist_ok=True)
+    target = cache / ARCHIVE
+    if target.is_file() and digest(target) == expected:
+        return target
+    with tempfile.NamedTemporaryFile(dir=cache, delete=False) as dest:
+        stage = Path(dest.name)
+        try:
+            source = local.open('rb') if local else urllib.request.urlopen(f'{RELEASE}/{ARCHIVE}', timeout=120)
+            with source:
+                shutil.copyfileobj(source, dest)
+            dest.flush()
+            if digest(stage) != expected:
+                raise ValueError('Knowledge package failed its release checksum.')
+        except BaseException:
+            dest.close()
+            stage.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(stage, target)
+    finally:
+        stage.unlink(missing_ok=True)
+    (cache / (ARCHIVE + '.sha256')).write_text(f'{expected}  {ARCHIVE}\n')
+    return target
+
+
+def check(profile):
+    home = Path(os.environ.get('DSH_HOME') or (Path.home() / '.dsh'))
+    directory = home / 'profiles' / profile
+    if not (directory / 'package.json').is_file():
+        raise ValueError(f'The {profile} profile has not been created.')
+    manifest = json.loads((directory / 'package.json').read_text())
+    plugin = directory / 'node_modules' / NAME / 'package.json'
+    if not plugin.is_file() or NAME not in manifest.get('dsh', {}).get('profile', {}).get('bundles', []):
+        raise ValueError(f'Knowledge is not installed and enabled in {profile}.')
+    version = json.loads(plugin.read_text()).get('version')
+    if version != VERSION:
+        raise ValueError(f'{profile} has Knowledge {version}. Run this installer to install {VERSION}.')
+    print(f'Knowledge {version} is installed and selected in the {profile} profile.')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--profile', default='web')
+    parser.add_argument('--check', action='store_true', help='report the selected package without changing the profile')
+    parser.add_argument('--archive', type=Path, help='use an already downloaded release tarball')
+    parser.add_argument('--sha256', help='use the published release digest directly')
+    parser.add_argument('--restart-service', metavar='UNIT', help='restart a running Linux DSH user service after installation')
+    args = parser.parse_args()
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', args.profile):
+        parser.error('invalid DSH profile name')
+    if args.check:
+        check(args.profile)
+        return
+    dsh = os.environ.get('DSH_CMD') or shutil.which('dsh')
+    if not dsh:
+        raise ValueError('Install DeepSeek Harness first so its dsh command is available.')
+    cache = Path(os.environ.get('XDG_DATA_HOME') or (Path.home() / '.local/share')) / 'dsh-knowledge-installer'
+    package = package_file(args.archive, args.sha256, cache)
+    # The published tarball carries its built JS and native CPU ONNX binaries.
+    # Scope this to the add command; model setup manages its own accelerator runtimes.
+    env = dict(os.environ, pnpm_config_ignore_scripts='true', npm_config_ignore_scripts='true')
+    subprocess.run([dsh, 'plugin', '--profile', args.profile, 'add', str(package)], env=env, check=True)
+    check(args.profile)
+    if args.restart_service:
+        subprocess.run(['systemctl', '--user', 'restart', '--', args.restart_service], check=True)
+        print('DSH restarted. Refresh its browser tab to open Knowledge.')
+    else:
+        print('Start DSH, or restart its existing web process and refresh the tab. Model setup starts on activation.')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        sys.exit(str(error))

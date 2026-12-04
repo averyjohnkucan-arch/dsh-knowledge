@@ -51,18 +51,18 @@ export function validateReleaseMetadata({ pkg, manifest, changelog, releaseNotes
   // user-facing, so they are checked here rather than left to whoever notices.
   for (const [label, text] of [['README.md', readme], ['README.en.md', readmeEn]]) {
     if (typeof text !== 'string') continue
-    const installLines = [...text.matchAll(/dsh-knowledge-(\d+\.\d+\.\d+)\.tgz/g)].map(match => match[1])
+    const installLines = [...text.matchAll(/dsh-knowledge-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\.tgz/g)].map(match => match[1])
     for (const found of installLines) {
       if (found !== version) errors.push(`${label} install example names dsh-knowledge-${found}.tgz, expected ${version}`)
     }
     if (installLines.length === 0) errors.push(`${label} has no dsh-knowledge-<version>.tgz install example`)
-    const highlight = text.match(/^##[ \t]+v(\d+\.\d+\.\d+)[ \t]+(?:更新重点|highlights)/m)?.[1]
+    const highlight = text.match(/^##[ \t]+v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)[ \t]+(?:更新重点|highlights)/m)?.[1]
     if (highlight !== undefined && highlight !== version) {
       errors.push(`${label} highlights section is v${highlight}, expected v${version}`)
     }
   }
   if (typeof issueTemplate === 'string') {
-    const placeholder = issueTemplate.match(/placeholder:[ \t]*["']?(\d+\.\d+\.\d+)/)?.[1]
+    const placeholder = issueTemplate.match(/placeholder:[ \t]*["']?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/)?.[1]
     if (placeholder !== undefined && placeholder !== version) {
       errors.push(`bug report template placeholder is ${placeholder}, expected ${version}`)
     }

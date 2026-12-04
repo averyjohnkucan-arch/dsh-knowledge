@@ -10,6 +10,7 @@ import type { ConfigOverrides } from './domain.js';
 import type { BaseConfig, EmbeddingProvider, KnowledgeConfig, SearchMode } from './types.js';
 import type { DocumentProcessor, MineruTier } from './processing-types.js';
 export interface Config {
+    autoSetupLocalModels?: boolean;
     ocrEnabled?: boolean;
     deferredPhotoCaptions?: boolean;
     deferredPhotoCaptionModel?: string;

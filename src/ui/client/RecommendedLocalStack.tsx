@@ -23,17 +23,21 @@ export function RecommendedLocalStack({ api }: { api: KnowledgeApi }) {
     return () => { live = false }
   }, [api])
   useEffect(() => {
-    if (state?.setup.status !== 'running') return
+    if (state?.setup.status !== 'running' && state?.parallel?.status !== 'preparing' && state?.automatic?.status !== 'running') return
     let live = true
     const timer = setInterval(() => {
-      void api.localSetup().then(value => {
+      void api.localSetup().then(async value => {
         if (!live) return
+        if (state.setup.status === 'running' && value.setup.status === 'ready') {
+          const config = await api.getConfig()
+          if (!live) return
+          setActive(config.embeddingModel === RECOMMENDED_LOCAL.embeddingModel)
+        }
         setState(value)
-        if (value.setup.status === 'ready') setActive(true)
       }).catch(e => { if (live) setError(String(e)) })
     }, 900)
     return () => { live = false; clearInterval(timer) }
-  }, [api, state?.setup.status])
+  }, [api, state?.setup.status, state?.parallel?.status, state?.automatic?.status])
 
   async function update(patch?: Partial<SearchPreferences>) {
     setBusy(true); setError('')
@@ -50,7 +54,13 @@ export function RecommendedLocalStack({ api }: { api: KnowledgeApi }) {
   return <section style={{ ...style.card, marginBottom: 16 }} aria-label="Knowledge setup">
     <h3 style={{ margin: '0 0 8px', fontSize: 15 }}>Local search</h3>
     <p style={style.hint}>Qwen3 Embedding 0.6B and Qwen3 Reranker 0.6B</p>
-    {ready ? <p role="status">Ready · {state?.setup.device}</p>
+    {state?.automatic?.status === 'running' && state.automatic.step === 'ocr' &&
+      <p role="status">Setting up OvisOCR2 for scanned documents…</p>}
+    {state?.automatic?.status === 'error' && state.automatic.step === 'ocr' &&
+      <div role="alert" style={style.hint}>{state.automatic.error}{' '}
+        <button type="button" style={style.button} disabled={busy} onClick={() => void update()}>Retry model setup</button>
+      </div>}
+    {ready ? <p role="status">Ready · {state?.parallel?.status === 'ready' ? 'Parallel indexing' : state?.setup.device}</p>
       : <button style={style.button} disabled={busy || running || !state} onClick={() => void update()}>
         {running ? 'Setting up…' : state?.setup.status === 'error' ? 'Retry setup' : 'Set up local search'}
       </button>}
@@ -72,9 +82,17 @@ export function RecommendedLocalStack({ api }: { api: KnowledgeApi }) {
         <fieldset disabled={busy} style={{border:0, padding:'10px 0'}}>
           <label style={style.field}><span style={style.label}>Embedding device</span>
             <select style={style.input} value={settings.device} onChange={e => void update({ device:e.target.value as SearchPreferences['device'] })}>
-              {Object.entries({auto:'Automatic',cpu:'CPU',npu:'NPU',igpu:'Integrated GPU',gpu:'GPU'}).map(([id,label]) => <option key={id} value={id}>{label}</option>)}
+              <option value="auto">{state?.parallelSupported ? 'Automatic · parallel on available devices' : 'Automatic'}</option>
+              {(state?.parallelSupported || settings.device === 'single') && <option value="single">Automatic · one device</option>}
+              {Object.entries({cpu:'CPU',npu:'NPU',igpu:'Integrated GPU',gpu:'GPU'}).map(([id,label]) => <option key={id} value={id}>{label}</option>)}
             </select>
           </label>
+          {state?.parallel && <div role="status" style={style.hint}>
+            {state.parallel.status === 'error' ? <>CPU fallback · {state.parallel.message}{' '}
+              <button type="button" style={style.button} onClick={() => void update({device:'auto'})}>Retry parallel indexing</button></>
+              : state.parallel.status === 'preparing' ? 'Preparing parallel indexing…'
+              : 'Indexing shares passages across the CPU and qualified idle accelerators. Foreground inference takes priority.'}
+          </div>}
           <label style={style.field}><span style={style.label}>Index documents</span>
             <select style={style.input} value={settings.schedule} onChange={e => void update({ schedule:e.target.value as SearchPreferences['schedule'] })}>
               {Object.entries({background:'When chat is idle',always:'Any time',window:'During a time window',paused:'Paused'}).map(([id,label]) => <option key={id} value={id}>{label}</option>)}

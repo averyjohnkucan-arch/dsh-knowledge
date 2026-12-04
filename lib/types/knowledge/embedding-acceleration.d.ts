@@ -3,6 +3,7 @@ export declare const FP16_EMBEDDING_MODEL = "dsh-local/Qwen3-Embedding-0.6B-FP16
 export declare const OPENVINO_EMBEDDING_MODEL = "OpenVINO/Qwen3-Embedding-0.6B-int8-ov";
 interface Device {
     maxTokens?: number;
+    deferred?: boolean;
     device: string;
     name?: string;
     qualified: boolean;
@@ -22,6 +23,9 @@ export declare class EmbeddingAcceleration {
     constructor(fp16?: boolean);
     private registerDevices;
     private activeIndexBatches;
+    private monitorNpu;
+    private npuIdle;
+    idleUnloadSeconds: number;
     private indexCpuAvailable;
     setIndexCpuAvailability(available: () => boolean): void;
     private cache;
@@ -68,11 +72,14 @@ export declare class EmbeddingAcceleration {
     runtimeDevices(): PipelineDeviceState[];
     status(): Promise<EmbeddingAccelerationStatus>;
     private command;
-    prepare(): Promise<EmbeddingAccelerationStatus>;
+    prepare(verifiedWeights?: string): Promise<EmbeddingAccelerationStatus>;
+    prepareForIndexing(weights: string): Promise<void>;
+    cpuReference(text: string): Promise<number[]>;
+    private startMonitor;
     private run;
     warm(): Promise<void>;
     yieldMainGpu(): Promise<void>;
-    embed(texts: readonly string[], purpose?: 'query' | 'index'): Promise<number[][]>;
+    embed(texts: readonly string[], purpose?: 'query' | 'index', signal?: AbortSignal): Promise<number[][]>;
     private revalidateNpu;
     private stopGpu;
     enterForeground(yieldIgpu?: boolean): Promise<() => void>;

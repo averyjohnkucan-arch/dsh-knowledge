@@ -21,6 +21,12 @@
 
 ---
 
+## 1.4.0 — 并行向量化
+
+在新安装且尚未配置的 DSH 中启用插件后，插件会自动下载并校验 Qwen3 向量模型和重排模型，在 Linux x64 上还会安装并验证 OvisOCR2。可在 **Settings → Local Models** 查看进度。[全新安装、备份和维护交接](docs/restore-and-handoff.md)
+
+在 Linux 和 Windows x64 上，一键设置默认选择自动并行模式。CPU、NVIDIA GPU、Intel 核显和 NPU 可以同时处理不同的文本片段。加速设备空闲并通过与 CPU 向量的一致性校验后才参与索引。前台推理请求 GPU 时，后台工作进程会释放显存。在知识库中展开 **Device scheduling** 可查看各设备的任务数。也可以在 **Local Models → Hardware and scheduling** 中选择单个设备。
+
 ## v1.3.2 — 选择 Harness 模型
 
 在知识库设置中，可从下拉框选择已注册的 Harness 模型，用于空闲时或导入 PDF 时生成图片描述。仅支持文本的模型会显示为不可选。PDF 识别、Markdown 和向量检索均可独立运行。
@@ -93,8 +99,8 @@ dsh plugin --profile <name> add dsh-knowledge
 <summary>其他安装方式</summary>
 
 ```bash
-# GitHub Release 或 npm pack 生成的 tarball
-dsh plugin --profile <name> add ./dsh-knowledge-0.5.17.tgz
+# npm pack 生成的本地安装包
+dsh plugin --profile <name> add ./dsh-knowledge-1.4.0.tgz
 
 # 本地源码目录，需要先完成构建
 dsh plugin --profile <name> add file:/path/to/dsh-knowledge

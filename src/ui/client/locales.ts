@@ -7,6 +7,7 @@
 export type KnowledgeKey =
   | 'cleanUninstall' | 'cleanUninstallScope' | 'cleanUninstallConfirm' | 'cleanUninstallBusy'
   | 'documentSetupTitle' | 'documentSetupHint' | 'documentSetupStart' | 'documentSetupReady' | 'documentSetupPlatform' | 'documentSetupRetry' | 'documentSetupRunning'
+  | 'parallelIndexReady' | 'parallelIndexPreparing' | 'parallelIndexFallback'
   | 'importKnowledgeBase' | 'exportKnowledgeBase'
   | 'mineruLocalOption' | 'mineruLocalDesc' | 'mineruLocalUrl' | 'mineruLocalKey'
   | 'mineruTier' | 'mineruFlash' | 'mineruBasic' | 'mineruStandard' | 'mineruAdvanced'
@@ -394,10 +395,13 @@ export const zh: Record<KnowledgeKey, string> = {
   cleanUninstallConfirm: '删除所有本地知识库并卸载',
   cleanUninstallBusy: '正在卸载知识库插件…',
   documentSetupTitle: '本地 PDF 识别与检索',
-  documentSetupHint: '为此知识库安装 OvisOCR2、Qwen3 嵌入与重排模型。导入的 PDF 将保存为 Markdown，并分块建立检索索引。精简版约需 3.4 GB，NVIDIA BF16 版约需 12.5 GB，另需临时空间。',
+  documentSetupHint: '安装 OvisOCR2、Qwen3 嵌入和重排模型，将 PDF 保存为 Markdown 并建立索引。模型约需 3.4 GB（精简版）或 12.5 GB（NVIDIA BF16）。自动并行索引还需要专用运行库和临时空间。',
   documentSetupStart: '设置 PDF 识别与本地检索', documentSetupReady: '可以导入 PDF',
   documentSetupPlatform: '本地 OvisOCR2 目前支持 Linux x86-64。', documentSetupRetry: '重试 PDF 识别与检索设置',
   documentSetupRunning: '正在设置本地模型…',
+  parallelIndexReady: '并行向量化已就绪。CPU 和通过验证的空闲加速器会分担文本块。',
+  parallelIndexPreparing: '正在准备并行向量化…',
+  parallelIndexFallback: '正在使用 CPU 向量化。可在“本地模型 → 硬件和调度”中重试并行设置。',
   importKnowledgeBase:'导入知识库', exportKnowledgeBase:'导出知识库',
   mineruLocalOption: 'MinerU（本地 / 自部署 V1）',
   mineruLocalDesc: '文件只发送到此自部署地址。服务需独立安装；此插件不下载模型，也不会自动转到云端。由 MinerU 提供解析。',
@@ -807,10 +811,13 @@ export const en: Record<KnowledgeKey, string> = {
   cleanUninstallConfirm: 'Delete all local KBs and uninstall',
   cleanUninstallBusy: 'Uninstalling Knowledge…',
   documentSetupTitle: 'Local PDF OCR and search',
-  documentSetupHint: 'Install OvisOCR2, Qwen3 Embedding and Qwen3 Reranker for this base. PDFs are saved as Markdown, chunked and indexed. Allow about 3.4 GB for compact setup or 12.5 GB for NVIDIA BF16, plus temporary space.',
+  documentSetupHint: 'Install OvisOCR2, Qwen3 Embedding and Qwen3 Reranker to index PDFs as Markdown. Allow about 3.4 GB for compact models or 12.5 GB for NVIDIA BF16, plus space for the parallel indexing runtime and temporary files.',
   documentSetupStart: 'Set up PDF OCR and local search', documentSetupReady: 'Ready to import PDFs',
   documentSetupPlatform: 'Local OvisOCR2 currently supports Linux x86-64.', documentSetupRetry: 'Retry PDF OCR and search setup',
   documentSetupRunning: 'Setting up local models…',
+  parallelIndexReady: 'Parallel indexing is ready. The CPU and qualified idle accelerators share the chunks.',
+  parallelIndexPreparing: 'Preparing parallel indexing…',
+  parallelIndexFallback: 'Indexing uses the CPU. Retry parallel setup under Local Models → Hardware and scheduling.',
   importKnowledgeBase:'Import knowledge base', exportKnowledgeBase:'Export knowledge base',
   mineruLocalOption: 'MinerU (local / self-hosted V1)',
   mineruLocalDesc: 'Files are sent only to this self-hosted address. Install the service separately; this plugin does not download models or switch to cloud automatically. Parsing powered by MinerU.',

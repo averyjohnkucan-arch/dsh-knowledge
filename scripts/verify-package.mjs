@@ -7,6 +7,9 @@ import { basename, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const REQUIRED_FILES = [
+  'scripts/dsh-install-knowledge',
+  'docs/restore-and-handoff.md',
+  'src/host/parallel-index.js',
   'src/host/ocr.js',
   'docs/active-directory.md',
   'docs/releases/v1.3.0.md',

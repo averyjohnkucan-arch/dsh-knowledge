@@ -1,7 +1,7 @@
 import type { PipelineDeviceState } from './import-stages.js'
 import { embeddingCpuLaneLimit } from './structure-cpu-budget.js'
 import { knowledgeGpuAdmission } from './background-gpu.js'
-import { registerBackgroundDevices, IntelEmbeddingAvailability, nvidiaEmbeddingAvailability } from './embedding-device-availability.js'
+import { registerBackgroundDevices, backgroundDevicePids, IntelEmbeddingAvailability, linuxNpuAvailable, nvidiaEmbeddingAvailability } from './embedding-device-availability.js'
 import { EmbeddingBatcher, EmbeddingQueueTimeout } from './embedding-batcher.js'
 import { availableParallelism, freemem } from 'node:os'
 import { resolveEmbeddingCpuTuning } from './embedding-tuning.js'
@@ -16,7 +16,7 @@ import { StructureProcess } from './structure-process.js'
 import { desktopIdle } from './resource-policy.js'
 export const FP16_EMBEDDING_MODEL = 'dsh-local/Qwen3-Embedding-0.6B-FP16-Accelerated'
 export const OPENVINO_EMBEDDING_MODEL = 'OpenVINO/Qwen3-Embedding-0.6B-int8-ov'
-interface Device { maxTokens?: number; device: string; name?: string; qualified: boolean; medianMs?: number; minimumCosine?: number; error?: string; blockedReason?: string }
+interface Device { maxTokens?: number; deferred?: boolean; device: string; name?: string; qualified: boolean; medianMs?: number; minimumCosine?: number; error?: string; blockedReason?: string }
 interface Lane { cpuThreads?: number; extraWorkers?: StructureProcess[]; qualified?: boolean; device: string; worker: StructureProcess; pending: number; enabled: boolean; tail: Promise<unknown>; current?: Promise<unknown>; milliseconds: number; batcher?: EmbeddingBatcher; jobs?: Set<Promise<unknown>> }
 export interface EmbeddingAccelerationStatus { status: 'not_installed'|'installing'|'ready'|'error'; message: string; devices: Device[] }
 const script = (name: string) => fileURLToPath(new URL(`../../scripts/${name}`, import.meta.url))
@@ -27,6 +27,9 @@ export class EmbeddingAcceleration {
   constructor(private readonly fp16 = false) { this.registerDevices() }
   private registerDevices(): void { this.unregisterDevices ??= registerBackgroundDevices(() => this.lanes.flatMap(lane => [lane.worker.pid, ...(lane.extraWorkers ?? []).map(worker => worker.pid)])) }
   private activeIndexBatches = 0
+  private monitorNpu = false
+  private npuIdle = false
+  idleUnloadSeconds = 120
   private indexCpuAvailable: () => boolean = () => true
   setIndexCpuAvailability(available: () => boolean): void { this.indexCpuAvailable = available }
   private cache = ''; private lanes: Lane[] = []; private ready?: EmbeddingAccelerationStatus; private setup?: Promise<void>; private setupChild?: ChildProcess
@@ -100,12 +103,18 @@ export class EmbeddingAcceleration {
       if(this.ready)return this.ready
       if(this.stopped||root!==this.root())return {status:'not_installed',message:'Embedding configuration changed',devices:[]}
       this.lanes=receipt.devices.filter(d=>d.qualified&&['CPU','NPU'].includes(d.device)).flatMap(d=>Array.from({length:d.device==='CPU'?this.cpuInstances:1},()=>this.lane(d.device,d.medianMs??150)))
+      if (receipt.devices.some(d => d.device === 'NPU' && d.deferred && !d.qualified)) {
+        const pending = this.lane('NPU',150)
+        pending.enabled = false; pending.qualified = false
+        this.lanes.push(pending)
+      }
       if (this.foreground) { for (const lane of [...this.lanes.filter(lane => lane.device === 'CPU').slice(1), ...this.lanes.filter(lane => lane.device === 'NPU')]) { lane.enabled=false;lane.batcher?.pause() } }
       this.ready={status:'ready',message:this.fp16 ? 'One FP16 vector space across CPU, NPU, Intel iGPU and optional NVIDIA CUDA. GPU workers yield for foreground inference.' : 'OpenVINO CPU/NPU model; separate vector space from the ONNX model. GPU workers require verified idle state and matching vectors.',devices:receipt.devices}
       return this.ready
     } catch {return {status:'not_installed',message:'Download and validate the separate OpenVINO embedding model to enable NPU execution.',devices:[]}}
   }
   private async command(args: string[], command = this.python(), env = this.environment()): Promise<void> {
+    if (this.stopped) throw new Error('Embedding workers are stopped')
     await new Promise<void>((resolve,reject)=>{
       const child=spawn(command,args,{env,stdio:['ignore','pipe','pipe'],windowsHide:true,detached:process.platform!=='win32'});this.setupChild=child;let log='';const timer=setTimeout(()=>stopOwnedProcess(child),7_200_000);timer.unref?.()
       child.stdout.on('data',data=>{log=(log+String(data)).slice(-2000)})
@@ -113,16 +122,42 @@ export class EmbeddingAcceleration {
       child.once('error',error=>{clearTimeout(timer);reject(error)});child.once('close',code=>{clearTimeout(timer);this.setupChild=undefined;code===0?resolve():reject(Error(log||'Embedding setup failed'))})
     })
   }
-  async prepare(): Promise<EmbeddingAccelerationStatus> {
+  async prepare(verifiedWeights?: string): Promise<EmbeddingAccelerationStatus> {
     if(this.setup)return this.ready!
     this.ready={status:'installing',message:'Installing private runtime, pinned weights, and CPU/NPU validation. No global packages are changed.',devices:[]}
     this.setup=(async()=>{
       const python=await ensurePrivatePython(this.runtime(),(command,args,env)=>this.command(args,command,env))
-      await this.command([script(this.fp16 ? 'setup-embedding-fp16.py' : 'setup-embedding-accelerators.py'),this.cache],python)
-      await this.command([script(this.fp16 ? 'embedding-fp16-worker.py' : 'embedding-accelerator-worker.py'),'--models',this.models(),'--calibrate','--threads',String(this.threads)])
+      await this.command([script(this.fp16 ? 'setup-embedding-fp16.py' : 'setup-embedding-accelerators.py'),this.cache,
+        ...(this.fp16 && verifiedWeights ? [verifiedWeights] : [])],python)
+      await this.command([script(this.fp16 ? 'embedding-fp16-worker.py' : 'embedding-accelerator-worker.py'),'--models',this.models(),'--calibrate','--threads',String(this.threads),
+        ...(this.fp16 && verifiedWeights ? ['--defer-accelerators'] : [])])
       this.release();this.gpuTried.clear();this.ready=undefined;await this.status()
     })().catch(error=>{this.ready={status:'error',message:String(error),devices:[]}}).finally(()=>{this.setup=undefined})
     return this.ready
+  }
+  async prepareForIndexing(weights: string): Promise<void> {
+    this.monitorNpu = true
+    if ((await this.status()).status === 'ready') return
+    if (this.stopped) throw new Error('Embedding workers are stopped')
+    await this.prepare(weights)
+    await this.setup
+    const result = await this.status()
+    if (result.status !== 'ready') throw new Error(result.message)
+  }
+  async cpuReference(text: string): Promise<number[]> {
+    if ((await this.status()).status !== 'ready') throw new Error('Embedding workers are unavailable')
+    const cpu = this.lanes.find(lane => lane.device === 'CPU' && lane.enabled)
+    if (!cpu) throw new Error('CPU reference worker is unavailable')
+    this.lastIndexUse = Date.now()
+    this.startMonitor()
+    return this.run(cpu, text, 'query')
+  }
+  private startMonitor(): void {
+    this.used = true
+    if (!this.timer) {
+      this.timer = setInterval(() => { void this.updateGpus() }, 1000)
+      this.timer.unref?.()
+    }
   }
   private async run(lane:Lane,text:string,purpose: 'query'|'index' = 'index'):Promise<number[]> {
     lane.pending++
@@ -153,7 +188,7 @@ export class EmbeddingAcceleration {
     this.warming=(async()=>{
       if((await this.status()).status!=='ready')throw Error('Embedding model is not installed and validated')
       const text='A telescope collects light from distant stars and records scientific observations. '.repeat(10)
-      await Promise.all(this.lanes.filter(l=>l.enabled&&!l.device.startsWith('GPU')).map(async lane=>{
+      await Promise.all(this.lanes.filter(l=>l.enabled&&!l.device.startsWith('GPU') && (l.device !== 'NPU' || !this.monitorNpu || this.npuIdle)).map(async lane=>{
         try {await this.run(lane,text);await this.run(lane,text)}
         catch(error){if(lane.device==='CPU')throw error;lane.enabled=false;lane.qualified=false;lane.batcher?.pause();lane.worker.dispose();this.gpuRetryAt.set(lane.device,Date.now()+60_000);const state=this.ready?.devices.find(d=>d.device===lane.device);if(state){state.qualified=false;state.error=`Device warmup failed; CPU fallback active: ${String(error).slice(-1500)}`}}
       }))
@@ -164,10 +199,10 @@ export class EmbeddingAcceleration {
   async yieldMainGpu(): Promise<void> {
     await Promise.all(this.lanes.filter(lane => lane.device === 'GPU:main').map(lane => this.stopGpu(lane)))
   }
-  async embed(texts:readonly string[], purpose: 'query'|'index' = 'index'):Promise<number[][]> {
+  async embed(texts:readonly string[], purpose: 'query'|'index' = 'index', signal?: AbortSignal):Promise<number[][]> {
+    signal?.throwIfAborted()
     if((await this.status()).status!=='ready')throw Error('OpenVINO embedding model is not installed and validated')
-    this.used = true
-    if(!this.timer){this.timer=setInterval(()=>{void this.updateGpus()},1000);this.timer.unref?.()}
+    this.startMonitor()
     if(purpose==='index'){this.activeIndexBatches++;this.lastIndexUse=Date.now()}
     try {
       // Publish demand before warming so CUDA admission/qualification can
@@ -176,9 +211,10 @@ export class EmbeddingAcceleration {
       return await Promise.all(texts.map(async text=>{
       let chosen:Lane|undefined
       while(!chosen) {
+        signal?.throwIfAborted()
         if(this.stopped)throw Error('Embedding worker stopped')
         const cpuLanes=this.lanes.filter(l=>l.device==='CPU'&&l.enabled&&l.qualified!==false).slice(0,embeddingCpuLaneLimit(availableParallelism(),this.threads))
-        const eligible=this.lanes.filter(l=>(l.device!=='CPU'||cpuLanes.includes(l)&&(purpose==='query'||this.indexCpuAvailable()))&&l.enabled&&l.qualified!==false&&(!l.device.startsWith('GPU')||purpose==='index'&&!this.foreground&&!this.igpuReservations))
+        const eligible=this.lanes.filter(l=>(l.device!=='CPU'||cpuLanes.includes(l)&&(purpose==='query'||this.indexCpuAvailable()))&&l.enabled&&l.qualified!==false&&(l.device!=='NPU'||!this.monitorNpu||this.npuIdle)&&(!l.device.startsWith('GPU')||purpose==='index'&&!this.foreground&&!this.igpuReservations&&(l.device!=='GPU:main'||knowledgeGpuAdmission.allowed)))
         if(!eligible.length){if(purpose==='index'&&!this.indexCpuAvailable()){await pause(20);continue}throw Error('No embedding device is available')}
         // Leave bulk work unassigned until a lane has capacity. Eagerly queuing
         // an entire document behind a slow CPU/NPU creates a long tail while
@@ -192,6 +228,7 @@ export class EmbeddingAcceleration {
         if(!chosen)await Promise.race(eligible.map(l=>l.current??l.tail)).catch(()=>{})
       }
       try{return await this.run(chosen,text,purpose)}catch(error){
+        signal?.throwIfAborted()
         if(chosen.device==='CPU' && !String(error).includes('yield'))throw error
         if(chosen.device!=='CPU' && !(error instanceof EmbeddingQueueTimeout) && !String(error).includes('NPU_LONG_INPUT') && !String(error).includes('IGPU_LONG_INPUT') && !String(error).includes('yield')) {
           chosen.enabled=false;chosen.qualified=false;chosen.batcher?.pause();chosen.worker.dispose();chosen.extraWorkers?.forEach(worker=>worker.dispose())
@@ -204,7 +241,8 @@ export class EmbeddingAcceleration {
         // on a disabled lane, and retry an interrupted CPU job on the surviving one.
         const lengthFallback = /(?:NPU|IGPU)_LONG_INPUT/.test(String(error))
         while (!this.stopped) {
-          if (lengthFallback && purpose==='index' && !this.foreground && !this.igpuReservations) {
+          signal?.throwIfAborted()
+          if (lengthFallback && purpose==='index' && !this.foreground && !this.igpuReservations && knowledgeGpuAdmission.allowed) {
             // A device-specific token limit is not a CPU-only requirement.
             // Use a qualified CUDA lane instead of stranding long passages
             // behind CPU while the GPU drains its regular queue.
@@ -222,7 +260,7 @@ export class EmbeddingAcceleration {
             }
           }
           if(purpose==='index'&&!this.indexCpuAvailable()){
-            const gpu=this.lanes.find(l=>l.device==='GPU:main'&&l.enabled&&l.qualified!==false&&!this.foreground&&l.pending<32)
+            const gpu=this.lanes.find(l=>l.device==='GPU:main'&&l.enabled&&l.qualified!==false&&!this.foreground&&!this.igpuReservations&&knowledgeGpuAdmission.allowed&&l.pending<32)
             if(gpu)return await this.run(gpu,text,purpose)
             await pause(20);continue
           }
@@ -236,7 +274,7 @@ export class EmbeddingAcceleration {
     })) } finally { if(purpose==='index'){this.activeIndexBatches--;this.lastIndexUse=Date.now()} }
   }
   private async revalidateNpu():Promise<void>{
-    if(this.npuRevalidation||this.stopped||this.foreground)return
+    if(this.npuRevalidation||this.stopped||this.foreground||(this.monitorNpu&&!this.npuIdle))return
     const failed=this.lanes.find(lane=>lane.device==='NPU'&&!lane.enabled)
     const cpu=this.lanes.find(lane=>lane.device==='CPU'&&lane.enabled)
     if(!failed||!cpu||(this.gpuRetryAt.get('NPU')??0)>Date.now())return
@@ -247,10 +285,10 @@ export class EmbeddingAcceleration {
         const [reference,vector]=await Promise.all([this.run(cpu,text,'query'),this.run(candidate,text,'query')])
         const cosine=reference.reduce((sum,value,index)=>sum+value*vector[index],0)
         if(cosine<.995)throw Error('NPU recovery vectors did not match CPU reference')
-        if(this.stopped||this.foreground||!this.lanes.includes(failed))throw Error('NPU recovery yielded during plugin disposal')
+        if(this.stopped||this.foreground||(this.monitorNpu&&!this.npuIdle)||!this.lanes.includes(failed))throw Error('NPU recovery yielded during plugin disposal')
         candidate.qualified=true;this.lanes[this.lanes.indexOf(failed)]=candidate
         const state=this.ready?.devices.find(device=>device.device==='NPU')
-        if(state){state.qualified=true;state.minimumCosine=cosine;state.medianMs=candidate.milliseconds;delete state.error}
+        if(state){state.qualified=true;state.minimumCosine=cosine;state.medianMs=candidate.milliseconds;delete state.error;delete state.deferred;delete state.blockedReason}
         this.gpuRetryAt.delete('NPU')
       }catch(error){
         candidate.batcher?.pause();candidate.worker.dispose()
@@ -283,8 +321,17 @@ export class EmbeddingAcceleration {
   }
   private async updateGpus():Promise<void>{
     if(this.stopped||!this.used||this.ready?.status!=='ready')return
-    if(this.activeIndexBatches>0)void this.revalidateNpu()
+    if (this.monitorNpu && this.idleUnloadSeconds > 0 && !this.activeIndexBatches && !this.foreground
+      && !this.checking && !this.polling && !this.warming && !this.npuRevalidation && !this.lanes.some(lane => lane.pending)
+      && Date.now() - this.lastIndexUse >= this.idleUnloadSeconds * 1000) {
+      clearInterval(this.timer); this.timer = undefined
+      knowledgeGpuAdmission.request(this, false)
+      this.release()
+      return
+    }
     knowledgeGpuAdmission.request(this, this.mainGpuAllowed && !this.foreground && (this.activeIndexBatches>0 || this.lanes.some(lane=>lane.pending>0)))
+    if (this.monitorNpu && !this.activeIndexBatches && !this.checking && !this.npuRevalidation
+      && !this.lanes.some(lane => lane.device !== 'CPU' && lane.worker.pid)) return
     if(this.polling)return
     this.polling=true
     const decisions=new Map<boolean,{available:boolean;reason:string;freeMiB?:number}>()
@@ -292,6 +339,19 @@ export class EmbeddingAcceleration {
       const idle=await desktopIdle()
       const desktopAvailable=idle.idleSeconds!==null&&Number.isFinite(idle.idleSeconds)&&idle.idleSeconds>=300
       const owned=()=>new Set(this.lanes.flatMap(l=>[l.worker,...l.extraWorkers??[]]).map(worker=>worker.pid).filter((pid):pid is number=>pid!==undefined))
+      const npu = this.lanes.find(lane => lane.device === 'NPU')
+      if (this.monitorNpu && npu && (this.activeIndexBatches || npu.worker.pid)) {
+        const owners = backgroundDevicePids(owned())
+        if (this.npuRecoveryLane?.worker.pid) owners.add(this.npuRecoveryLane.worker.pid)
+        this.npuIdle = process.platform === 'linux' ? await linuxNpuAvailable(owners) : desktopAvailable
+        const state = this.ready?.devices.find(device => device.device === 'NPU')
+        if (state) state.blockedReason = this.npuIdle ? undefined : 'Waiting for an available NPU'
+        if (!this.npuIdle && npu.enabled) await this.stopGpu(npu)
+        if (this.npuIdle && !this.stopped && !this.foreground && npu.qualified !== false) {
+          npu.enabled = true; npu.batcher?.resume()
+        }
+      }
+      if (this.activeIndexBatches > 0) void this.revalidateNpu()
       for(const main of [false,true]) {
         let decision:{available:boolean;reason:string;freeMiB?:number}={available:desktopAvailable,reason:desktopAvailable?'Desktop is idle':'Waiting for desktop idle'}
         if(this.fp16) {
@@ -310,7 +370,7 @@ export class EmbeddingAcceleration {
     }finally{this.polling=false}
     // Activity monitoring above continues while a device is being compiled or
     // calibrated; qualification must never block a foreground yield.
-    if(this.checking||this.stopped)return
+    if(this.checking||this.stopped||this.ready?.status!=='ready')return
     this.checking=true
     try {
       for(const main of [true,false]){
@@ -318,7 +378,7 @@ export class EmbeddingAcceleration {
         const existing=this.lanes.find(l=>l.device===device)
         const decision=decisions.get(main)!
         let available=decision.available,reason=decision.reason
-        if(this.stopped||(this.foreground||!main&&this.igpuReservations))available=false
+        if(this.stopped||this.foreground||(!main&&this.igpuReservations)||(main&&!knowledgeGpuAdmission.allowed))available=false
         let state=this.ready?.devices.find(d=>d.device===device || !main&&d.device==='GPU')
         if(!state) {state={device,name:main?'NVIDIA GPU':'Intel iGPU',qualified:false};this.ready!.devices.push(state)}
         state.blockedReason=available?undefined:reason
@@ -368,7 +428,7 @@ export class EmbeddingAcceleration {
     }finally{this.checking=false}
   }
   async remove():Promise<void>{this.dispose();const {rm}=await import('node:fs/promises');await rm(this.root(),{recursive:true,force:true});this.ready=undefined;this.stopped=false}
-  release():void{this.ready=undefined;this.npuRecoveryLane?.batcher?.pause();this.npuRecoveryLane?.worker.dispose();this.warmed=false;this.reference=undefined;for(const lane of this.lanes){lane.batcher?.pause();lane.worker.dispose();lane.extraWorkers?.forEach(worker=>worker.dispose())}this.lanes=[]}
+  release():void{this.ready=undefined;this.gpuTried.clear();this.npuIdle=false;this.npuRecoveryLane?.batcher?.pause();this.npuRecoveryLane?.worker.dispose();this.warmed=false;this.reference=undefined;for(const lane of this.lanes){lane.batcher?.pause();lane.worker.dispose();lane.extraWorkers?.forEach(worker=>worker.dispose())}this.lanes=[]}
   dispose():void{knowledgeGpuAdmission.request(this,false);this.unregisterDevices?.();this.unregisterDevices=undefined;this.stopped=true;if(this.timer)clearInterval(this.timer);this.timer=undefined;this.setupChild && stopOwnedProcess(this.setupChild);this.release()}
 }
 export const embeddingAcceleration=new EmbeddingAcceleration()

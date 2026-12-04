@@ -8,13 +8,21 @@ export class ModelProcess {
   #tail = Promise.resolve();
   #idle;
   #closed = false;
+  #generation = 0;
+  #stopReason = '';
+  #exited = Promise.resolve();
 
   constructor(idleSeconds = 120) {
     this.idleSeconds = idleSeconds;
   }
 
   call(method, args = [], timeout = 120_000) {
-    const task = this.#tail.then(() => this.#send(method, args, timeout));
+    const generation = this.#generation;
+    const task = this.#tail.then(async () => {
+      await this.#exited;
+      if (generation !== this.#generation) throw new Error(this.#stopReason);
+      return this.#send(method, args, timeout);
+    });
     this.#tail = task.catch(() => {});
     return task;
   }
@@ -66,9 +74,15 @@ export class ModelProcess {
 
   stop(reason = 'Model worker stopped') {
     const child = this.#child;
+    this.#generation++;
+    this.#stopReason = reason;
     this.#child = undefined;
     for (const settle of this.#requests.values()) settle({ error: reason });
     clearTimeout(this.#idle);
-    child?.kill('SIGKILL');
+    if (child && child.exitCode === null && child.signalCode === null) {
+      this.#exited = new Promise(resolve => child.once('close', resolve));
+      child.kill('SIGKILL');
+    }
+    return this.#exited;
   }
 }

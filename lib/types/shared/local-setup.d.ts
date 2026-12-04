@@ -1,7 +1,7 @@
 export interface SearchPreferences {
     ocrModel: string;
     descriptionModel: string;
-    device: 'auto' | 'cpu' | 'npu' | 'igpu' | 'gpu';
+    device: 'auto' | 'single' | 'cpu' | 'npu' | 'igpu' | 'gpu';
     threads: number;
     unloadSeconds: number;
     quietSeconds: number;
@@ -10,6 +10,14 @@ export interface SearchPreferences {
     windowEnd: string;
 }
 export interface LocalSetup {
+    automatic?: {
+        status: 'running' | 'ready' | 'error';
+        step: 'search' | 'ocr';
+        backend?: string;
+        error?: string;
+    };
+    parallelSupported?: boolean;
+    parallel?: ParallelIndexStatus;
     setup: {
         status: 'new' | 'running' | 'ready' | 'error';
         step: number;
@@ -23,6 +31,10 @@ export interface LocalSetup {
     steps: string[];
     settings: SearchPreferences;
 }
+export interface ParallelIndexStatus {
+    status: 'waiting' | 'preparing' | 'ready' | 'error';
+    message?: string;
+}
 export interface VisionCatalog {
     models: Array<{
         id: string;
@@ -33,6 +45,7 @@ export interface VisionCatalog {
     unavailable: string[];
 }
 export interface DocumentSetup {
+    parallel?: ParallelIndexStatus;
     status: 'new' | 'running' | 'ready' | 'error';
     supported: boolean;
     stage?: string;

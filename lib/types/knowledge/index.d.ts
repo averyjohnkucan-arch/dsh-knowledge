@@ -164,6 +164,7 @@ export declare class KnowledgeService extends Service {
     private syncingRoots;
     private foregroundReservations;
     private applyEmbeddingCpuTuning;
+    private configureFp16;
     private shuttingDown;
     private readonly processingConcurrency;
     private readonly processingQueue;
@@ -213,6 +214,7 @@ export declare class KnowledgeService extends Service {
     documentSetup(id: string, start: boolean): import("../shared/local-setup.js").DocumentSetup;
     private applyDocumentSetup;
     setupVisionModels(): Promise<import("../shared/local-setup.js").VisionCatalog>;
+    private startAutomaticModels;
     startLocalSetup(): Promise<import("../shared/local-setup.js").LocalSetup>;
     configureLocalSetup(prefs: Partial<SearchPreferences>): Promise<import("../shared/local-setup.js").LocalSetup>;
     private applyLocalSearch;

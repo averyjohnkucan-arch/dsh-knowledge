@@ -152,6 +152,19 @@ describe('embedding device fallback and yielding',()=>{
   expect(manager.snapshot.devices[0].error).toBeUndefined();manager.dispose()
  })
 
+ it('unloads idle automatic workers and allows GPU qualification on the next import',async()=>{
+  const {manager,cpu}=fixture()
+  const current=manager as unknown as {updateGpus():Promise<void>; gpuTried:Set<string>}
+  vi.mocked(current.updateGpus).mockRestore()
+  const gpu={...cpu,device:'GPU:main',worker:{...cpu.worker,dispose:vi.fn()}}
+  Object.assign(manager,{monitorNpu:true,used:true,lanes:[cpu,gpu],lastIndexUse:Date.now()-5000,idleUnloadSeconds:1})
+  current.gpuTried.add('main')
+  await current.updateGpus()
+  expect(gpu.worker.dispose).toHaveBeenCalledOnce()
+  expect(current.gpuTried.has('main')).toBe(false)
+  expect(manager.snapshot.status).toBe('not_installed')
+ })
+
 })
 
 describe('foreground embedding CPU budget',()=>{

@@ -344,7 +344,17 @@ export class KnowledgeService extends Service {
         : pipeline.stage==='parsing' ? ((this.getConfigFor(run.baseId).deferredChartEnrichment || this.getConfigFor(run.baseId).deferredPhotoCaptions) ? 'Photo captions and chart parsing are deferred until imports and vectorization finish and DSH is idle.' : this.getConfigFor(run.baseId).imageCaptionProvider === 'paddle' ? 'CPU and NVIDIA GPU interpret tables/charts; NPU and iGPU screen page layouts.' : 'Optional brief image descriptions use the selected vision provider; source text is already extracted.')
         : !embeddingKey(this.getConfigFor(run.baseId)) ? 'No embedding model is selected; documents retain text and lexical chunks without vectors.'
         : 'Embedding devices depend on the selected model. The accelerated FP16 model supports CPU, NVIDIA GPU, iGPU and NPU; Intel input-length limits and other model reservations still apply.'
-      const devices=pipeline.stage==='ocr'?this.ocrAcceleration.runtimeDevices():pipeline.stage==='parsing' && this.getConfigFor(run.baseId).imageCaptionProvider==='paddle' && !this.getConfigFor(run.baseId).deferredChartEnrichment?this.structureV3.runtimeDevices():(pipeline.stage==='vectorization'||pipeline.stage==='chunking') && this.getConfigFor(run.baseId).embeddingProvider==='local'?(this.getConfigFor(run.baseId).embeddingModel===FP16_EMBEDDING_MODEL?embeddingFp16Acceleration:embeddingAcceleration).runtimeDevices():undefined
+      const config = this.getConfigFor(run.baseId)
+      const fp16 = config.embeddingModel === FP16_EMBEDDING_MODEL
+        || (config.embeddingModel === localSearch.embeddingId && localSearch.usingParallelIndex())
+      let devices
+      if (pipeline.stage === 'ocr') devices = this.ocrAcceleration.runtimeDevices()
+      else if (pipeline.stage === 'parsing' && config.imageCaptionProvider === 'paddle' && !config.deferredChartEnrichment) {
+        devices = this.structureV3.runtimeDevices()
+      } else if ((pipeline.stage === 'vectorization' || pipeline.stage === 'chunking') && config.embeddingProvider === 'local') {
+        if (fp16) devices = embeddingFp16Acceleration.runtimeDevices()
+        else if (config.embeddingModel !== localSearch.embeddingId) devices = embeddingAcceleration.runtimeDevices()
+      }
       return {...run,pipeline:{...pipeline,resourcePolicy,devices}}
     })
   }
@@ -373,6 +383,13 @@ export class KnowledgeService extends Service {
   private foregroundReservations = 0
   private applyEmbeddingCpuTuning(config: KnowledgeConfig): void {
     setLocalEmbeddingTuning(this.foregroundReservations ? { ...config, localEmbeddingThreads: Math.min(8, config.localEmbeddingThreads || 8), localEmbeddingInstances: 1 } : config)
+  }
+  private configureFp16(config: KnowledgeConfig): void {
+    const prefs = localSearch.hasSetup() ? localSearch.setupState().settings : undefined
+    const automatic = prefs?.device === 'auto'
+    embeddingFp16Acceleration.idleUnloadSeconds = automatic ? prefs.unloadSeconds : 120
+    const limits = automatic && prefs.threads ? {localEmbeddingThreads:prefs.threads, localEmbeddingInstances:1} : {}
+    embeddingFp16Acceleration.configure(localModelCacheDir(), {...config, ...limits})
   }
   private shuttingDown = false
   private readonly processingConcurrency = Math.max(2, Math.min(8, Math.floor(availableParallelism() / 3), Math.floor(freemem() / (2 * 1024 ** 3))))
@@ -445,8 +462,6 @@ export class KnowledgeService extends Service {
       }
     }
     this.resolveStore()
-    localSearch.resumeSetup(() => this.applyLocalSearch())
-    if (store) localSearch.resumeDocumentSetup(id => this.applyDocumentSetup(id))
     this.ctx.effect(() => () => localSearch.closeSearch(), 'knowledge: local search runtime')
     this.ctx.effect(() => () => {
       this.documentAdmission.close()
@@ -465,7 +480,19 @@ export class KnowledgeService extends Service {
     this.applyEmbeddingCpuTuning(resolved)
     this.ocrAcceleration.configure(resolved)
     embeddingAcceleration.configure(localModelCacheDir(), resolved)
-    embeddingFp16Acceleration.configure(localModelCacheDir(), resolved)
+    this.configureFp16(resolved)
+    if (process.arch === 'x64' && (process.platform === 'linux' || process.platform === 'win32')) {
+      this.ctx.effect(() => localSearch.attachIndexDriver({
+        prepare: weights => embeddingFp16Acceleration.prepareForIndexing(weights),
+        reference: text => embeddingFp16Acceleration.cpuReference(text),
+        embed: (texts, signal) => embeddingFp16Acceleration.embed(texts, 'index', signal),
+      }), 'knowledge: parallel local indexing')
+    }
+    if (this.baseConfig.autoSetupLocalModels !== false && process.env.DSH_KNOWLEDGE_AUTO_SETUP !== '0') {
+      this.startAutomaticModels()
+    }
+    localSearch.resumeSetup(() => this.applyLocalSearch())
+    localSearch.resumeDocumentSetup(id => this.applyDocumentSetup(id))
     setLocalRerankIdleTimeoutMs(resolved.localWorkerIdleTimeoutMs)
     this.ctx.effect(() => () => this.retrievalWarmup.dispose(), 'knowledge: retrieval warmup')
     this.warmRetrievalModels()
@@ -902,9 +929,37 @@ export class KnowledgeService extends Service {
       rerankModel: 'local:' + localSearch.rerankerId } })
   }
   setupVisionModels() { return localSearch.visionCatalog(this.ctx) }
-  startLocalSetup() { return localSearch.startSetup(() => this.applyLocalSearch()) }
-  configureLocalSetup(prefs: Partial<SearchPreferences>) {
-    return localSearch.configure(this.ctx, prefs, () => this.applyLocalSearch())
+  private startAutomaticModels(): void {
+    const searchDefaultsAvailable = () => {
+      const current = this.getConfig(), overrides = this.requireStore().getConfigOverrides()
+      return current.embeddingProvider === 'none' && !current.rerankModel &&
+        !Object.hasOwn(overrides, 'embeddingProvider') && !Object.hasOwn(overrides, 'rerankModel')
+    }
+    const ocrDefaultsAvailable = () => {
+      const overrides = this.requireStore().getConfigOverrides()
+      return this.getConfig().documentProcessorProvider === 'builtin' &&
+        !Object.hasOwn(overrides, 'documentProcessorProvider') && overrides.ocrEnabled !== false
+    }
+    localSearch.startAutomaticSetup(searchDefaultsAvailable() && ocrDefaultsAvailable(), async () => {
+      if (!this.shuttingDown && searchDefaultsAvailable()) await this.applyLocalSearch()
+    }, async () => {
+      if (!this.shuttingDown && ocrDefaultsAvailable()) {
+        await this.setConfig({documentProcessorProvider:'ovis-local', ocrEnabled:true, keepInternalMarkdown:true})
+      }
+    })
+  }
+  startLocalSetup() {
+    const automatic = localSearch.setupState().automatic
+    if (automatic?.status === 'error' || automatic?.status === 'running') {
+      this.startAutomaticModels()
+      return Promise.resolve(localSearch.setupState())
+    }
+    return localSearch.startSetup(() => this.applyLocalSearch())
+  }
+  async configureLocalSetup(prefs: Partial<SearchPreferences>) {
+    const state = await localSearch.configure(this.ctx, prefs)
+    this.configureFp16(this.getConfig())
+    return state
   }
 
   // The original service remains the owner of bases, documents, chunks and citations.
@@ -1010,7 +1065,7 @@ export class KnowledgeService extends Service {
     this.applyEmbeddingCpuTuning(resolved)
     this.ocrAcceleration.configure(resolved)
     embeddingAcceleration.configure(localModelCacheDir(), resolved)
-    embeddingFp16Acceleration.configure(localModelCacheDir(), resolved)
+    this.configureFp16(resolved)
     setLocalRerankIdleTimeoutMs(resolved.localWorkerIdleTimeoutMs)
     this.warmRetrievalModels()
     return resolved

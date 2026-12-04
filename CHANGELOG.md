@@ -1,3 +1,10 @@
+## 1.4.0 — Parallel vectorization
+
+- Automatically provision and qualify both Qwen search models on fresh activation. Set up OvisOCR2 on Linux x64 and retain setup progress across host restarts. Include a release installer and a restore and maintenance guide.
+- Support DeepSeek Harness 0.2.2-rc.4, 0.2.2-rc.5 and 0.2.3-alpha.3.
+- Use qualified, available CPU, NVIDIA GPU, Intel iGPU and NPU workers concurrently for the one-click Qwen3 FP16 model. Automatic mode shares indexing batches across available workers and yields GPU memory for foreground inference.
+- Verify the accelerated runtime against the existing portable embeddings and reuse matching weights. Single-device preferences and CPU fallback remain available in Local Models.
+
 ## 1.3.2 — Harness model selection
 
 - Choose registered Harness models for idle PDF photo captions and for captions during import. The picker shows input support, reports unavailable providers and preserves saved selections.

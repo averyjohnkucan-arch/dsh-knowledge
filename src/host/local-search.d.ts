@@ -1,13 +1,20 @@
 import type { DocumentSetup, LocalSetup, SearchPreferences, VisionCatalog } from '../shared/local-setup.js'
 export const embeddingId: string
 export const rerankerId: string
+export function attachIndexDriver(driver: {
+  prepare(weights: string): Promise<void>
+  reference(text: string): Promise<number[]>
+  embed(texts: readonly string[], signal?: AbortSignal): Promise<number[][]>
+}): () => void
+export function usingParallelIndex(): boolean
 export function hasSetup(): boolean
 export function setupState(): LocalSetup
 export function startSetup(onReady: () => Promise<void>, force?: boolean): Promise<LocalSetup>
 export function resumeSetup(onReady: () => Promise<void>): void
-export function configure(ctx: unknown, input: Partial<SearchPreferences>, onReady: () => Promise<void>): Promise<LocalSetup>
+export function startAutomaticSetup(eligible: boolean, onSearchReady: () => Promise<void>, onOcrReady: () => Promise<void>): void
+export function configure(ctx: unknown, input: Partial<SearchPreferences>, onReady?: () => Promise<void>): Promise<LocalSetup>
 export function closeSearch(): Promise<void>
-export function enterForeground(): () => void
+export function enterForeground(): Promise<() => void>
 export function isDocumentVision(): boolean
 export function visionCatalog(ctx: unknown): Promise<VisionCatalog>
 export function embedPassages(texts: readonly string[], purpose: 'index' | 'query', signal?: AbortSignal): Promise<number[][]>

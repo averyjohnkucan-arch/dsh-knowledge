@@ -2,6 +2,7 @@ import { defineConfig } from 'vitest/config'
 
 export default defineConfig({
   test: {
+    env: { DSH_KNOWLEDGE_AUTO_SETUP: '0' },
     // Pinned explicitly, and the reason matters: this suite loads native addons
     // (mupdf, pdfjs-dist, onnxruntime via the OCR worker, @napi-rs/canvas) and the
     // `threads` pool was measured to crash the whole run with an access violation

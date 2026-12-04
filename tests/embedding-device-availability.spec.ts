@@ -1,5 +1,14 @@
 import { describe, expect, it, vi } from 'vitest'
-import { NvidiaActivityProbe, IntelEmbeddingAvailability, foreignNvidiaGraphics, intelActivityAvailable, parseIntelActivity, nvidiaMemorySufficient } from '../src/knowledge/embedding-device-availability.js'
+import { NvidiaActivityProbe, IntelEmbeddingAvailability, foreignNvidiaGraphics, intelActivityAvailable, linuxNpuAvailable, parseIntelActivity, nvidiaMemorySufficient } from '../src/knowledge/embedding-device-availability.js'
+it('admits an available Linux NPU and yields to external owners or failed probes', async () => {
+  const owned = new Set([101, 102])
+  expect(await linuxNpuAvailable(owned, async () => ' 101 102 ')).toBe(true)
+  expect(await linuxNpuAvailable(owned, async () => ' 101 3101 ')).toBe(false)
+  expect(await linuxNpuAvailable(owned, async () => undefined)).toBe(false)
+  expect(await linuxNpuAvailable(owned, async () => { throw {code:1,stderr:''} })).toBe(true)
+  expect(await linuxNpuAvailable(owned, async () => { throw {code:1,stderr:'permission denied'} })).toBe(false)
+  expect(await linuxNpuAvailable(owned, async () => { throw {code:'ENOENT'} })).toBe(false)
+})
 describe('embedding GPU availability', () => {
   it('requires launch headroom without evicting its own already resident workers', () => {
     expect(nvidiaMemorySufficient(3000,false)).toBe(false)

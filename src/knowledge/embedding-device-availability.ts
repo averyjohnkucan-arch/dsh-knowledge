@@ -11,6 +11,23 @@ export function backgroundDevicePids(local: ReadonlySet<number> = new Set()): Se
   return new Set([...local, ...[...backgroundOwners].flatMap(owner => owner()).filter((pid): pid is number => pid !== undefined)])
 }
 export interface DeviceAvailability { available: boolean; reason: string; freeMiB?: number }
+async function npuOwners(): Promise<string | undefined> {
+  const files = (await readdir('/dev/accel')).filter(name => /^accel\d+$/.test(name))
+  if (!files.length) return undefined
+  const { stdout } = await exec('fuser', files.map(name => '/dev/accel/' + name), { timeout: 2000 })
+  return stdout
+}
+/** An accelerator file held by another process is reserved even between requests. */
+export async function linuxNpuAvailable(owned: ReadonlySet<number>, readOwners = npuOwners): Promise<boolean> {
+  try {
+    const owners = await readOwners()
+    return owners !== undefined && owners.trim().split(/\s+/).filter(Boolean).every(pid => /^\d+$/.test(pid) && owned.has(Number(pid)))
+  } catch (error) {
+    const failure = error as {code?:number; stderr?:string}
+    // fuser exits 1 with no text when the device has no users.
+    return failure.code === 1 && !failure.stderr?.trim()
+  }
+}
 export function parseIntelActivity(text: string, processName = ''): { client: string; nanoseconds: number } | undefined {
   if (!/^drm-driver:\s*(?:i915|xe)\s*$/m.test(text)) return undefined
   const client = /^drm-client-id:\s*(\S+)/m.exec(text)?.[1]

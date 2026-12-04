@@ -5,6 +5,9 @@ export interface DeviceAvailability {
     reason: string;
     freeMiB?: number;
 }
+declare function npuOwners(): Promise<string | undefined>;
+/** An accelerator file held by another process is reserved even between requests. */
+export declare function linuxNpuAvailable(owned: ReadonlySet<number>, readOwners?: typeof npuOwners): Promise<boolean>;
 export declare function parseIntelActivity(text: string, processName?: string): {
     client: string;
     nanoseconds: number;
@@ -33,4 +36,5 @@ export declare class NvidiaActivityProbe {
     }>;
 }
 export declare function nvidiaEmbeddingAvailability(owned: ReadonlySet<number> | (() => ReadonlySet<number>)): Promise<DeviceAvailability>;
+export {};
 //# sourceMappingURL=embedding-device-availability.d.ts.map

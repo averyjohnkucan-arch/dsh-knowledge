@@ -1,6 +1,14 @@
 > Development fork: [averyjohnkucan-arch/dsh-knowledge](https://github.com/averyjohnkucan-arch/dsh-knowledge), based on [Soren-ABT/dsh-knowledge](https://github.com/Soren-ABT/dsh-knowledge). The original AGPL-3.0 license and upstream history are preserved. Local accelerator and document-pipeline changes are under development; see [fork status](docs/fork-status.md) for validation limits.
 
-This branch targets DeepSeek Harness `0.2.2-rc.4` and Node.js 24.9 or newer.
+This branch supports DeepSeek Harness `0.2.2-rc.4`, `0.2.2-rc.5` and `0.2.3-alpha.3`. Use Node.js 24.22.3 or the newer version required by your Harness release.
+
+## v1.4.0 highlights — Parallel vectorization
+
+Install the released bundle in a fresh DSH. Knowledge automatically downloads and verifies the two Qwen search models and sets up OvisOCR2 on Linux x64. Open **Settings → Local Models** for progress. [Fresh install, backup and maintainer handoff](docs/restore-and-handoff.md)
+
+One-click local search defaults to **Automatic · parallel on available devices** on Linux and Windows x64. With a backlog of passages, the CPU, NVIDIA GPU, Intel integrated GPU and NPU can embed different passages at the same time. Setup reuses matching Qwen weights and installs the accelerator runtime if needed. Each accelerator must pass a check against the CPU vectors. The scheduler releases GPU workers for foreground inference.
+
+Open **Device scheduling** in the Knowledge base to see which devices are working. To choose one device, open **Settings → Local Models → Hardware and scheduling**. Existing one-click Qwen indexes keep their model and dimensions.
 
 ## v1.3.2 highlights — Harness model selection
 
@@ -118,8 +126,8 @@ Lexical retrieval works without downloading a model. Scanned-document OCR, local
 <summary>Other installation methods</summary>
 
 ```bash
-# Tarball from GitHub Releases or npm pack
-pnpm_config_ignore_scripts=true dsh plugin --profile <name> add ./dsh-knowledge-1.3.2.tgz
+# Local tarball from npm pack
+pnpm_config_ignore_scripts=true dsh plugin --profile <name> add ./dsh-knowledge-1.4.0.tgz
 
 # Local source directory; build it first
 dsh plugin --profile <name> add file:/path/to/dsh-knowledge

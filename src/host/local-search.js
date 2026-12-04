@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Engine, steps } from './engine.js';
+import { ParallelIndex } from './parallel-index.js';
 import { OcrWorker, installOcr, installedBackend, platformSupported, verifyOcr } from './ocr.js';
 import { models } from '../runtime/assets.js';
 import { pdfBody } from './pdf.js';
@@ -28,7 +29,7 @@ export function settingsPatch(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input))
     throw new Error('Settings must be an object');
   const choices = {
-    device: ['auto', 'cpu', 'gpu', 'igpu', 'npu'],
+    device: ['auto', 'single', 'cpu', 'gpu', 'igpu', 'npu'],
     schedule: ['always', 'background', 'window', 'paused'],
   };
   const limits = { threads: [0, 64], unloadSeconds: [0, 86400], quietSeconds: [0, 3600] };
@@ -84,24 +85,45 @@ class Preferences {
   }
 }
 let current;
+let indexDriver;
+export function attachIndexDriver(driver) {
+  indexDriver = driver;
+  if (current) current.parallel.driver = driver;
+  return () => {
+    if (indexDriver !== driver) return;
+    indexDriver = undefined;
+    if (current) current.parallel.driver = undefined;
+  };
+}
 function runtime() {
   if (!current) {
     const store = new Preferences();
-    current = { store, engine: new Engine(join(root(), 'models'), store),
+    const engine = new Engine(join(root(), 'models'), store);
+    const parallel = new ParallelIndex(engine, store, indexDriver);
+    engine.usesParallel = () => parallel.enabled;
+    current = { store, engine, parallel,
       ocr: new OcrWorker(join(root(), 'ocr')), jobs: new Map(), controller: new AbortController() };
   }
   return current;
 }
 export function setupState() {
-  const { engine, store } = runtime();
-  return { setup: engine.state, steps, settings: store.settings() };
+  const { engine, store, parallel } = runtime();
+  return { setup: engine.state, steps, settings: store.settings(), automatic: store.get('automaticSetup', undefined), parallelSupported: !!parallel.driver,
+    parallel: parallel.enabled ? parallel.state : undefined };
 }
-export function startSetup(onReady, force = false) {
-  const { engine } = runtime();
-  runtime().store.put('searchScope', 'global');
+export function usingParallelIndex() {
+  return !!current?.parallel.enabled && current.parallel.state.status === 'ready';
+}
+export function startSetup(onReady, force = false, scope = 'global') {
+  const { engine, parallel } = runtime();
+  runtime().store.put('searchScope', scope);
   engine.onReady = onReady;
-  if (engine.state.status === 'ready' && !force) return Promise.resolve(onReady()).then(setupState);
+  if (engine.state.status === 'ready' && !force) {
+    void parallel.prepare();
+    return Promise.resolve(onReady()).then(setupState);
+  }
   engine.start(force);
+  if (engine.task) void engine.task.then(() => parallel.prepare());
   return Promise.resolve(setupState());
 }
 export function resumeSetup(onReady) {
@@ -114,9 +136,44 @@ function searchAssetsPresent(engine) {
   }));
 }
 
+// Activation, a base's setup button and a restart can all request the same assets.
+// The stored phase is also the recovery record if the host exits mid-download.
+export function startAutomaticSetup(eligible, onSearchReady, onOcrReady) {
+  const rt = runtime();
+  if (rt.automaticTask) return;
+  const saved = rt.store.get('automaticSetup', undefined);
+  if (!saved && (!eligible || rt.store.get('setup', undefined))) return;
+  if (saved?.status === 'ready' && searchAssetsPresent(rt.engine) &&
+      (!platformSupported || installedBackend(rt.ocr.root))) return;
+  const signal = rt.controller.signal;
+  let step = 'search';
+  const save = (status, extra) => rt.store.put('automaticSetup', { status, step, ...extra });
+  save('running');
+  rt.automaticTask = (async () => {
+    await startSetup(onSearchReady, rt.engine.state.status === 'ready' && !searchAssetsPresent(rt.engine), 'automatic');
+    await rt.engine.task;
+    signal.throwIfAborted();
+    if (rt.engine.state.status !== 'ready') throw new Error(rt.engine.state.error || 'Local search setup failed.');
+    let backend;
+    if (platformSupported) {
+      step = 'ocr';
+      save('running');
+      backend = await documentAssets(rt);
+      signal.throwIfAborted();
+      await onOcrReady();
+    }
+    signal.throwIfAborted();
+    save('ready', { backend });
+  })().catch(error => {
+    if (!signal.aborted) save('error', { error: String(error.message || error).slice(0, 600) });
+  }).finally(() => { rt.automaticTask = undefined; });
+}
+
 export function documentSetupState(id, configured) {
   const rt = runtime();
-  const saved = rt.store.get('document:' + id, { status: 'new' });
+  const automatic = rt.store.get('automaticSetup', {});
+  const saved = rt.store.get('document:' + id, configured && automatic.backend && automatic.status === 'ready'
+    ? {status:'ready', backend:automatic.backend} : {status:'new'});
   const { engine } = rt;
   if (saved.status === 'running') {
     const checkingSearch = rt.stage === 'search';
@@ -125,7 +182,7 @@ export function documentSetupState(id, configured) {
   }
   if (saved.status === 'ready' && (!configured || !installedBackend(rt.ocr.root) || !searchAssetsPresent(engine)))
     return { status: 'new', supported: platformSupported };
-  return { ...saved, supported: platformSupported };
+  return { ...saved, supported: platformSupported, parallel: rt.parallel.enabled ? rt.parallel.state : undefined };
 }
 
 async function ensureAssets(rt) {
@@ -135,15 +192,27 @@ async function ensureAssets(rt) {
   stage('Checking local OCR support');
   if (!platformSupported) throw new Error('Local OvisOCR2 currently supports Linux x86-64.');
   stage('search');
-  if (!engine.task) { rt.store.put('searchScope', 'base'); engine.onReady = () => {}; }
-  engine.start(engine.state.status === 'ready' && !searchAssetsPresent(engine));
+  const repair = engine.state.status === 'ready' && !searchAssetsPresent(engine);
+  if (!engine.task && (engine.state.status !== 'ready' || repair)) {
+    rt.store.put('searchScope', 'base');
+    engine.onReady = () => {};
+    engine.start(repair);
+  }
   await engine.task;
   signal.throwIfAborted();
   if (engine.state.status !== 'ready') throw new Error(engine.state.error || 'Local search setup failed.');
   const backend = await installOcr(rt.ocr.root, stage, signal);
   stage('Testing OvisOCR2 on a scanned image');
   await verifyOcr(rt.ocr, backend, signal);
+  // The base can index on CPU as soon as OCR is ready. Optional device
+  // provisioning has its own status and is canceled by service teardown.
+  signal.throwIfAborted();
+  void rt.parallel.prepare();
   return backend;
+}
+
+function documentAssets(rt) {
+  return rt.assets ||= ensureAssets(rt).finally(() => { rt.assets = undefined; });
 }
 
 export function startDocumentSetup(id, configured, apply) {
@@ -151,8 +220,7 @@ export function startDocumentSetup(id, configured, apply) {
   if (!rt.jobs.has(id) && documentSetupState(id, configured).status !== 'ready') {
     const key = 'document:' + id;
     rt.store.put(key, { status: 'running' });
-    rt.assets ||= ensureAssets(rt).finally(() => { rt.assets = undefined; });
-    const job = rt.assets.then(async backend => {
+    const job = documentAssets(rt).then(async backend => {
       rt.controller.signal.throwIfAborted();
       await apply(id);
       rt.store.put(key, { status: 'ready', backend });
@@ -177,7 +245,7 @@ export function ocrIdentity() {
   return 'ovis-ocr2-v1/' + (installedBackend(join(root(), 'ocr')) || 'uninstalled');
 }
 
-export async function configure(ctx, patch, onReady) {
+export async function configure(ctx, patch) {
   if (patch.ocrModel || patch.descriptionModel) {
     const { visionCatalog } = await import('./vision.js');
     const { models } = await visionCatalog(ctx);
@@ -185,41 +253,64 @@ export async function configure(ctx, patch, onReady) {
       if (!models.some(model => model.id === id && model.acceptsImages !== false)) throw new Error('Select a vision model registered in Harness.');
     }
   }
-  const { engine, store } = runtime();
+  const { engine, store, parallel } = runtime();
   const before = store.settings();
   const settings = store.configure(patch);
-  if (settings.device !== before.device && ['ready','running'].includes(engine.state.status)) await startSetup(onReady, true);
+  if (settings.device !== before.device && ['ready','running'].includes(engine.state.status)) {
+    if (!engine.task) engine.onReady = () => {};
+    engine.start(true);
+    if (engine.task) void engine.task.then(() => parallel.prepare(true));
+  } else if (patch.device === 'auto') {
+    void parallel.prepare(true);
+  }
   return setupState();
 }
 export async function closeSearch() {
   if (!current) return;
-  const { engine, store, jobs, ocr, controller } = current;
+  const { engine, store, jobs, ocr, controller, automaticTask } = current;
   current = undefined;
   controller.abort();
   ocr.close();
   engine.close();
-  if (engine.task || jobs.size) await Promise.allSettled([engine.task, ...jobs.values()]);
+  if (engine.task || jobs.size || automaticTask) await Promise.allSettled([engine.task, automaticTask, ...jobs.values()]);
   store.db.close();
 }
-export function enterForeground() {
+export async function enterForeground() {
   const engine = current?.engine;
   if (!engine) return () => {};
   engine.foreground++;
   if (!current.ocr.pending) current.ocr.stop();
-  engine.workers.accelerator.stop('Reserved for chat');
+  await engine.workers.accelerator.stop('Reserved for chat');
   return () => { engine.foreground--; engine.lastChat = Date.now(); };
 }
 export async function embedPassages(texts, purpose, signal) {
-  const { engine } = runtime();
+  const { engine, parallel, controller } = runtime();
+  signal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
   if (engine.state.status !== 'ready') throw new Error('Finish local search setup in Settings → Local Models.');
   const vectors = [];
-  for (const text of texts) {
+  for (let i = 0; i < texts.length;) {
+    signal.throwIfAborted();
     while (purpose === 'index' && !engine.canIndex()) {
-      if (engine.closed) throw new Error('Knowledge closed');
       await delay(500, undefined, { signal });
     }
-    signal?.throwIfAborted();
-    vectors.push(await engine.embed(text, purpose === 'query'));
+    if (purpose === 'index' && parallel.enabled) {
+      void parallel.prepare();
+      if (parallel.state.status === 'ready' && !engine.foreground) {
+        const batch = texts.slice(i, i + 32);
+        const result = await parallel.embed(batch, signal);
+        signal.throwIfAborted();
+        if (result) {
+          vectors.push(...result);
+          i += batch.length;
+          continue;
+        }
+        // Recheck the indexing schedule before retrying an interrupted batch.
+        continue;
+      }
+      vectors.push(await engine.cpu(texts[i++]));
+    } else {
+      vectors.push(await engine.embed(texts[i++], purpose === 'query'));
+    }
   }
   return vectors;
 }
