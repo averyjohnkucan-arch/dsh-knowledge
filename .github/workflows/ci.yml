@@ -42,4 +42,4 @@ jobs:
           node-version: '24.22.3'
       - uses: pnpm/action-setup@v4
       - run: pnpm install --frozen-lockfile --ignore-scripts
-      - run: pnpm exec vitest run --maxWorkers=1 tests/asset-resume.spec.mjs tests/automatic-local-setup.spec.mjs tests/managed-ocr3.spec.mjs tests/parallel-local-index.spec.mjs
+      - run: pnpm exec vitest run --maxWorkers=1 tests/asset-resume.spec.mjs tests/automatic-local-setup.spec.mjs tests/managed-ocr3.spec.mjs tests/ocr3-release-install.spec.mjs tests/parallel-local-index.spec.mjs

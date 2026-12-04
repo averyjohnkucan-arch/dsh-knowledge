@@ -3,6 +3,7 @@
 - Install the pinned OvisOCR3 worker and model when the Knowledge service activates on supported hardware. Check the selected pipeline, OCR revision and page offsets before using its output.
 - Migrate existing managed Ovis bases independently of their embedding and reranking settings. Keep existing readers and documents accessible while the new worker is being qualified.
 - Reuse verified weights, resume interrupted transfers, and show setup progress in Local Models.
+- Update the Undici dependency to the patched 7.30.1 release.
 
 ## 1.4.1 — Registered OCR and image descriptions
 

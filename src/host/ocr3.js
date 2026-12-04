@@ -16,11 +16,13 @@ const releaseBase = () => 'https://github.com/' + pin.repository + '/releases/do
 export function verifyOcr3Pin(entry = pin) {
   const asset = file => Number.isSafeInteger(file?.bytes) && file.bytes > 0 && /^[0-9a-f]{64}$/.test(file.sha256);
   const rel = entry.release;
+  const immutable = file => asset(file) && typeof file.url === 'string' &&
+    file.url.startsWith('https://raw.githubusercontent.com/' + entry.repository + '/' + rel.commit + '/');
   if (entry.repository !== 'averyjohnkucan-arch/ovis-ocr3-pipeline' || !rel ||
       !/^v[0-9]+\.[0-9]+\.[0-9]+(?:[-.][0-9A-Za-z.-]+)?$/.test(rel.tag) ||
-      !/^[0-9a-f]{40}$/.test(rel.commit) || !rel.profile || !asset(rel.worker) || !asset(rel.manifest) ||
+      !/^[0-9a-f]{40}$/.test(rel.commit) || !rel.profile || !asset(rel.worker) || !immutable(rel.manifest) ||
       !/^ovisocr3_pipeline-[\w.+-]+-py3-none-any\.whl$/.test(rel.worker.name) ||
-      !rel.manifest.url.startsWith('https://raw.githubusercontent.com/' + entry.repository + '/' + rel.commit + '/') ||
+      (rel.runtimeLock && !immutable(rel.runtimeLock)) ||
       ![rel.hardware?.compute, rel.hardware?.memoryMiB, rel.hardware?.driver].every(v => Number.isFinite(v) && v > 0))
     throw new Error('A verified owner release, model manifest, hardware profile and worker wheel are required for OCR3.');
 }
@@ -180,8 +182,17 @@ export async function installOcr3(root, bootstrapPython, run, report, signal) {
       if (!(await stat(interpreter).catch(() => undefined))?.isFile())
         await run(uv, ['--no-config', 'venv', '--python', python, join(paths.release, 'venv')], common, signal, report);
       report('Installing the pinned OvisOCR3 inference runtime');
-      await run(uv, ['--no-config', 'pip', 'install', '--python', interpreter,
-        '--index-url', 'https://pypi.org/simple', wheelPath + '[inference]'], common, signal, report);
+      const args = ['--no-config', 'pip', 'install', '--python', interpreter, '--index-url', 'https://pypi.org/simple'];
+      if (pin.release.runtimeLock) {
+        const lock = pin.release.runtimeLock;
+        const requirements = join(paths.release, 'requirements.txt');
+        await downloadAsset(lock.url, requirements, lock, () => {}, signal);
+        if (lock.requireHashes) args.push('--require-hashes');
+        args.push('--requirement', requirements);
+      } else {
+        args.push(wheelPath + '[inference]');
+      }
+      await run(uv, args, common, signal, report);
     }
     await run(interpreter, ['-m', 'ovisocr3_pipeline', 'doctor', '--model-dir', paths.model],
       workerEnv(paths.worker), signal, report, bootstrapDir);

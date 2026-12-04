@@ -2,7 +2,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
-import { installOcr3, ocr3Paths, ocr3Runtime, qualifyOcr3 } from '../src/host/ocr3.js'
+import { installOcr3, ocr3Paths, ocr3Runtime, qualifyOcr3, verifyOcr3Pin } from '../src/host/ocr3.js'
 
 const f = await vi.hoisted(async () => {
   const {createHash} = await import('node:crypto')
@@ -62,4 +62,11 @@ it('runs the owner installer before inference setup, records link reuse and requ
   expect(bootstrap).toHaveBeenCalledOnce()
   await writeFile(join(canonical,'model.safetensors'),'changed fixture')
   expect(ocr3Runtime(root)).toBeUndefined()
+})
+
+it('accepts a hashed runtime requirements file only at the pinned owner commit', () => {
+  const file = { ...f.pin.release.manifest, url:f.pin.release.manifest.url.replace('model-assets.json','requirements.txt'), requireHashes:true }
+  const pin = { ...f.pin, release:{...f.pin.release,runtimeLock:file} }
+  expect(() => verifyOcr3Pin(pin)).not.toThrow()
+  expect(() => verifyOcr3Pin({...pin,release:{...pin.release,runtimeLock:{...file,url:'https://example.org/runtime.txt'}}})).toThrow(/verified owner release/)
 })
