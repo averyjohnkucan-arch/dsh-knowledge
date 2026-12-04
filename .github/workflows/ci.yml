@@ -33,3 +33,13 @@ jobs:
         env:
           HARNESS_VERSION: ${{ matrix.version }}
       - run: DSH_CMD="$RUNNER_TEMP/harness/node_modules/.bin/dsh" node scripts/smoke-packed-install.mjs
+  windows-recovery:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+      - uses: pnpm/action-setup@v4
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm exec vitest run --maxWorkers=1 tests/asset-resume.spec.mjs tests/automatic-local-setup.spec.mjs tests/managed-ocr3.spec.mjs tests/parallel-local-index.spec.mjs

@@ -21,6 +21,10 @@
 
 ---
 
+## 1.5.0 — 托管 OvisOCR3
+
+在 Harness 中启用 Knowledge 后，本地模型会自动开始安装。受支持的 NVIDIA 设备会从本项目维护者的 GitHub Release 下载 OvisOCR3 管线，并通过一张真实扫描图进行校验。已有模型目录可以复用。升级时保留已配置的向量检索、重排和自定义文档处理器。可在 **Settings → Local Models** 查看进度。[安装、恢复与校验](docs/managed-ocr3.md)
+
 ## 1.4.1 — 并行向量化
 
 在新安装且尚未配置的 DSH 中启用插件后，插件会自动下载并校验 Qwen3 向量模型和重排模型，在 Linux x64 上还会安装并验证 OvisOCR2。可在 **Settings → Local Models** 查看进度。[全新安装、备份和维护交接](docs/restore-and-handoff.md)
@@ -100,7 +104,7 @@ dsh plugin --profile <name> add dsh-knowledge
 
 ```bash
 # npm pack 生成的本地安装包
-dsh plugin --profile <name> add ./dsh-knowledge-1.4.1.tgz
+dsh plugin --profile <name> add ./dsh-knowledge-1.5.0.tgz
 
 # 本地源码目录，需要先完成构建
 dsh plugin --profile <name> add file:/path/to/dsh-knowledge

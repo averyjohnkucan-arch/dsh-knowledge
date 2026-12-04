@@ -12,7 +12,7 @@ vi.mock('../src/runtime/assets.js', () => ({
   installModel: mocks.download,
 }))
 vi.mock('../src/host/ocr.js', () => ({
-  platformSupported:true, installedBackend: () => mocks.ocrReady ? 'ovis' : undefined,
+  platformSupported:true, preferredBackendReady: async () => mocks.ocrReady, installedBackend: () => mocks.ocrReady ? 'ovis' : undefined,
   installOcr:mocks.installOcr, verifyOcr:mocks.verifyOcr,
   OcrWorker: class { constructor(root) { this.root = root } close() {} },
 }))
@@ -79,4 +79,46 @@ it('resumes an interrupted automatic transfer without a user click', async () =>
   expect(mocks.download.mock.calls.map(call => call[1])).toEqual(['embedding','embedding','reranker'])
   expect(applySearch).toHaveBeenCalledOnce()
   expect(applyOcr).toHaveBeenCalledOnce()
+})
+
+it('migrates managed OCR for a base using external search and never changes its search settings', async () => {
+  local.startAutomaticSetup({search:false,ocr:true},applySearch,applyOcr)
+  await ready()
+  expect(applySearch).not.toHaveBeenCalled()
+  expect(mocks.download).not.toHaveBeenCalled()
+  expect(applyOcr).toHaveBeenCalledOnce()
+  expect(mocks.verifyOcr).toHaveBeenCalledOnce()
+  await local.closeSearch()
+  local.startAutomaticSetup({search:false,ocr:true},applySearch,applyOcr)
+  await local.closeSearch()
+  expect(mocks.installOcr).toHaveBeenCalledOnce()
+})
+it('keeps an explicitly selected document provider while restoring missing search models', async () => {
+  local.startAutomaticSetup({search:true,ocr:false},applySearch,applyOcr)
+  await ready()
+  expect(applySearch).toHaveBeenCalledOnce()
+  expect(mocks.installOcr).not.toHaveBeenCalled()
+  expect(applyOcr).not.toHaveBeenCalled()
+})
+
+it('can interrupt automatic search, opt out on restart, and explicitly resume', async () => {
+  mocks.download.mockImplementationOnce(async (_root,_kind,_report,signal) => new Promise((_,reject) =>
+    signal.addEventListener('abort', () => reject(signal.reason), {once:true})))
+  local.startAutomaticSetup(true,applySearch,applyOcr)
+  await vi.waitFor(() => expect(mocks.download).toHaveBeenCalledOnce())
+  await local.closeSearch()
+  local.pauseAutomaticSetup()
+  expect(local.setupState()).toMatchObject({automatic:{status:'paused'},setup:{status:'new'}})
+  local.startAutomaticSetup({search:true,ocr:true},applySearch,applyOcr)
+  await ready()
+  expect(applyOcr).toHaveBeenCalledOnce()
+})
+
+it('retains an old library’s global provider ownership after an OCR-only migration and restart', async () => {
+  expect(local.canSelectAutomaticDefaults(true)).toBe(false)
+  local.startAutomaticSetup({search:false,ocr:true,selectDefaults:false},applySearch,applyOcr)
+  await ready()
+  await local.closeSearch()
+  expect(local.canSelectAutomaticDefaults(true)).toBe(false)
+  expect(mocks.download).not.toHaveBeenCalled()
 })

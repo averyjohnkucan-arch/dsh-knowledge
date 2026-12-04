@@ -1,3 +1,9 @@
+## 1.5.0 — Managed OvisOCR3
+
+- Install the pinned OvisOCR3 worker and model when the Knowledge service activates on supported hardware. Check the selected pipeline, OCR revision and page offsets before using its output.
+- Migrate existing managed Ovis bases independently of their embedding and reranking settings. Keep existing readers and documents accessible while the new worker is being qualified.
+- Reuse verified weights, resume interrupted transfers, and show setup progress in Local Models.
+
 ## 1.4.1 — Registered OCR and image descriptions
 
 - Honor the two registered model choices after automatic local OCR setup. A description-only selection keeps the Ovis transcription. Page citations cover the resulting Markdown.

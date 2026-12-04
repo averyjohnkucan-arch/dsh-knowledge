@@ -11,7 +11,7 @@ export interface SearchPreferences {
 }
 
 export interface LocalSetup {
-  automatic?: { status: 'running' | 'ready' | 'error'; step: 'search' | 'ocr'; backend?: string; error?: string }
+  automatic?: { status: 'running' | 'ready' | 'error' | 'paused'; step: 'search' | 'ocr'; stage?: string; backend?: string; error?: string }
   parallelSupported?: boolean
   parallel?: ParallelIndexStatus
   setup: {
@@ -42,5 +42,5 @@ export interface DocumentSetup {
   stage?: string
   progress?: { received: number; total: number }
   error?: string
-  backend?: 'ovis' | 'ovis-bf16'
+  backend?: 'ovis' | 'ovis-bf16' | 'ovis3-bf16'
 }

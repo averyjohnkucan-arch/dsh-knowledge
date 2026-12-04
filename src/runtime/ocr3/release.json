@@ -1,0 +1,8 @@
+{
+  "repository": "averyjohnkucan-arch/ovis-ocr3-pipeline",
+  "model": "ATH-MaaS/OvisOCR3",
+  "revision": "5b252386ba615bd464a5a26597560eaba87dae5c",
+  "weightBytes": 1706030528,
+  "weightSha256": "aa2311c6b22b07cf3afe9aac6e8bcb02a2b19dd8671b2a91d0b144071577e600",
+  "release": null
+}

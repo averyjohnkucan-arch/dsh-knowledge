@@ -204,7 +204,7 @@ export async function extractDocumentContent(input: Pick<ProcessFileInput,
         id: 'page:' + page, index, type: 'text' as const, pageIndex: page - 1,
         textStart: start, textEnd: end, text: reply.markdown.slice(start, end),
       }))
-      return { ...output, document: { ...output.document, blocks, completeness: 'complete', pageCount: reply.pages,
+      return { ...output, document: { ...output.document, ...(reply.processorVersion ? { processorVersion: reply.processorVersion } : {}), blocks, completeness: 'complete', pageCount: reply.pages,
         processedPages: Array.from({ length: reply.pages }, (_, index) => index) } }
     }
   }

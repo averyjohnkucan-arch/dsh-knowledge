@@ -44,7 +44,7 @@ export function DocumentSetupSection({ api, id, t, configured, onReady }: {
     <h3 style={{ margin: '0 0 6px' }}>{t('documentSetupTitle')}</h3>
     <p style={style.hint}>{t('documentSetupHint')}</p>
     {state?.supported === false ? <p role="status">{t('documentSetupPlatform')}</p>
-      : state?.status === 'ready' ? <p role="status">{t('documentSetupReady')} · OvisOCR2 {state.backend === 'ovis-bf16' ? 'BF16 (CUDA)' : 'GGUF'}</p>
+      : state?.status === 'ready' ? <p role="status">{t('documentSetupReady')} · {state.backend === 'ovis3-bf16' ? 'OvisOCR3 BF16 (CUDA)' : state.backend === 'ovis-bf16' ? 'OvisOCR2 BF16 (CUDA)' : 'OvisOCR2 GGUF'}</p>
       : <button type="button" style={style.button} disabled={!state || submitting || state.status === 'running'} onClick={() => void start()}>
         {state?.status === 'running' ? t('documentSetupRunning') : state?.status === 'error' ? t('documentSetupRetry') : t('documentSetupStart')}
       </button>}

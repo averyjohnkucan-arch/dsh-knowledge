@@ -148,6 +148,8 @@ async function main() {
   }
 
   const pkg = await readJson(join(ROOT, 'package.json'))
+  const { verifyOcr3Pin } = await import('../src/host/ocr3.js')
+  verifyOcr3Pin()
   const version = typeof pkg.version === 'string' ? pkg.version.trim() : ''
   const manifest = await readJson(join(ROOT, 'dsh.plugin.json'))
   const changelog = await readFile(join(ROOT, 'CHANGELOG.md'), 'utf8')

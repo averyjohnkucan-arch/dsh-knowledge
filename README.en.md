@@ -19,6 +19,10 @@ A **knowledge base system** as a standalone, open-source bundle plugin for [Deep
 
 ---
 
+## v1.5.0 highlights — Managed OvisOCR3
+
+Enable Knowledge in Harness to start local model setup. On supported NVIDIA hardware, Knowledge installs the owner's OvisOCR3 pipeline and checks it against a real scan. It can reuse a matching model directory and upgrade a base that already uses Ovis while keeping its search provider. Open **Settings → Local Models** for progress. [Install, restore and verify OCR3](docs/managed-ocr3.md)
+
 ## v1.4.1 highlights — Automatic setup and registered readers
 
 Fresh activation downloads and verifies Qwen3 Embedding and Qwen3 Reranker and sets up OvisOCR2 on Linux x64. Open **Settings → Local Models** for progress and to choose registered models for OCR and chart descriptions. [Fresh install, backup and maintainer handoff](docs/restore-and-handoff.md)
@@ -127,7 +131,7 @@ Lexical retrieval works without downloading a model. Scanned-document OCR, local
 
 ```bash
 # Local tarball from npm pack
-pnpm_config_ignore_scripts=true dsh plugin --profile <name> add ./dsh-knowledge-1.4.1.tgz
+pnpm_config_ignore_scripts=true dsh plugin --profile <name> add ./dsh-knowledge-1.5.0.tgz
 
 # Local source directory; build it first
 dsh plugin --profile <name> add file:/path/to/dsh-knowledge

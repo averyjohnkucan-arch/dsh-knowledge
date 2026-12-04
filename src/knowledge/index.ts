@@ -490,6 +490,8 @@ export class KnowledgeService extends Service {
     }
     if (this.baseConfig.autoSetupLocalModels !== false && process.env.DSH_KNOWLEDGE_AUTO_SETUP !== '0') {
       this.startAutomaticModels()
+    } else {
+      localSearch.pauseAutomaticSetup()
     }
     localSearch.resumeSetup(() => this.applyLocalSearch())
     localSearch.resumeDocumentSetup(id => this.applyDocumentSetup(id))
@@ -937,20 +939,32 @@ export class KnowledgeService extends Service {
     }
     const ocrDefaultsAvailable = () => {
       const overrides = this.requireStore().getConfigOverrides()
-      return this.getConfig().documentProcessorProvider === 'builtin' &&
+      return this.getConfig().documentProcessorProvider === 'builtin' && this.getConfig().ocrEnabled !== false &&
         !Object.hasOwn(overrides, 'documentProcessorProvider') && overrides.ocrEnabled !== false
     }
-    localSearch.startAutomaticSetup(searchDefaultsAvailable() && ocrDefaultsAvailable(), async () => {
-      if (!this.shuttingDown && searchDefaultsAvailable()) await this.applyLocalSearch()
+    const active = this.getConfig()
+    const bases = this.requireStore().listBases()
+    const usesManagedSearch = (config: typeof active) => config.embeddingProvider === 'local' &&
+      config.embeddingModel === localSearch.embeddingId && config.rerankModel === 'local:' + localSearch.rerankerId
+    // Older releases could enable Ovis only on a base, without creating a global setup receipt.
+    const selectDefaults = localSearch.canSelectAutomaticDefaults(bases.length > 0)
+    const managed = {
+      selectDefaults,
+      search: (selectDefaults && searchDefaultsAvailable()) || usesManagedSearch(active) || bases.some(base => usesManagedSearch(this.getConfigFor(base.id))),
+      ocr: ocrDefaultsAvailable() || active.documentProcessorProvider === 'ovis-local' ||
+        bases.some(base => this.getConfigFor(base.id).documentProcessorProvider === 'ovis-local'),
+    }
+    localSearch.startAutomaticSetup(managed, async () => {
+      if (!this.shuttingDown && selectDefaults && searchDefaultsAvailable()) await this.applyLocalSearch()
     }, async () => {
-      if (!this.shuttingDown && ocrDefaultsAvailable()) {
+      if (!this.shuttingDown && selectDefaults && ocrDefaultsAvailable()) {
         await this.setConfig({documentProcessorProvider:'ovis-local', ocrEnabled:true, keepInternalMarkdown:true})
       }
     })
   }
   startLocalSetup() {
     const automatic = localSearch.setupState().automatic
-    if (automatic?.status === 'error' || automatic?.status === 'running') {
+    if (automatic?.status === 'error' || automatic?.status === 'running' || automatic?.status === 'paused') {
       this.startAutomaticModels()
       return Promise.resolve(localSearch.setupState())
     }

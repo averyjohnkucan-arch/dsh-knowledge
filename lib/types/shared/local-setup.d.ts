@@ -11,8 +11,9 @@ export interface SearchPreferences {
 }
 export interface LocalSetup {
     automatic?: {
-        status: 'running' | 'ready' | 'error';
+        status: 'running' | 'ready' | 'error' | 'paused';
         step: 'search' | 'ocr';
+        stage?: string;
         backend?: string;
         error?: string;
     };
@@ -54,6 +55,6 @@ export interface DocumentSetup {
         total: number;
     };
     error?: string;
-    backend?: 'ovis' | 'ovis-bf16';
+    backend?: 'ovis' | 'ovis-bf16' | 'ovis3-bf16';
 }
 //# sourceMappingURL=local-setup.d.ts.map

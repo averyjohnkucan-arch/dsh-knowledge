@@ -55,7 +55,9 @@ export function RecommendedLocalStack({ api }: { api: KnowledgeApi }) {
     <h3 style={{ margin: '0 0 8px', fontSize: 15 }}>Local search</h3>
     <p style={style.hint}>Qwen3 Embedding 0.6B and Qwen3 Reranker 0.6B</p>
     {state?.automatic?.status === 'running' && state.automatic.step === 'ocr' &&
-      <p role="status">Setting up OvisOCR2 for scanned documents…</p>}
+      <p role="status">{state.automatic.stage || 'Setting up local Ovis OCR for scanned documents…'}</p>}
+    {state?.automatic?.status === 'paused' && <p role="status">Automatic model setup is paused.{' '}
+      <button type="button" style={style.button} disabled={busy} onClick={() => void update()}>Resume setup</button></p>}
     {state?.automatic?.status === 'error' && state.automatic.step === 'ocr' &&
       <div role="alert" style={style.hint}>{state.automatic.error}{' '}
         <button type="button" style={style.button} disabled={busy} onClick={() => void update()}>Retry model setup</button>

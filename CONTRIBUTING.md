@@ -6,28 +6,15 @@ environment rather than an optional extra.
 
 ## Development setup
 
-Use Node.js 22.19.0 or Node.js 24 and pnpm 11.7.0. Check out the repositories
-as siblings because the development dependencies use `link:../dsh/...`:
+Use Node.js 24.22.3 and pnpm 11.7.0. The fork develops against the published Harness RC5 packages. Its host matrix also covers the newer 0.2.3 alpha. Use the checked-in lockfile and rebuild the tracked JavaScript for an installable GitHub checkout.
 
-```text
-workspace/
-├── dsh/
-└── dsh-knowledge/
+```sh
+git clone --branch plugin-release https://github.com/averyjohnkucan-arch/dsh-knowledge.git
+cd dsh-knowledge
+pnpm install --frozen-lockfile --ignore-scripts
 ```
 
-The compatibility anchor for 0.3.6 is DSH commit
-`b150a551b8d465e31e418e1b2eaf5e79bbb7d28e`.
-
-```bash
-git clone https://github.com/deepseek-ai/deepseek-harness.git dsh
-git -C dsh checkout b150a551b8d465e31e418e1b2eaf5e79bbb7d28e
-git clone https://github.com/Soren-ABT/dsh-knowledge.git dsh-knowledge
-cd dsh
-pnpm install --frozen-lockfile
-pnpm run build:lib
-cd ../dsh-knowledge
-pnpm install --frozen-lockfile
-```
+The [restoration handoff](docs/restore-and-handoff.md) describes the host and packaging checks. For managed OCR changes, the [OCR3 verification guide](docs/managed-ocr3.md) also covers first activation, linked models, a real scan and retrieval after restart.
 
 ## Required checks
 
@@ -67,5 +54,4 @@ as an explicitly documented validation step.
 - Treat lower retrieval benchmark scores as a behavior change that requires an
   explanation, not as a baseline file to update silently.
 
-The maintainer performs npm publication and GitHub Release creation manually.
-A pull request must not add credentials or publish from an untrusted context.
+The maintainer publishes the tagged source, built tarball, SHA-256 receipt and standalone installer to the fork’s GitHub Releases. Use the trusted release account after the package and installation checks pass.

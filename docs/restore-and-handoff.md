@@ -2,11 +2,11 @@
 
 ## Install
 
-Use Node.js 24.22.3 or a newer version supported by your chosen Harness release. This release supports Harness 0.2.2-rc.4, 0.2.2-rc.5 and 0.2.3-alpha.3. For the default release channel tested with Knowledge 1.4.1, run these commands on Linux.
+Use Node.js 24.22.3 or a newer version supported by your chosen Harness release. This release supports Harness 0.2.2-rc.4, 0.2.2-rc.5 and 0.2.3-alpha.3. For the default release channel tested with Knowledge 1.5.0, run these commands on Linux.
 
 ```sh
 npm install --global @deepseek-ai/dsh@0.2.2-rc.5
-curl -fLO https://github.com/averyjohnkucan-arch/dsh-knowledge/releases/download/v1.4.1/dsh-install-knowledge
+curl -fLO https://github.com/averyjohnkucan-arch/dsh-knowledge/releases/download/v1.5.0/dsh-install-knowledge
 python3 dsh-install-knowledge
 dsh web
 ```
@@ -17,9 +17,11 @@ You can also install the tagged tarball through **Plugins → Add plugin** in DS
 
 ## What downloads automatically
 
-On its first activation in a fresh, unconfigured profile, Knowledge fetches the pinned Qwen3 embedding and reranker models, about 2.22 GB combined. It checks the file sizes and SHA-256 digests and runs a retrieval sanity check before selecting them. On Linux x64 it also provisions OvisOCR2 in a plugin-managed Python environment, tests it on a scanned image and selects it for new bases that inherit the global document processor. The compact and CUDA BF16 OCR paths have different disk requirements. Allow additional space for Python, accelerator libraries and temporary downloads.
+On the first activation of a new, unconfigured base profile, Knowledge downloads the two pinned Qwen search models, about 2.22 GB combined. File sizes, SHA-256 and a retrieval probe are checked before they become the search defaults. On supported NVIDIA systems, Knowledge also installs the owner's OCR3 worker and model and qualifies it on a scanned image. On Linux x64 systems that use the compact backend, Knowledge provisions the legacy compact OCR runtime. [Model locations, hardware selection and recovery](managed-ocr3.md)
 
-Open **Settings → Local Models** to see progress and choose registered models for OCR and image or chart descriptions. With both choices empty, Ovis transcribes locally. With only a description model selected, Ovis still supplies the transcription and the registered model describes figures. After a host restart, automatic setup resumes and reuses finished files. After an error, use **Retry setup** or **Retry model setup**. A previously configured search provider or a base-specific override keeps its selection. To opt out before first activation, set `DSH_KNOWLEDGE_AUTO_SETUP=0` on the Harness process or set `autoSetupLocalModels: false` on the Knowledge service. Manual setup remains available.
+Open **Settings → Local Models** for progress and to select registered OCR or image-description models. A description-only selection adds figure descriptions to the local transcription. Explicit embedding, reranking and document-provider choices are preserved. A base that already uses managed Ovis can upgrade its OCR independently of its search setup.
+
+After a host restart the installer resumes interrupted work. Select **Retry model setup** after a failure. To pause automatic setup, set `DSH_KNOWLEDGE_AUTO_SETUP=0` on the Harness process or configure `autoSetupLocalModels: false` on the Knowledge service. Manual setup remains available.
 
 Automatic indexing on Linux and Windows x64 distributes passages to qualified, available devices. Expand **Device scheduling** while a base is vectorizing. Foreground DSH inference takes priority. The CPU keeps indexing if device qualification fails. Local Models shows the reason and offers **Retry parallel indexing**. Accelerator availability, passage length and driver support determine which devices participate. [Pinned Qwen files](../src/runtime/weights.json) · [OCR model and runtime manifests](../src/runtime/ocr/runtime-support)
 

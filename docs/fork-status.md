@@ -4,4 +4,4 @@ This repository preserves the upstream dsh-knowledge history and AGPL-3.0 licens
 
 The local CPU/Intel accelerator and PP-Structure integration is development work. Source publication is not a claim that every hardware/backend combination, OCR quality benchmark, or end-to-end model retrieval path has been qualified. Consult docs/local-pipeline.md for the current implementation and configuration.
 
-The fork uses published DSH 0.2.1-rc.2 packages rather than a sibling source checkout. Generated JavaScript is included so the standard DSH GitHub installer can load the plugin without running a build. Keep source and generated output together when publishing updates. The installed development checkout remains linked locally; publishing does not restart DSH or alter running imports.
+The fork develops against the published Harness 0.2.2-rc.5 packages. Check the compatibility matrix for the latest tested alpha. Each tag includes generated JavaScript so the GitHub installer can load it directly. [Supported hosts](../COMPATIBILITY.md) · [Release and restore checks](restore-and-handoff.md)

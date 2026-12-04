@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Engine, steps } from './engine.js';
 import { ParallelIndex } from './parallel-index.js';
-import { OcrWorker, installOcr, installedBackend, platformSupported, verifyOcr } from './ocr.js';
+import { OcrWorker, installOcr, installedBackend, platformSupported, preferredBackendReady, ocrRevision, verifyOcr } from './ocr.js';
 import { readRegisteredPages } from './ocr-readers.js';
 import { models } from '../runtime/assets.js';
 import { pdfBody } from './pdf.js';
@@ -109,7 +109,9 @@ function runtime() {
 }
 export function setupState() {
   const { engine, store, parallel } = runtime();
-  return { setup: engine.state, steps, settings: store.settings(), automatic: store.get('automaticSetup', undefined), parallelSupported: !!parallel.driver,
+  const automatic = store.get('automaticSetup', undefined);
+  if (automatic?.status === 'running' && automatic.step === 'ocr' && current.stage) automatic.stage = current.stage;
+  return { setup: engine.state, steps, settings: store.settings(), automatic, parallelSupported: !!parallel.driver,
     parallel: parallel.enabled ? parallel.state : undefined };
 }
 export function usingParallelIndex() {
@@ -130,6 +132,24 @@ export function startSetup(onReady, force = false, scope = 'global') {
 export function resumeSetup(onReady) {
   if (hasSetup() && runtime().engine.state.status === 'running' && runtime().store.get('searchScope', 'global') === 'global') void startSetup(onReady);
 }
+export function canSelectAutomaticDefaults(hasBases) {
+  if (!hasSetup()) return !hasBases;
+  const { store } = runtime();
+  const saved = store.get('automaticSetup', undefined);
+  // All 1.4 automatic receipts were created on an unconfigured profile.
+  if (saved) return saved.selectDefaults ?? true;
+  return !hasBases && !store.get('setup', undefined);
+}
+export function pauseAutomaticSetup() {
+  if (!hasSetup()) return;
+  const rt = runtime();
+  const saved = rt.store.get('automaticSetup', undefined);
+  if (!rt.automaticTask && saved?.status === 'running') {
+    rt.store.put('automaticSetup', { ...saved, status: 'paused' });
+    if (!rt.engine.task && rt.engine.state.status === 'running' && rt.store.get('searchScope') === 'automatic')
+      rt.engine.update({ status: 'new', step: 0, progress: undefined });
+  }
+}
 function searchAssetsPresent(engine) {
   return ['embedding', 'reranker'].every(kind => models[kind].files.every(asset => {
     try { return statSync(join(engine.root, kind, asset.path)).size === asset.bytes; }
@@ -139,27 +159,40 @@ function searchAssetsPresent(engine) {
 
 // Activation, a base's setup button and a restart can all request the same assets.
 // The stored phase is also the recovery record if the host exits mid-download.
-export function startAutomaticSetup(eligible, onSearchReady, onOcrReady) {
+export function startAutomaticSetup(policy, onSearchReady, onOcrReady) {
   const rt = runtime();
   if (rt.automaticTask) return;
   const saved = rt.store.get('automaticSetup', undefined);
-  if (!saved && (!eligible || rt.store.get('setup', undefined))) return;
-  if (saved?.status === 'ready' && searchAssetsPresent(rt.engine) &&
-      (!platformSupported || installedBackend(rt.ocr.root))) return;
+  // The boolean form was exported in 1.4. It resumes an existing automatic run.
+  if (typeof policy === 'boolean') {
+    if (!saved && (!policy || rt.store.get('setup', undefined))) return;
+    policy = { search: true, ocr: true };
+  }
+  const search = policy.search;
+  const ocr = policy.ocr && platformSupported;
+  if (!search && !ocr) { pauseAutomaticSetup(); return; }
   const signal = rt.controller.signal;
-  let step = 'search';
-  const save = (status, extra) => rt.store.put('automaticSetup', { status, step, ...extra });
-  save('running');
+  let step = search ? 'search' : 'ocr';
+  const selectDefaults = policy.selectDefaults ?? saved?.selectDefaults ?? true;
+  const save = (status, extra) => rt.store.put('automaticSetup', { status, step, selectDefaults, ...extra });
   rt.automaticTask = (async () => {
-    await startSetup(onSearchReady, rt.engine.state.status === 'ready' && !searchAssetsPresent(rt.engine), 'automatic');
-    await rt.engine.task;
+    const searchReady = !search || (rt.engine.state.status === 'ready' && searchAssetsPresent(rt.engine));
+    const ocrReady = !ocr || await preferredBackendReady(rt.ocr.root);
     signal.throwIfAborted();
-    if (rt.engine.state.status !== 'ready') throw new Error(rt.engine.state.error || 'Local search setup failed.');
-    let backend;
-    if (platformSupported) {
-      step = 'ocr';
+    if (saved?.status === 'ready' && searchReady && ocrReady && (!ocr || saved.backend === installedBackend(rt.ocr.root))) return;
+    if (search) {
       save('running');
-      backend = await documentAssets(rt);
+      await startSetup(onSearchReady, rt.engine.state.status === 'ready' && !searchReady, 'automatic');
+      await rt.engine.task;
+      signal.throwIfAborted();
+      if (rt.engine.state.status !== 'ready') throw new Error(rt.engine.state.error || 'Local search setup failed.');
+    }
+    let backend;
+    if (ocr) {
+      step = 'ocr';
+      rt.stage = 'Checking the local OCR runtime';
+      save('running');
+      backend = await prepareOcr(rt);
       signal.throwIfAborted();
       await onOcrReady();
     }
@@ -181,18 +214,37 @@ export function documentSetupState(id, configured) {
     return { status: 'running', supported: platformSupported, stage: checkingSearch ? steps[engine.state.step] : rt.stage || 'Preparing local models',
       ...(checkingSearch && engine.state.progress ? { progress: engine.state.progress } : {}) };
   }
-  if (saved.status === 'ready' && (!configured || !installedBackend(rt.ocr.root) || !searchAssetsPresent(engine)))
-    return { status: 'new', supported: platformSupported };
+  if (saved.status === 'ready') {
+    const backend = installedBackend(rt.ocr.root);
+    if (!configured || !backend || !searchAssetsPresent(engine))
+      return { status: 'new', supported: platformSupported };
+    return { ...saved, backend, supported: platformSupported, parallel: rt.parallel.enabled ? rt.parallel.state : undefined };
+  }
   return { ...saved, supported: platformSupported, parallel: rt.parallel.enabled ? rt.parallel.state : undefined };
+}
+
+// A base's setup button and activation can share an OCR install even when the
+// base uses a different embedding service. Never start Qwen just to migrate OCR.
+function prepareOcr(rt) {
+  if (!rt.ocrTask) {
+    const signal = rt.controller.signal;
+    const report = message => { rt.stage = message; };
+    rt.ocrTask = (async () => {
+      const backend = await installOcr(rt.ocr.root, report, signal);
+      signal.throwIfAborted();
+      report('Testing the local OCR model on a scanned image');
+      await verifyOcr(rt.ocr, backend, signal);
+      return backend;
+    })().finally(() => { rt.ocrTask = undefined; });
+  }
+  return rt.ocrTask;
 }
 
 async function ensureAssets(rt) {
   const signal = rt.controller.signal;
   const engine = rt.engine;
-  const stage = message => { rt.stage = message; };
-  stage('Checking local OCR support');
-  if (!platformSupported) throw new Error('Local OvisOCR2 currently supports Linux x86-64.');
-  stage('search');
+  if (!platformSupported) throw new Error('Managed local OCR requires Linux x86-64.');
+  rt.stage = 'search';
   const repair = engine.state.status === 'ready' && !searchAssetsPresent(engine);
   if (!engine.task && (engine.state.status !== 'ready' || repair)) {
     rt.store.put('searchScope', 'base');
@@ -202,9 +254,7 @@ async function ensureAssets(rt) {
   await engine.task;
   signal.throwIfAborted();
   if (engine.state.status !== 'ready') throw new Error(engine.state.error || 'Local search setup failed.');
-  const backend = await installOcr(rt.ocr.root, stage, signal);
-  stage('Testing OvisOCR2 on a scanned image');
-  await verifyOcr(rt.ocr, backend, signal);
+  const backend = await prepareOcr(rt);
   // The base can index on CPU as soon as OCR is ready. Optional device
   // provisioning has its own status and is canceled by service teardown.
   signal.throwIfAborted();
@@ -252,7 +302,7 @@ export async function readOcr(bytes, suffix, signal, timeout, ctx, name = 'docum
   return readRegisteredPages(bytes, suffix, name, settings, ask, local, cancel);
 }
 export function ocrIdentity() {
-  return 'ovis-ocr2-v1/' + (installedBackend(join(root(), 'ocr')) || 'uninstalled');
+  return ocrRevision(join(root(), 'ocr'));
 }
 
 export async function configure(ctx, patch) {
@@ -280,9 +330,9 @@ export async function closeSearch() {
   const { engine, store, jobs, ocr, controller, automaticTask } = current;
   current = undefined;
   controller.abort();
-  ocr.close();
+  const workerExit = ocr.close();
   engine.close();
-  if (engine.task || jobs.size || automaticTask) await Promise.allSettled([engine.task, automaticTask, ...jobs.values()]);
+  await Promise.allSettled([workerExit, engine.task, automaticTask, ...jobs.values()]);
   store.db.close();
 }
 export async function enterForeground() {

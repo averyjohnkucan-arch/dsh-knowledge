@@ -298,7 +298,7 @@ export function RagConfigPanel(props: PanelProps): JSX.Element {
             onChange={(e) => { patch({ documentProcessorProvider: e.target.value as KnowledgeConfig['documentProcessorProvider'] }); setProcessorCheckResult(null) }}
           >
             <option value="builtin">{t('processorBuiltin')}</option>
-            <option value="ovis-local">OvisOCR2</option>
+            <option value="ovis-local">Ovis (local)</option>
             <option value="mineru-local">{t('mineruLocalOption')}</option>
             <option value="mineru">{t('mineruOption')}</option>
           </select>

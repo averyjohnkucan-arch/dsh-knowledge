@@ -16,10 +16,10 @@ async function fileSize(path) {
   catch (error) { if (error.code === 'ENOENT') return 0; throw error; }
 }
 
-async function verified(path, asset) {
+export async function verified(path, asset, signal) {
   if (await fileSize(path) !== asset.bytes) return false;
   const hash = createHash('sha256');
-  for await (const chunk of createReadStream(path)) hash.update(chunk);
+  for await (const chunk of createReadStream(path, { signal })) hash.update(chunk);
   return hash.digest('hex') === asset.sha256;
 }
 
@@ -42,6 +42,12 @@ async function lockDownload(path, signal) {
   }
 }
 
+export async function withDownloadLock(path, signal, operation) {
+  const lock = await lockDownload(path, signal);
+  try { return await operation(); }
+  finally { lock.close(); }
+}
+
 async function adoptLegacyPartial(path, partial, bytes) {
   const prefix = basename(path) + '.';
   let best = await fileSize(partial);
@@ -60,7 +66,7 @@ async function adoptLegacyPartial(path, partial, bytes) {
 async function transfer(url, partial, asset, report, signal) {
   let offset = await fileSize(partial);
   if (offset >= asset.bytes) {
-    if (offset === asset.bytes && await verified(partial, asset)) return;
+    if (offset === asset.bytes && await verified(partial, asset, signal)) return;
     await rm(partial, { force: true });
     offset = 0;
   }
@@ -102,7 +108,7 @@ async function transfer(url, partial, asset, report, signal) {
   });
   await pipeline(Readable.fromWeb(response.body), meter, createWriteStream(partial, { flags: offset ? 'a' : 'w' }), { signal: timeout });
   if (size !== asset.bytes) throw new Error('Incomplete download for ' + asset.path);
-  if (!(await verified(partial, asset))) {
+  if (!(await verified(partial, asset, signal))) {
     await rm(partial, { force: true });
     throw new Error('Checksum mismatch for ' + asset.path);
   }
@@ -110,9 +116,8 @@ async function transfer(url, partial, asset, report, signal) {
 
 export async function downloadAsset(url, path, asset, report, signal) {
   await mkdir(dirname(path), { recursive: true });
-  const lock = await lockDownload(path + '.download.sqlite', signal);
-  try {
-    if (await verified(path, asset)) return;
+  return withDownloadLock(path + '.download.sqlite', signal, async () => {
+    if (await verified(path, asset, signal)) return;
     const partial = path + '.part';
     await adoptLegacyPartial(path, partial, asset.bytes);
     for (let attempt = 0; ; attempt++) {
@@ -127,9 +132,7 @@ export async function downloadAsset(url, path, asset, report, signal) {
         await delay(500 * 2 ** attempt, undefined, { signal });
       }
     }
-  } finally {
-    lock.close();
-  }
+  });
 }
 
 // A file becomes visible to inference only after its pinned length and SHA-256 match.

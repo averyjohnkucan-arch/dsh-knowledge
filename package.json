@@ -1,7 +1,7 @@
 {
   "name": "dsh-knowledge",
   "description": "Cherry Studio-style knowledge base system for DeepSeek Harness (DSH): bases, documents, chunking, embeddings (OpenAI-compatible / Ollama / local / lexical fallback), retrieval, model-facing tools, and a browser management panel",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "packageManager": "pnpm@11.7.0",
   "license": "AGPL-3.0",
   "repository": {
@@ -71,6 +71,7 @@
     "LICENSE",
     "docs/releases",
     "docs/restore-and-handoff.md",
+    "docs/managed-ocr3.md",
     "docs/mineru-self-hosted.md",
     "benchmarks",
     "scripts",
@@ -84,6 +85,7 @@
     "src/runtime/ad/*",
     "docs/active-directory.md",
     "src/runtime/weights.json",
+    "src/runtime/ocr3/release.json",
     "src/runtime/ocr/NOTICE.md",
     "src/runtime/ocr/document_ocr/*.py",
     "src/runtime/ocr/runtime-support/*.json",
