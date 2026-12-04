@@ -75,7 +75,7 @@ export function RecommendedLocalStack({ api }: { api: KnowledgeApi }) {
       {(['ocrModel', 'descriptionModel'] as const).map(key => <label key={key} style={style.field}>
         <span style={style.label}>{key === 'ocrModel' ? 'OCR model' : 'Image and chart descriptions'}</span>
         <HarnessModelSelect catalog={catalog} label={key === 'ocrModel' ? 'OCR model' : 'Image and chart descriptions'}
-          empty={key === 'ocrModel' ? 'Built-in text extraction' : 'Off'} value={settings[key]} disabled={busy}
+          empty={key === 'ocrModel' ? 'Automatic' : 'Off'} value={settings[key]} disabled={busy}
           onChange={id => void update({ [key]: id })} />
       </label>)}
       <details><summary style={{cursor:'pointer'}}>Hardware and scheduling</summary>

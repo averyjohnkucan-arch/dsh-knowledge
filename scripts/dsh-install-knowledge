@@ -13,7 +13,7 @@ import tempfile
 import urllib.request
 
 
-VERSION = '1.4.0'
+VERSION = '1.4.1'
 NAME = 'dsh-knowledge'
 ARCHIVE = f'{NAME}-{VERSION}.tgz'
 RELEASE = f'https://github.com/averyjohnkucan-arch/dsh-knowledge/releases/download/v{VERSION}'

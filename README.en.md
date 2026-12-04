@@ -19,9 +19,9 @@ A **knowledge base system** as a standalone, open-source bundle plugin for [Deep
 
 ---
 
-## v1.4.0 highlights — Parallel vectorization
+## v1.4.1 highlights — Automatic setup and registered readers
 
-Fresh activation downloads and verifies Qwen3 Embedding and Qwen3 Reranker and sets up OvisOCR2 on Linux x64. Open **Settings → Local Models** for progress. [Fresh install, backup and maintainer handoff](docs/restore-and-handoff.md)
+Fresh activation downloads and verifies Qwen3 Embedding and Qwen3 Reranker and sets up OvisOCR2 on Linux x64. Open **Settings → Local Models** for progress and to choose registered models for OCR and chart descriptions. [Fresh install, backup and maintainer handoff](docs/restore-and-handoff.md)
 
 On Linux and Windows x64, one-click setup can index different passages concurrently on the CPU, NVIDIA GPU, Intel iGPU and NPU. **Automatic · parallel on available devices** is the default. Devices join when they are available and pass a comparison with the CPU vectors. GPU workers yield for foreground inference. Open **Device scheduling** in a base to see active devices, or choose a single device in **Local Models → Hardware and scheduling**.
 
@@ -127,7 +127,7 @@ Lexical retrieval works without downloading a model. Scanned-document OCR, local
 
 ```bash
 # Local tarball from npm pack
-pnpm_config_ignore_scripts=true dsh plugin --profile <name> add ./dsh-knowledge-1.4.0.tgz
+pnpm_config_ignore_scripts=true dsh plugin --profile <name> add ./dsh-knowledge-1.4.1.tgz
 
 # Local source directory; build it first
 dsh plugin --profile <name> add file:/path/to/dsh-knowledge

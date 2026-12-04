@@ -6,6 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Engine, steps } from './engine.js';
 import { ParallelIndex } from './parallel-index.js';
 import { OcrWorker, installOcr, installedBackend, platformSupported, verifyOcr } from './ocr.js';
+import { readRegisteredPages } from './ocr-readers.js';
 import { models } from '../runtime/assets.js';
 import { pdfBody } from './pdf.js';
 import { askVision, imageMarkdown } from './vision.js';
@@ -238,8 +239,17 @@ export function resumeDocumentSetup(apply) {
     if (rt.store.get(key, {}).status === 'running') startDocumentSetup(key.slice(9), false, apply);
   }
 }
-export function readOcr(bytes, suffix, signal, timeout) {
-  return runtime().ocr.convert(bytes, suffix, signal, timeout);
+export async function readOcr(bytes, suffix, signal, timeout, ctx, name = 'document') {
+  const { ocr, store } = runtime();
+  const settings = store.settings();
+  if (!settings.ocrModel && !settings.descriptionModel) return ocr.convert(bytes, suffix, signal, timeout);
+  if (!ctx) throw new Error('The registered reader requires a running Harness model service.');
+  const deadline = AbortSignal.timeout(timeout);
+  const cancel = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  const local = settings.ocrModel ? undefined : await ocr.convert(bytes, suffix, cancel, timeout);
+  if (local && (local.status !== 'complete' || local.complete_pages !== local.pages)) return local;
+  const ask = (model, role, image, cancellation) => askVision(ctx, model, role, image, cancellation);
+  return readRegisteredPages(bytes, suffix, name, settings, ask, local, cancel);
 }
 export function ocrIdentity() {
   return 'ovis-ocr2-v1/' + (installedBackend(join(root(), 'ocr')) || 'uninstalled');
@@ -330,9 +340,10 @@ export function markdownTitle(title, text) {
   if (!body.trim() || /^#{1,6}\s/.test(body)) return body;
   return '# ' + title.replace(/[\r\n]+/g, ' ').replace(/([\\*_\[\]#<>])/g, '\\$1') + '\n\n' + body;
 }
-export function visionFingerprint() {
+export function visionFingerprint(omitEmpty = false) {
   if (!hasSetup()) return '';
   const { ocrModel, descriptionModel } = runtime().store.settings();
+  if (omitEmpty && !ocrModel && !descriptionModel) return '';
   return JSON.stringify([ocrModel, descriptionModel]);
 }
 export async function readVisual(ctx, bytes, name, kind, signal = new AbortController().signal) {

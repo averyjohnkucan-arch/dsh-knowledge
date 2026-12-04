@@ -1,3 +1,7 @@
+## 1.4.1 — Registered OCR and image descriptions
+
+- Honor the two registered model choices after automatic local OCR setup. A description-only selection keeps the Ovis transcription. Page citations cover the resulting Markdown.
+
 ## 1.4.0 — Parallel vectorization
 
 - Automatically provision and qualify both Qwen search models on fresh activation. Set up OvisOCR2 on Linux x64 and retain setup progress across host restarts. Include a release installer and a restore and maintenance guide.

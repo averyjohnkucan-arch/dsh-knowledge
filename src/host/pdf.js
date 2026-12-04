@@ -23,6 +23,22 @@ function renderRegion(pdf, page, rect, name) {
   }
 }
 
+/** Render the complete page when a registered reader owns OCR or figure descriptions. */
+export async function* renderedPages(bytes, mime, signal) {
+  const pdf = await import('mupdf');
+  const source = pdf.Document.openDocument(bytes, mime);
+  try {
+    const pages = source.countPages();
+    for (let i = 0; i < pages; i++) {
+      signal.throwIfAborted();
+      const page = source.loadPage(i);
+      try {
+        yield { number: i + 1, pages, image: renderRegion(pdf, page, page.getBounds(), 'page-' + (i + 1) + '.png') };
+      } finally { page.destroy(); }
+    }
+  } finally { source.destroy(); }
+}
+
 async function readPage(pdf, page, number, settings, ask, signal) {
   const bounds = page.getBounds();
   const layout = page.toStructuredText('preserve-images,vectors');

@@ -2,9 +2,9 @@
 
 This branch supports DeepSeek Harness `0.2.2-rc.4`, `0.2.2-rc.5` and `0.2.3-alpha.3`. Use Node.js 24.22.3 or the newer version required by your Harness release.
 
-## v1.4.0 highlights — Parallel vectorization
+## v1.4.1 highlights — Automatic setup and registered readers
 
-Install the released bundle in a fresh DSH. Knowledge automatically downloads and verifies the two Qwen search models and sets up OvisOCR2 on Linux x64. Open **Settings → Local Models** for progress. [Fresh install, backup and maintainer handoff](docs/restore-and-handoff.md)
+Install the released bundle in a fresh DSH. Knowledge automatically downloads and verifies the two Qwen search models and sets up OvisOCR2 on Linux x64. Open **Settings → Local Models** for progress and to choose registered models for OCR and chart descriptions. [Fresh install, backup and maintainer handoff](docs/restore-and-handoff.md)
 
 One-click local search defaults to **Automatic · parallel on available devices** on Linux and Windows x64. With a backlog of passages, the CPU, NVIDIA GPU, Intel integrated GPU and NPU can embed different passages at the same time. Setup reuses matching Qwen weights and installs the accelerator runtime if needed. Each accelerator must pass a check against the CPU vectors. The scheduler releases GPU workers for foreground inference.
 
@@ -127,7 +127,7 @@ Lexical retrieval works without downloading a model. Scanned-document OCR, local
 
 ```bash
 # Local tarball from npm pack
-pnpm_config_ignore_scripts=true dsh plugin --profile <name> add ./dsh-knowledge-1.4.0.tgz
+pnpm_config_ignore_scripts=true dsh plugin --profile <name> add ./dsh-knowledge-1.4.1.tgz
 
 # Local source directory; build it first
 dsh plugin --profile <name> add file:/path/to/dsh-knowledge

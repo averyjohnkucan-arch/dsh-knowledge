@@ -21,7 +21,7 @@
 
 ---
 
-## 1.4.0 — 并行向量化
+## 1.4.1 — 并行向量化
 
 在新安装且尚未配置的 DSH 中启用插件后，插件会自动下载并校验 Qwen3 向量模型和重排模型，在 Linux x64 上还会安装并验证 OvisOCR2。可在 **Settings → Local Models** 查看进度。[全新安装、备份和维护交接](docs/restore-and-handoff.md)
 
@@ -100,7 +100,7 @@ dsh plugin --profile <name> add dsh-knowledge
 
 ```bash
 # npm pack 生成的本地安装包
-dsh plugin --profile <name> add ./dsh-knowledge-1.4.0.tgz
+dsh plugin --profile <name> add ./dsh-knowledge-1.4.1.tgz
 
 # 本地源码目录，需要先完成构建
 dsh plugin --profile <name> add file:/path/to/dsh-knowledge

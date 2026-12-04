@@ -23,11 +23,12 @@ export interface ProcessedFile {
 
 export function processorFingerprint(config: KnowledgeConfig): string {
   // Credentials are neither persisted nor used as an artifact identity.
+  const ovisReaders = config.documentProcessorProvider === 'ovis-local' ? visionFingerprint(true) : ''
   return hash(JSON.stringify({
     ocrEnabled: config.ocrEnabled !== false,
     structureV3Charts: config.structureV3Charts ?? true,
     ...(config.embeddingModel === embeddingId ? { markdown: 1, ...(config.documentProcessorProvider !== 'ovis-local' ? { vision: visionFingerprint() } : {}) } : {}),
-    ...(config.documentProcessorProvider === 'ovis-local' ? { ocr: ocrIdentity() } : {}),
+    ...(config.documentProcessorProvider === 'ovis-local' ? { ocr: ocrIdentity(), ...(ovisReaders ? { vision: ovisReaders } : {}) } : {}),
     version: 2, provider: config.documentProcessorProvider,
     host: config.documentProcessorProvider === 'mineru-local' ? config.mineruLocalUrl : config.mineruApiHost,
     tier: config.mineruTier ?? 'basic',
@@ -191,7 +192,7 @@ export async function extractDocumentContent(input: Pick<ProcessFileInput,
     const suffix = pdf || input.mimeType?.split(';')[0]?.trim().toLowerCase() === 'application/pdf' ? 'pdf' : kind
     if (['pdf', 'png', 'jpg', 'jpeg', 'webp', 'tif', 'tiff', 'bmp', 'gif'].includes(suffix)) {
       progress({ stage: 'parsing' })
-      const reply = await readOcr(bytes, suffix, input.signal, config.documentProcessingTimeoutMs ?? 1_800_000)
+      const reply = await readOcr(bytes, suffix, input.signal, config.documentProcessingTimeoutMs ?? 1_800_000, input.visionHost, input.fileName)
       input.signal?.throwIfAborted()
       if (reply.status !== 'complete' || reply.complete_pages !== reply.pages)
         throw Object.assign(new Error(`OCR completed ${reply.complete_pages} of ${reply.pages} pages`), { code: 'ocr_incomplete' })

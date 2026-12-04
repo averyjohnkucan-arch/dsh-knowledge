@@ -11,6 +11,7 @@ const REQUIRED_FILES = [
   'docs/restore-and-handoff.md',
   'src/host/parallel-index.js',
   'src/host/ocr.js',
+  'src/host/ocr-readers.js',
   'docs/active-directory.md',
   'docs/releases/v1.3.0.md',
   'src/runtime/ad/app.js',
