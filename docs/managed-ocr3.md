@@ -1,6 +1,6 @@
 # Managed OvisOCR3 in Knowledge
 
-The integration branch is awaiting the OCR owner’s benchmarked release. The published 1.4.1 package uses OvisOCR2. [Current production release](https://github.com/averyjohnkucan-arch/dsh-knowledge/releases/tag/v1.4.1)
+Knowledge 1.5.0 defaults to OvisOCR3 v0.1.0 for managed OCR on the validated NVIDIA configuration. Its `card-rolling16` profile uses the model card’s document prompt, image processing and decoding settings. The worker can process up to 16 pages concurrently. [OvisOCR3 release](https://github.com/averyjohnkucan-arch/ovis-ocr3-pipeline/releases/tag/v0.1.0) · [Published model card](https://huggingface.co/ATH-MaaS/OvisOCR3)
 
 ## Installation and upgrade
 
