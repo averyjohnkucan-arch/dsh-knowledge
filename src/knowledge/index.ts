@@ -4146,7 +4146,12 @@ export class KnowledgeService extends Service {
   }
 
   async canAccessDocument(user: SessionUser | undefined, documentId: string): Promise<boolean> {
-    if (this.requireStore().getDocument(documentId) === undefined) return false
+    const document = this.requireStore().getDocument(documentId)
+    if (document === undefined) return false
+    const base = this.requireStore().getBase(document.baseId)
+    if (this.authMode !== 'none' && base?.config?.ownerId !== undefined && base.config.ownerId !== '') {
+      if (base.config.shared !== true && (user === undefined || user.id !== base.config.ownerId)) return false
+    }
     if (this.authMode !== 'ad') return true
     return (await this.access.allowed(user, [documentId])).has(documentId)
   }
@@ -4154,6 +4159,10 @@ export class KnowledgeService extends Service {
   async canAccessBase(user: SessionUser | undefined, baseId: string): Promise<boolean> {
     const base = this.requireStore().getBase(baseId)
     if (base === undefined) return false
+    const owner = base.config?.ownerId
+    if (this.authMode !== 'none' && owner !== undefined && owner !== '') {
+      if (base.config?.shared !== true && (user === undefined || user.id !== owner)) return false
+    }
     if (this.authMode !== 'ad') return true
     return this.access.baseVisible(user, base)
   }
