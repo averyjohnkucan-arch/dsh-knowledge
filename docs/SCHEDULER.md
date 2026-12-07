@@ -11,7 +11,20 @@ Status: **design + device probe only** (no runtime device selection shipped yet)
 | Intel Arrow Lake NPU (`/dev/accel0`) | yes | No OpenVINO runtime; onnxruntime-node has no NPU execution provider. |
 | CPU | yes | Qwen3-Embedding-0.6B + bge-reranker-base via onnxruntime-node. |
 
-`python3 -c "import openvino"` fails; OpenVINO is not installed. onnxruntime-node exposes only CPU execution in this build.
+`python3 -c "import openvino"` fails on the system interpreter; onnxruntime-node exposes only CPU execution in this build.
+
+### OpenVINO probe (2026-12-07, venv with openvino 2026.5.0)
+
+```
+devices: ['CPU', 'GPU.0', 'GPU.1']
+CPU    Intel(R) Core(TM) Ultra 9 285HX
+GPU.0  Intel(R) Graphics (iGPU)
+GPU.1  NVIDIA RTX PRO 5000 ... (dGPU)
+```
+
+- The **iGPU is visible to OpenVINO** (`GPU.0`), so iGPU embeddings are a viable next step (convert Qwen3/bge to IR, run a Python worker on `GPU.0`).
+- The **NPU is not exposed**: `/dev/accel0` exists but OpenVINO lists no `NPU` device, and Ubuntu has no `intel-npu-driver`/`level-zero-npu` packages in its repositories. NPU support needs the Intel NPU driver + OpenVINO NPU plugin installed outside apt; until then NPU inference cannot be claimed.
+- `python3-venv` was missing and was installed; the venv lives at `/tmp/ov` for probes (not a product dependency).
 
 ## Intended policy
 
