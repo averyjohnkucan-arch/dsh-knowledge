@@ -31,6 +31,7 @@ import { DirectorySyncScheduler } from './directory-sync-scheduler.js'
 import type { ConfigOverrides } from './domain.js'
 import {
   DEFAULT_LOCAL_MODEL,
+  yieldToInteractiveEmbedding,
   disposeLocalModelWorker,
   embedTexts,
   expandHomePath,
