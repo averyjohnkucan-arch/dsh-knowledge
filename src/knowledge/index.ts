@@ -1883,6 +1883,17 @@ export class KnowledgeService extends Service {
     }
     job.done = true
     job.current = ''
+    try {
+      const base = this.requireStore().getBase(job.baseId)
+      this.notify(
+        base?.config?.ownerId !== undefined && base.config.ownerId !== '' ? base.config.ownerId : 'public',
+        'import',
+        `Import finished: ${base?.name ?? job.baseId}`,
+        `${job.imported} imported, ${job.skipped} skipped, ${job.errors.length} failed${job.cancelled ? ' (cancelled)' : ''}`,
+      )
+    } catch {
+      // notifications are best-effort
+    }
   }
 
   private pruneJobs(): void {
@@ -3246,6 +3257,17 @@ export class KnowledgeService extends Service {
     }
     job.done = true
     job.current = ''
+    try {
+      const base = this.requireStore().getBase(job.baseId)
+      this.notify(
+        base?.config?.ownerId !== undefined && base.config.ownerId !== '' ? base.config.ownerId : 'public',
+        'import',
+        `Import finished: ${base?.name ?? job.baseId}`,
+        `${job.imported} imported, ${job.skipped} skipped, ${job.errors.length} failed${job.cancelled ? ' (cancelled)' : ''}`,
+      )
+    } catch {
+      // notifications are best-effort
+    }
   }
 
   async reindexDocuments(ids: readonly string[]): Promise<ReindexDocumentsResult> {
@@ -4179,6 +4201,23 @@ export class KnowledgeService extends Service {
     }
     if (this.authMode !== 'ad') return true
     return this.access.baseVisible(user, base)
+  }
+
+  /** Best-effort in-app notification for long-running work. */
+  notify(userId: string, kind: string, title: string, body: string): void {
+    try {
+      this.requireStore().addNotification({ id: crypto.randomUUID(), userId, kind, title, body, at: Date.now() })
+    } catch {
+      // ignore
+    }
+  }
+
+  notifications(userId: string, limit = 50): Array<{ id: string; userId: string; kind: string; title: string; body: string; at: number; read: boolean }> {
+    return this.requireStore().listNotifications(userId, limit)
+  }
+
+  markNotificationRead(id: string, userId: string): void {
+    this.requireStore().markNotificationRead(id, userId)
   }
 
   /** Admin usage summary (per user/kind counts, tokens, total ms). */

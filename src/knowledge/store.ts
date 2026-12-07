@@ -192,6 +192,9 @@ export interface Store {
   chunkCountsByDoc(baseIds: readonly string[]): Map<string, number>
   recordUsage(userId: string, kind: string, tokens: number, ms: number): void
   usageSummary(): Array<{ userId: string; kind: string; count: number; tokens: number; totalMs: number; lastAt: number }>
+  addNotification(notification: { id: string; userId: string; kind: string; title: string; body: string; at: number }): void
+  listNotifications(userId: string, limit?: number): Array<{ id: string; userId: string; kind: string; title: string; body: string; at: number; read: boolean }>
+  markNotificationRead(id: string, userId: string): void
   usageTimeseries(days: number): UsageTimeseriesPoint[]
   /** Per-doc chunk presence + embedding coverage in one pass (document lists). */
   docChunkStatus(baseId: string): { withChunks: Set<string>; missingEmbedding: Set<string> }
@@ -562,6 +565,18 @@ class DomainStore implements Store {
 
   usageSummary(): Array<{ userId: string; kind: string; count: number; tokens: number; totalMs: number; lastAt: number }> {
     return this.chunkDb.usageSummary()
+  }
+
+  addNotification(notification: { id: string; userId: string; kind: string; title: string; body: string; at: number }): void {
+    this.chunkDb.addNotification(notification)
+  }
+
+  listNotifications(userId: string, limit = 50): Array<{ id: string; userId: string; kind: string; title: string; body: string; at: number; read: boolean }> {
+    return this.chunkDb.listNotifications(userId, limit)
+  }
+
+  markNotificationRead(id: string, userId: string): void {
+    this.chunkDb.markNotificationRead(id, userId)
   }
 
   usageTimeseries(days: number): UsageTimeseriesPoint[] {
@@ -970,6 +985,10 @@ class MemoryStore implements Store {
   usageSummary(): Array<{ userId: string; kind: string; count: number; tokens: number; totalMs: number; lastAt: number }> {
     return []
   }
+
+  addNotification(_notification: { id: string; userId: string; kind: string; title: string; body: string; at: number }): void {}
+  listNotifications(_userId: string, _limit = 50): Array<{ id: string; userId: string; kind: string; title: string; body: string; at: number; read: boolean }> { return [] }
+  markNotificationRead(_id: string, _userId: string): void {}
 
   usageTimeseries(_days: number): UsageTimeseriesPoint[] {
     // Memory stores do not persist usage.

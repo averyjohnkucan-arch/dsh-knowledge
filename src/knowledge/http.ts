@@ -289,7 +289,7 @@ function requiredPermission(method: string, segments: string[]): Permission | un
   const first = segments[0] ?? ''
   const isReadOnlyGet = method === 'GET' && [
     'config', 'groups', 'stats', 'indexing-status', 'knowledge-toggle', 'default-base', 'setup-status',
-    'bases', 'documents', 'import-directory', 'reindex', 'local-model-status',
+    'bases', 'documents', 'import-directory', 'reindex', 'local-model-status', 'notifications',
   ].includes(first)
   if (isReadOnlyGet) return 'read'
   if (method === 'POST' && first === 'search' && segments.length === 1) return 'read'

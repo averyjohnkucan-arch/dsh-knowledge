@@ -410,6 +410,8 @@ export class ChunkDatabase implements RetrievalLane {
     this.db.exec('CREATE TABLE IF NOT EXISTS chunk_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
     this.db.exec('CREATE TABLE IF NOT EXISTS usage_event (user_id TEXT NOT NULL, kind TEXT NOT NULL, at INTEGER NOT NULL, tokens INTEGER NOT NULL DEFAULT 0, ms INTEGER NOT NULL DEFAULT 0)')
     this.db.exec('CREATE INDEX IF NOT EXISTS usage_event_user ON usage_event(user_id, at)')
+    this.db.exec('CREATE TABLE IF NOT EXISTS notification (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, at INTEGER NOT NULL, read INTEGER NOT NULL DEFAULT 0)')
+    this.db.exec('CREATE INDEX IF NOT EXISTS notification_user ON notification(user_id, at)')
     if (this.readMeta('fts_rowid_migrated') === '1') return
 
     const columns = this.db.prepare('PRAGMA table_info(chunk)').all() as Array<{ name: string }>
@@ -497,6 +499,21 @@ export class ChunkDatabase implements RetrievalLane {
       buckets.push(byDate.get(date) ?? { date, searches: 0, tokens: 0, totalMs: 0 })
     }
     return buckets
+  }
+
+  addNotification(notification: { id: string; userId: string; kind: string; title: string; body: string; at: number }): void {
+    this.db.prepare('INSERT OR REPLACE INTO notification(id, user_id, kind, title, body, at, read) VALUES (?, ?, ?, ?, ?, ?, 0)')
+      .run(notification.id, notification.userId, notification.kind, notification.title, notification.body, notification.at)
+  }
+
+  listNotifications(userId: string, limit = 50): Array<{ id: string; userId: string; kind: string; title: string; body: string; at: number; read: boolean }> {
+    return (this.db.prepare('SELECT id, user_id AS userId, kind, title, body, at, read FROM notification WHERE user_id = ? ORDER BY at DESC LIMIT ?')
+      .all(userId, Math.max(1, Math.min(200, limit))) as Array<{ id: string; userId: string; kind: string; title: string; body: string; at: number; read: number }>)
+      .map(row => ({ ...row, read: row.read === 1 }))
+  }
+
+  markNotificationRead(id: string, userId: string): void {
+    this.db.prepare('UPDATE notification SET read = 1 WHERE id = ? AND user_id = ?').run(id, userId)
   }
 
   private readMeta(key: string): string | undefined {
