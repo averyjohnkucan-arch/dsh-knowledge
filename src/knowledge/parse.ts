@@ -370,8 +370,10 @@ async function parsePdf(buffer: Uint8Array): Promise<string> {
     console.warn(`[dsh-knowledge] OCR failed for a scanned PDF: ${ocrFailure.message}`)
   }
   if (ocrFailure !== undefined) {
-    throw Object.assign(new Error(`PDF contains no extractable text and OCR failed: ${ocrFailure.message}`),
-      { code: (ocrFailure as { code?: string }).code ?? 'ocr_failed' })
+    const message = primaryError !== null
+      ? `PDF parsing failed: ${primaryError.message} (OCR fallback also failed: ${ocrFailure.message})`
+      : `PDF contains no extractable text and OCR failed: ${ocrFailure.message}`
+    throw Object.assign(new Error(message), { code: (ocrFailure as { code?: string }).code ?? 'ocr_failed' })
   }
   if (primaryError !== null) {
     throw new Error(`PDF parsing failed: ${primaryError.message}`)
