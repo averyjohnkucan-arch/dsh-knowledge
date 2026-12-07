@@ -50,9 +50,16 @@ async function mockBackend(users: Record<string, { password: string; groups: str
   return MockAdBackend.load(file)
 }
 
-const SMB = { server: 'dc1.kb.example', share: 'Data', prefix: 'Engineering', localRoot: '/srv/kb' }
+const SMB = { server: 'dc1.kb.example', share: 'Data', prefix: 'Engineering', localRoot: '/srv/kb', verifyFiles: true }
 
 describe('probeForDocument', () => {
+  it('probes the containing folder by default (no file digest)', () => {
+    const probe = probeForDocument(store, base('b', { smb: { server: 'dc1.kb.example', share: 'Data', localRoot: '/srv/kb' } }), doc('d', 'b', {
+      sourceType: 'file', sourcePath: '/srv/kb/note.md', sourceHash: 'a'.repeat(64),
+    }))
+    expect(probe).toEqual({ server: 'dc1.kb.example', share: 'Data', parts: [], directory: true })
+  })
+
   const store = fakeStore([], [])
   it('maps a file under localRoot to prefix-relative SMB parts', () => {
     const probe = probeForDocument(store, base('b', { smb: SMB }), doc('d', 'b', {
@@ -73,7 +80,7 @@ describe('probeForDocument', () => {
     const localStore = fakeStore([], documents)
     const derived = base('b', { smb: { server: 'dc1', share: 'Data', prefix: 'Engineering' } })
     expect(probeForDocument(localStore, derived, documents[2]!)).toMatchObject({
-      parts: ['Engineering', 'team', 'a.md'], directory: false, digest: 'b'.repeat(64),
+      parts: ['Engineering', 'team'], directory: true,
     })
     expect(probeForDocument(localStore, derived, documents[1]!)).toMatchObject({
       parts: ['Engineering', 'team'], directory: true,

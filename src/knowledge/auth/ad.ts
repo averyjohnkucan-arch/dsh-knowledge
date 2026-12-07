@@ -230,6 +230,7 @@ export function globMatch(pattern: string, path: string): boolean {
 
 function run(command: string, args: string[], input: string, ticket: string, timeout: number): Promise<string> {
   return new Promise((resolve, reject) => {
+    const started = Date.now()
     const child = spawn(command, args, {
       env: { ...process.env, KRB5CCNAME: `FILE:${ticket}` },
       stdio: ['pipe', 'pipe', 'ignore'],

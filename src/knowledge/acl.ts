@@ -68,12 +68,15 @@ export function probeForDocument(
   const relativeParts = splitParts(rel.replace(/\\/g, '/'))
   if (relativeParts === undefined) return 'deny'
   const directory = doc.sourceType === 'directory'
-  if (!directory) {
+  if (!directory && smb.verifyFiles === true) {
     const digest = doc.sourceHash ?? doc.processing?.sourceHash
     if (digest === undefined || !/^[a-f0-9]{64}$/.test(digest)) return 'deny'
     return { server: smb.server, share: smb.share, parts: [...prefix, ...relativeParts], directory: false, digest }
   }
-  return { server: smb.server, share: smb.share, parts: [...prefix, ...relativeParts], directory: true }
+  // Fast default: prove access to the containing folder. Share and folder
+  // ACLs still apply; per-file ACLs need `smb.verifyFiles: true`.
+  const parent = directory ? relativeParts : relativeParts.slice(0, -1)
+  return { server: smb.server, share: smb.share, parts: [...prefix, ...parent], directory: true }
 }
 
 /** Walk up to the topmost directory container that carries a source path. */

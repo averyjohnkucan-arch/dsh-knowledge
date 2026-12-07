@@ -88,6 +88,8 @@ export const baseConfigSchema = z.object({
     share: z.string().min(1),
     prefix: z.string().optional(),
     localRoot: z.string().optional(),
+    /** Read and hash each file over SMB (slow, exact) instead of probing its folder. */
+    verifyFiles: z.boolean().optional(),
   }).optional(),
   /** Microsoft Graph drive source for a SharePoint/OneDrive base. */
   sharepoint: z.object({

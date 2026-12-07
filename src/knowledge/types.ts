@@ -54,6 +54,8 @@ export interface SmbCoordinates {
   readonly share: string
   /** Directory inside the share that corresponds to the imported root. */
   readonly prefix?: string
+  /** Read and hash each file over SMB (exact, slow) instead of probing its folder. */
+  readonly verifyFiles?: boolean
   /** Local filesystem root the imported documents came from. When absent, the
    *  root is derived from the base's top-level directory container. */
   readonly localRoot?: string
