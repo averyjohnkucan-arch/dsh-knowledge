@@ -36,6 +36,7 @@ function stubKnowledge(overrides: Partial<{
   enabled: boolean
   baseCount: number
   autoRetrieve: boolean
+  autoRetrieveMode: 'first' | 'every' | 'manual'
   autoRetrieveCitation: boolean
   rerank: { model: string; baseUrl: string; apiKey: string } | undefined
   rerankByBase: Record<string, { model: string; baseUrl: string; apiKey: string }>
@@ -61,7 +62,7 @@ function stubKnowledge(overrides: Partial<{
       const allowed = new Set(overrides.scope)
       return { all, enabled: all.filter(base => allowed.has(base.id)), baseIds: overrides.scope }
     },
-    getConfig: () => ({ autoRetrieve: overrides.autoRetrieve ?? true, autoRetrieveCitation: overrides.autoRetrieveCitation ?? true }) as never,
+    getConfig: () => ({ autoRetrieve: overrides.autoRetrieve ?? true, autoRetrieveMode: overrides.autoRetrieveMode ?? 'every', autoRetrieveCitation: overrides.autoRetrieveCitation ?? true }) as never,
     getConfigFor: (baseId?: string) => {
       const baseRerank = baseId !== undefined ? overrides.rerankByBase?.[baseId] : undefined
       return {
@@ -74,6 +75,7 @@ function stubKnowledge(overrides: Partial<{
     },
     enabledScope: () => overrides.scope,
     rerankSettings: () => overrides.rerank,
+    omittedFor: () => new Set<string>(),
     warn: overrides.warn ?? (() => {}),
     search: overrides.search ?? (async () => ({ query: '', mode: 'lexical', total: 0, reranked: false, elapsedMs: 0, hits: [] })),
   } as unknown as KnowledgeService
@@ -152,6 +154,29 @@ describe('autoRetrieveBackground', () => {
     message!.commit()
     expect(await buildAutoRetrieveMessage(first, agent, query)).toBeUndefined()
     expect(await buildAutoRetrieveMessage(second, agent, query)).toBeDefined()
+  })
+
+  it('never injects automatically in manual mode', async () => {
+    const search = async (): Promise<SearchResult> => ({
+      query: 'q', mode: 'lexical', total: 1, reranked: false, elapsedMs: 0,
+      hits: [hit('报销流程和发票要求', 0.95)],
+    })
+    const knowledge = stubKnowledge({ search, autoRetrieveMode: 'manual' })
+    const agent = stubAgent()
+    expect(await buildAutoRetrieveMessage(knowledge, agent, '请说明报销流程和发票要求')).toBeUndefined()
+  })
+
+  it('injects only the first message in first mode', async () => {
+    const search = async (): Promise<SearchResult> => ({
+      query: 'q', mode: 'lexical', total: 1, reranked: false, elapsedMs: 0,
+      hits: [hit('报销流程和发票要求', 0.95)],
+    })
+    const knowledge = stubKnowledge({ search, autoRetrieveMode: 'first' })
+    const agent = stubAgent()
+    const first = await buildAutoRetrieveMessage(knowledge, agent, '请说明报销流程和发票要求')
+    expect(first).toBeDefined()
+    first!.commit()
+    expect(await buildAutoRetrieveMessage(knowledge, agent, '另一条完全不同的问题')).toBeUndefined()
   })
 
   it('requires approval only for permanent delete tools', () => {
