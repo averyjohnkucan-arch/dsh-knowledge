@@ -64,12 +64,15 @@ export function citationLabel(title: string, page?: number): string {
  * Relative path of the raw route. Returns `undefined` for an invalid id so a
  * caller can never assemble a traversal-shaped URL.
  */
-export function originalSourcePath(documentId: string, pageIndex?: number): string | undefined {
+export function originalSourcePath(documentId: string, pageIndex?: number, chunkId?: string): string | undefined {
   if (!isValidDocumentId(documentId)) return undefined
   const page = pageIndex !== undefined && Number.isSafeInteger(pageIndex) && pageIndex >= 0
     ? `#page=${String(pageIndex + 1)}`
     : ''
-  return `${ORIGINAL_SOURCE_ROUTE}/${encodeURIComponent(documentId)}/raw?inline=1${page}`
+  const chunk = chunkId !== undefined && /^[A-Za-z0-9_-]{1,160}$/.test(chunkId)
+    ? `&chunk=${encodeURIComponent(chunkId)}`
+    : ''
+  return `${ORIGINAL_SOURCE_ROUTE}/${encodeURIComponent(documentId)}/raw?inline=1${chunk}${page}`
 }
 
 /** Parse an origin, rejecting credentials, non-http(s) schemes, and path parts. */
@@ -96,10 +99,11 @@ export function originalSourceUrl(
   origin: string | undefined,
   documentId: string,
   pageIndex?: number,
+  chunkId?: string,
 ): string | undefined {
   if (origin === undefined) return undefined
   const base = sameOrigin(origin)
-  const path = originalSourcePath(documentId, pageIndex)
+  const path = originalSourcePath(documentId, pageIndex, chunkId)
   if (base === undefined || path === undefined) return undefined
   return new URL(path, base).href
 }
@@ -205,7 +209,7 @@ export function originalCitationFor(
   if (document.sourceType !== 'file' || document.rawFilePath === undefined) return undefined
   if (origin === undefined) return undefined
   const pageIndex = isPdf(document) ? citationPageIndex(hit, document.processing?.revision) : undefined
-  const href = originalSourceUrl(origin, document.id, pageIndex)
+  const href = originalSourceUrl(origin, document.id, pageIndex, hit.chunkId)
   if (href === undefined) return undefined
   const title = document.fileName ?? document.title
   if (isPdf(document)) {

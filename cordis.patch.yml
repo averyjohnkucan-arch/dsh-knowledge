@@ -20,7 +20,7 @@
         embeddingProvider: local
         embeddingBaseUrl: ''
         rerankModel: local:Xenova/bge-reranker-base
-        rerankCandidates: 12
+        rerankCandidates: 0
         embeddingModel: onnx-community/Qwen3-Embedding-0.6B-ONNX
         embeddingApiKey: ''
         chunkSize: 800

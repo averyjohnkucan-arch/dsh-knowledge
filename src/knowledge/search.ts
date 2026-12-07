@@ -27,6 +27,18 @@ const LANE_CANDIDATE_CAP = 200
 
 const SEARCH_EVIDENCE_TOKENS = 768
 
+/** Deterministic query embeddings, keyed by model+text (LRU-bounded). */
+const queryVectorCache = new Map<string, number[]>()
+const QUERY_VECTOR_CACHE_MAX = 256
+
+function cacheQueryVector(key: string, vector: readonly number[]): void {
+  if (queryVectorCache.size >= QUERY_VECTOR_CACHE_MAX) {
+    const oldest = queryVectorCache.keys().next().value
+    if (oldest !== undefined) queryVectorCache.delete(oldest)
+  }
+  queryVectorCache.set(key, [...vector])
+}
+
 export class KnowledgeSearch {
   private readonly reranker: SearchReranker
 
@@ -113,6 +125,16 @@ export class KnowledgeSearch {
           : store.listBases().map(base => base.id)
       const poolSize = Math.min(Math.max(topK * 4, 20), LANE_CANDIDATE_CAP)
 
+      // Lexical retrieval is independent of the query embedding: start both at
+      // once so a slow embed never serialises the BM25 lane. Results and their
+      // order are identical; only the wall clock overlaps.
+      const wantLexical = requestedMode !== 'vector'
+      const lexicalSoon = wantLexical
+        ? lane.lexical(query, scope, poolSize, documentFilter, deadlineAt)
+            .then(hits => ({ hits }))
+            .catch((error: unknown) => ({ error }))
+        : undefined
+
       const queryVector = (requestedMode === 'vector' || requestedMode === 'hybrid' || requestedMode === 'auto') && config.embeddingProvider !== 'none'
         ? await this.embedQuery(config, query, signal)
         : undefined
@@ -151,17 +173,18 @@ export class KnowledgeSearch {
       // vector lane returned zero rows: a successful empty lane is distinct
       // from a failed lane in the public contract.
       let lex: Awaited<ReturnType<typeof lane.lexical>> | undefined
-      if (requestedMode !== 'vector' || vec === undefined) {
+      if (lexicalSoon !== undefined && (requestedMode !== 'vector' || vec === undefined)) {
         lexicalAttempted = true
-        try {
-          lex = await lane.lexical(query, scope, poolSize, documentFilter, deadlineAt)
+        const settled = await lexicalSoon
+        if ('hits' in settled) {
+          lex = settled.hits
           lexicalSucceeded = true
           lexicalReturned = lex.hits.length
           total = Math.max(total, lex.total)
           for (const hit of lex.hits) if (!byId.has(hit.id)) byId.set(hit.id, hit)
-        } catch (error) {
-          lexicalError = retrievalErrorCode(error)
-          this.warn(`lexical retrieval failed: ${safeErrorMessage(error)}`)
+        } else {
+          lexicalError = retrievalErrorCode(settled.error)
+          this.warn(`lexical retrieval failed: ${safeErrorMessage(settled.error)}`)
         }
       }
 
@@ -360,11 +383,15 @@ export class KnowledgeSearch {
   }
 
   private async embedQuery(config: KnowledgeConfig, query: string, signal?: AbortSignal): Promise<number[] | undefined> {
+    const cacheKey = `${config.embeddingProvider}\u0000${config.embeddingBaseUrl}\u0000${config.embeddingModel}\u0000${query}`
+    const cached = queryVectorCache.get(cacheKey)
+    if (cached !== undefined) return [...cached]
     try {
       const [vector] = await embedTexts(
         config.embeddingProvider, config.embeddingBaseUrl, config.embeddingModel, config.embeddingApiKey, [query], signal,
       )
       throwIfAborted(signal)
+      cacheQueryVector(cacheKey, vector)
       return vector
     } catch (error) {
       throwIfAborted(signal)

@@ -146,7 +146,7 @@ export const Config: Schema<Config> = Schema.object({
   embeddingModel: Schema.string().default('onnx-community/Qwen3-Embedding-0.6B-ONNX'),
   embeddingApiKey: Schema.string().default(''),
   rerankModel: Schema.string().default('local:Xenova/bge-reranker-base'),
-  rerankCandidates: Schema.number().default(12),
+  rerankCandidates: Schema.number().default(0),
   rerankBaseUrl: Schema.string().default(''),
   rerankApiKey: Schema.string().default(''),
   localRerankTimeoutMs: Schema.number().default(60000),

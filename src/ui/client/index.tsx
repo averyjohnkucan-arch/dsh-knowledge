@@ -14,6 +14,7 @@ import { LocalModelsSection } from './LocalModelsSection.js'
 import { en, zh } from './locales.js'
 import { createKnowledgePanelStore } from './panel-store.js'
 import { createDirectoryActions } from './directory-actions.js'
+import { installKnowledgeSource } from './source-viewer.js'
 
 /** Dictionary namespace owned by this plugin. */
 const NS = 'settings.knowledge'
@@ -33,6 +34,7 @@ export const inject = ['slots', 'locale']
 
 /** Register the knowledge sidebar action and its overlay panel. */
 export function apply(ctx: Context): void {
+  installKnowledgeSource(ctx)
   const slots = ctx.get('slots') as SlotsService | undefined
   const locale = ctx.get('locale') as LocaleService | undefined
   if (slots === undefined || locale === undefined) return
