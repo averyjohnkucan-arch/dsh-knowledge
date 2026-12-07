@@ -1,0 +1,37 @@
+# Changelog
+
+## 2.0.0
+
+Ground-up rebuild of the knowledge plugin on the upstream baseline.
+
+- **Ingestion** — one pipeline for uploads, folder sync and SharePoint:
+  parse → Markdown → heading-aware chunks with page/character provenance →
+  embeddings → index. Statuses: pending / parsing / indexing / ready / failed.
+- **OCR** — PDF text layers via pdf.js; pages without text rasterized with
+  mupdf and OCR'd by tesseract.js or an external endpoint; the managed
+  **OvisOCR3** pipeline is supported end-to-end (whole-PDF requests, page
+  results, partial-page review warnings) and auto-discovered from the v1
+  install.
+- **Auth** — `none`, `local` (scrypt admin password), `ad` (Kerberos kinit +
+  Samba LDAP nested group policy). Sessions on HttpOnly cookies; switching
+  mode clears sessions.
+- **Per-user permissions** — folder bases are checked against SMB3 ACLs with
+  the user's own ticket (digest-verified, 60 s cache); SharePoint bases use
+  the ACL snapshot recorded at sync. Retrieval filters candidates before
+  ranking and re-checks the winners.
+- **Sources** — internal uploads, external folders (periodic reconcile), and
+  SharePoint via Microsoft Graph delta sync (app-only) with permission
+  snapshots.
+- **Retrieval** — FTS5 BM25 + vector cosine fused by weighted RRF, optional
+  remote reranker, token/threshold controls, exact citation links.
+- **ACL strategies** — prefilter and postfilter permission checks, selectable
+  per search; benchmarked with identical results (postfilter ~42% lower p50
+  when most documents are visible).
+- **Panel** — bases, documents, import, sync, search, source viewer with
+  verified highlight and pulse, sign-in, settings.
+- **Tools** — `knowledge_search`, `knowledge_read_document`,
+  `knowledge_list_bases`, `knowledge_stats`.
+- **Migration** — reads v1 `<DSH_HOME>/storages/knowledge.json` overrides;
+  leaves the v1 database untouched.
+- **Tests** — 33 unit tests (chunking, store, parse/OCR, retrieval, ACL, AD
+  mock, SharePoint mock, folders, migration, citations).

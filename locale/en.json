@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Knowledge base",
+    "description": "Document knowledge base with OCR ingestion to Markdown, Active Directory sign-in, per-user permission checks on folder and SharePoint sources, hybrid retrieval, and a management panel.",
+    "detail": "docs/DETAIL.md"
+  }
+}

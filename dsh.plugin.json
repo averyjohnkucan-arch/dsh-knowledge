@@ -1,0 +1,9 @@
+{
+  "name": "dsh-knowledge",
+  "version": "2.0.0",
+  "description": "Knowledge base for DeepSeek Harness: OCR ingestion, Active Directory access control, folder and SharePoint sources, hybrid retrieval.",
+  "entry": {
+    "name": "dsh-knowledge/knowledge",
+    "inject": ["webServer"]
+  }
+}

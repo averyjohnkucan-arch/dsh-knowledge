@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "知识库",
+    "description": "支持 OCR 转 Markdown、Active Directory 登录、按用户权限检索文件夹与 SharePoint 文档、混合检索和管理面板的文档知识库。",
+    "detail": "docs/DETAIL.md"
+  }
+}

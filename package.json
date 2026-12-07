@@ -1,0 +1,86 @@
+{
+  "name": "dsh-knowledge",
+  "description": "Knowledge base for DeepSeek Harness: OCR ingestion to Markdown, Active Directory authentication, permissioned folder and SharePoint sources, hybrid retrieval, and a management panel.",
+  "version": "2.0.0",
+  "private": true,
+  "license": "AGPL-3.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "main": "lib/knowledge/index.js",
+  "exports": {
+    ".": {
+      "types": "./lib/types/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./knowledge": {
+      "types": "./lib/types/knowledge/index.d.ts",
+      "default": "./lib/knowledge/index.js"
+    },
+    "./tool-knowledge": {
+      "types": "./lib/types/tool-knowledge/index.d.ts",
+      "default": "./lib/tool-knowledge/index.js"
+    },
+    "./client": {
+      "types": "./lib/types/ui/client/index.d.ts",
+      "default": "./lib/client.js"
+    },
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-primitives"
+      ]
+    }
+  },
+  "files": [
+    "lib",
+    "cordis.patch.yml",
+    "locale",
+    "icon.svg",
+    "docs",
+    "README.md",
+    "DESIGN.md",
+    "src/runtime",
+    "!lib/testing.js",
+    "!lib/testing.js.map"
+  ],
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.mjs",
+    "prepack": "node build.mjs"
+  },
+  "dependencies": {
+    "@deepseek-ai/cordis": "~4.1.0",
+    "@deepseek-ai/dsh-host-webserver": "0.2.2-rc.4",
+    "@deepseek-ai/dsh-tools": "0.2.2-rc.4",
+    "jszip": "^3.10.1",
+    "mammoth": "^1.8.0",
+    "mupdf": "^1.28.0",
+    "pdfjs-dist": "^4.10.38",
+    "tesseract.js": "^7.0.0",
+    "turndown": "^7.2.4"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.9.0",
+    "@types/turndown": "^5.0.5"
+  }
+}

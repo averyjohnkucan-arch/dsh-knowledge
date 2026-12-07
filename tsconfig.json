@@ -1,0 +1,41 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "lib": [
+      "ES2023",
+      "DOM"
+    ],
+    "jsx": "react-jsx",
+    "strict": true,
+    "noUncheckedIndexedAccess": false,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "allowSyntheticDefaultImports": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "noEmit": true,
+    "types": [
+      "node"
+    ],
+    "baseUrl": ".",
+    "paths": {
+      "@deepseek-ai/cordis": [
+        "/home/user/.npm/_npx/ce97ecef3c2766c7/node_modules/@deepseek-ai/cordis/lib/types/index.d.ts"
+      ],
+      "@deepseek-ai/dsh-tools": [
+        "/home/user/.npm/_npx/ce97ecef3c2766c7/node_modules/@deepseek-ai/dsh-tools/lib/types/index.d.ts"
+      ],
+      "@deepseek-ai/dsh-host-webserver": [
+        "/home/user/.npm/_npx/ce97ecef3c2766c7/node_modules/@deepseek-ai/dsh-host-webserver/lib/types/index.d.ts"
+      ],
+      "@deepseek-ai/schemastery": [
+        "/home/user/.npm/_npx/ce97ecef3c2766c7/node_modules/@deepseek-ai/schemastery/lib/types/index.d.ts"
+      ]
+    }
+  },
+  "include": [
+    "src"
+  ]
+}

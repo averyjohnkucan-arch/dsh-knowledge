@@ -1,0 +1,29 @@
+# dsh-knowledge v2 bundle patch: the host knowledge service, the
+# model-facing tools, and the browser panel (package root). Upper patch
+# layers may override any row by id.
+
+- insert:
+    - id: knowledge
+      name: dsh-knowledge/knowledge
+      config:
+        embeddingProvider: none
+        embeddingBaseUrl: ''
+        embeddingModel: ''
+        embeddingApiKey: ''
+        chunkSize: 800
+        chunkOverlap: 100
+        topK: 4
+        searchMode: auto
+        keepInternalMarkdown: true
+        ocrEnabled: true
+        ocrProvider: tesseract
+        ocrLanguage: eng
+        authMode: none
+        allowLocalAdmin: true
+        localModelCacheDir: ''
+
+    - id: tool-knowledge
+      name: dsh-knowledge/tool-knowledge
+
+    - id: ui-knowledge
+      name: dsh-knowledge

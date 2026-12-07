@@ -1,0 +1,69 @@
+# Release checklist — 2.0.0
+
+Artifacts in this directory:
+
+- `dsh-knowledge-2.0.0.tgz` — installable bundle (contains `lib/`, `src/runtime/`,
+  locales, icon and docs).
+- `lib/` — built host entries (`lib/knowledge`, `lib/tool-knowledge`) and the
+  browser bundle (`lib/client.js`).
+- git tag `v2.0.0` on the initial commit.
+
+## Install on a fresh profile
+
+```bash
+dsh plugin --profile <name> add /absolute/path/dsh-knowledge-2.0.0.tgz
+```
+
+The profile's `pnpm-workspace.yaml` must allow the tesseract.js install script:
+
+```yaml
+allowBuilds:
+  tesseract.js: true
+```
+
+Then add `@deepseek-ai/dsh-web-app` to the profile's `dsh.profile.bundles` if
+the profile is not a web profile, and boot:
+
+```bash
+dsh <profile> --port 3093 --no-open
+```
+
+## Publish
+
+This environment has no GitHub or npm credentials, so pushing is intentionally
+left to the operator:
+
+```bash
+# GitHub (fork or new repository)
+git remote add origin git@github.com:<owner>/dsh-knowledge.git
+git push -u origin main --tags
+
+# npm (only the package owner can publish dsh-knowledge)
+npm publish --access public
+```
+
+`package.json` keeps `"private": true` so an accidental publish cannot happen;
+remove it for a deliberate npm release.
+
+## Verification performed
+
+- 35 unit tests (`node --test tests/*.test.mjs`) pass.
+- Fresh profile **kb2test** (linked source): boot, panel, base creation, folder
+  sync, PDF text-layer import, search, source viewer highlight, AD mock sign-in
+  with per-user SMB filtering, permission-separated settings access.
+- Fresh profile **kb2pkg** (packed tarball): boot, API status, bundle rows
+  active; no version-exemption warnings.
+- Real OvisOCR3 pipeline: scanned PDF → Markdown with page anchors, 34.6 s
+  first-document latency (model startup), warm worker after.
+- OCR: mupdf render + tesseract.js smoke test on a rendered page.
+- ACL strategy benchmark (`scripts/benchmark-acl.mjs`): prefilter vs
+  postfilter, identical results, postfilter ~42% lower p50 at 60% visibility
+  (see `docs/benchmarks.md`).
+
+## Not verified here
+
+- A real domain controller (Kerberos kinit + Samba LDAP/SMB) — the Samba
+  backend is implemented and documented but needs a domain to exercise.
+- A live SharePoint tenant (Graph app-only token, delta, item permissions) —
+  covered by a fixture test, not by a real tenant.
+- Local ONNX embeddings from v1 are out of scope for 2.0.0.

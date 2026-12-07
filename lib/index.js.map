@@ -1,0 +1,7 @@
+{
+  "version": 3,
+  "sources": ["../src/index.ts"],
+  "sourcesContent": ["/** Host loader entry for the browser implementation exported from `./client`. */\nexport function apply(): void {}\n"],
+  "mappings": ";AACO,SAAS,QAAc;AAAC;",
+  "names": []
+}
