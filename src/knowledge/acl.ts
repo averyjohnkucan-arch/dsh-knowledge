@@ -7,9 +7,14 @@
  * user/document and every failure fails closed: a missing ticket, an SMB error
  * or an unmappable path hides the document instead of exposing it.
  *
- * Internal bases (no `smb` coordinates) and documents whose bytes were copied
- * into the knowledge store are readable by every authenticated user. A base
- * marked `shared` bypasses the SMB probe entirely.
+ * SharePoint/OneDrive bases use the permission snapshot copied from Microsoft
+ * Graph at sync time (`document.acl`): a reader matches a user entry by account
+ * id or a group entry by one of the reader's group ids. An absent or empty
+ * snapshot fails closed for a non-shared graph base.
+ *
+ * Internal bases (no `smb`/`sharepoint` coordinates) and documents whose bytes
+ * were copied into the knowledge store are readable by every authenticated
+ * user. A base marked `shared` bypasses both checks entirely.
  * @module dsh-knowledge/knowledge/acl
  */
 
@@ -45,6 +50,9 @@ export function probeForDocument(
 ): Probe | 'deny' | undefined {
   const smb = base.config?.smb
   if (smb === undefined) return undefined
+  // Graph-backed documents carry their own permission snapshot; never probe
+  // them against the base's (unrelated) SMB share.
+  if (base.config?.sharepoint !== undefined) return undefined
   if (doc.sourceType === 'text' || doc.sourceType === 'url') return undefined
   const sourcePath = doc.sourcePath
   // A file uploaded through the panel keeps an internal copy; it has no
@@ -110,6 +118,9 @@ export class AccessController {
   async baseVisible(user: SessionUser | undefined, base: KnowledgeBase): Promise<boolean> {
     if (this.deps.authMode() !== 'ad') return true
     if (base.config?.shared === true) return true
+    // A graph base is visible so the panel can show its sync status; its
+    // documents are filtered individually by their Graph permission snapshot.
+    if (base.config?.sharepoint !== undefined) return true
     const smb = base.config?.smb
     if (smb === undefined) return true
     const parts = splitParts(smb.prefix)
@@ -133,6 +144,10 @@ export class AccessController {
       if (base === undefined) continue
       if (base.config?.shared === true) {
         allowed.add(id)
+        continue
+      }
+      if (base.config?.sharepoint !== undefined) {
+        if (sharePointAllows(user, doc)) allowed.add(id)
         continue
       }
       const resolved = probeForDocument(this.deps.store(), base, doc)
@@ -204,4 +219,23 @@ export class AccessController {
 
 function probeDigest(probe: Probe): string {
   return `${probe.server}\u0000${probe.share}\u0000${probe.parts.join('/')}\u0000${probe.directory ? 'd' : 'f'}\u0000${probe.digest ?? ''}`
+}
+
+/**
+ * Graph permission-snapshot check: a user entry matches the account id, a
+ * group entry matches one of the user's group ids. All roles (read/write/full)
+ * grant read access. Missing identity or snapshot fails closed.
+ */
+export function sharePointAllows(user: SessionUser | undefined, doc: KnowledgeDocument): boolean {
+  if (user === undefined) return false
+  const acl = doc.acl
+  if (acl === undefined || acl.length === 0) return false
+  const userId = user.id.trim().toLowerCase()
+  const groups = new Set(user.groups.map(group => group.trim().toLowerCase()).filter(group => group !== ''))
+  return acl.some(entry => {
+    const principal = entry.principal.trim().toLowerCase()
+    if (principal === '') return false
+    if (entry.kind === 'user') return userId !== '' && principal === userId
+    return groups.has(principal)
+  })
 }

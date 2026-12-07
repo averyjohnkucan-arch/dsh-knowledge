@@ -68,6 +68,7 @@
     "docs/releases",
     "docs/mineru-self-hosted.md",
     "docs/authentication.md",
+    "docs/sharepoint.md",
     "benchmarks",
     "scripts",
     "pnpm-workspace.yaml"

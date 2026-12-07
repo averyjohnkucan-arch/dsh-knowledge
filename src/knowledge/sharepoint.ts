@@ -1,0 +1,501 @@
+/**
+ * SharePoint / OneDrive ingestion over Microsoft Graph.
+ *
+ * One `GraphClient` performs app-only (client-credentials) token acquisition,
+ * site/drive resolution, delta paging, content download and per-item permission
+ * snapshots. `syncSharePoint` owns the delta reconciliation loop and delegates
+ * parsing/embedding to the service through {@link SharePointSyncHost}, so graph
+ * documents travel the same parser/OCR/embedding path as panel uploads.
+ *
+ * The HTTP client is injectable so tests run against a fixture server and
+ * deployments can route through a proxy by overriding `sharepointBaseUrl`.
+ * @module dsh-knowledge/knowledge/sharepoint
+ */
+
+import { createHash } from 'node:crypto'
+import { extensionOf, SUPPORTED_DOCUMENT_EXTENSIONS } from './parse.js'
+import type {
+  SharePointAclEntry,
+  SharePointResolvedDrive,
+  SharePointSource,
+  SharePointSyncItem,
+  SharePointSyncResult,
+} from './types.js'
+
+export const DEFAULT_GRAPH_BASE_URL = 'https://graph.microsoft.com/v1.0'
+export const DEFAULT_GRAPH_SCOPE = 'https://graph.microsoft.com/.default'
+/** Hard ceilings keep one sync bounded; a truncated sync does not commit its cursor. */
+export const SHAREPOINT_MAX_PAGES = 100
+export const SHAREPOINT_MAX_ITEMS = 2_000
+export const SHAREPOINT_MAX_FILE_BYTES = 50 * 1024 * 1024
+
+const SUPPORTED_EXTENSIONS = new Set<string>(SUPPORTED_DOCUMENT_EXTENSIONS)
+
+export interface GraphAuthConfig {
+  readonly tenantId: string
+  readonly clientId: string
+  readonly clientSecret: string
+  /** Graph root, e.g. `https://graph.microsoft.us/v1.0`; empty = public cloud. */
+  readonly baseUrl?: string
+  /** Token endpoint override; empty = public-cloud login host. */
+  readonly tokenUrl?: string
+}
+
+export interface GraphDriveItem {
+  readonly id: string
+  readonly name?: string
+  readonly size?: number
+  readonly eTag?: string
+  readonly file?: { readonly mimeType?: string }
+  readonly folder?: unknown
+  readonly deleted?: unknown
+  readonly parentReference?: { readonly path?: string }
+  readonly lastModifiedDateTime?: string
+}
+
+export interface GraphPermission {
+  readonly roles?: readonly string[]
+  readonly grantedToV2?: GraphIdentitySet
+  readonly grantedToIdentitiesV2?: readonly GraphIdentitySet[]
+  readonly grantedTo?: GraphIdentitySet
+  readonly grantedToIdentities?: readonly GraphIdentitySet[]
+}
+
+interface GraphIdentitySet {
+  readonly user?: { readonly id?: string; readonly displayName?: string; readonly userPrincipalName?: string }
+  readonly group?: { readonly id?: string; readonly displayName?: string }
+  readonly siteUser?: { readonly id?: string; readonly displayName?: string }
+}
+
+interface GraphDeltaPage {
+  readonly value?: readonly GraphDriveItem[]
+  readonly nextLink?: string
+  readonly deltaLink?: string
+  readonly '@odata.nextLink'?: string
+  readonly '@odata.deltaLink'?: string
+}
+
+interface GraphSite {
+  readonly id: string
+}
+
+interface GraphDrive {
+  readonly id: string
+  readonly driveType?: string
+  readonly sharePointIds?: { readonly siteId?: string }
+}
+
+/** One item passed to the service's normal ingest pipeline. */
+export interface SharePointIngestInput {
+  readonly baseId: string
+  readonly driveId: string
+  readonly siteId?: string
+  readonly itemId: string
+  readonly relPath: string
+  readonly name: string
+  readonly mimeType?: string
+  readonly bytes: Uint8Array
+  readonly acl: readonly SharePointAclEntry[]
+}
+
+/** Service-side operations the delta loop needs. */
+export interface SharePointSyncHost {
+  findDocument(
+    baseId: string,
+    driveId: string,
+    itemId: string,
+    relPath: string,
+  ): Promise<{ readonly id: string; readonly sourceHash?: string } | undefined>
+  ingest(input: SharePointIngestInput): Promise<{
+    readonly documentId: string
+    readonly action: 'created' | 'updated' | 'unchanged'
+  }>
+  remove(baseId: string, documentId: string): Promise<void>
+}
+
+/** Internal sync report: the cursor is persisted by the service, never returned to readers. */
+export interface SharePointSyncOutcome extends SharePointSyncResult {
+  readonly deltaToken?: string
+}
+
+/** Microsoft Graph HTTP client with an injectable transport. */
+export class GraphClient {
+  private cached: { token: string; expiresAt: number } | undefined
+
+  constructor(
+    private readonly config: GraphAuthConfig,
+    private readonly fetchImpl: typeof fetch = fetch,
+  ) {}
+
+  private graphRoot(): string {
+    return (this.config.baseUrl?.trim() || DEFAULT_GRAPH_BASE_URL).replace(/\/+$/, '')
+  }
+
+  /** Graph scope for the configured cloud (public or sovereign). */
+  private scope(): string {
+    try {
+      return `${new URL(this.graphRoot()).origin}/.default`
+    } catch {
+      return DEFAULT_GRAPH_SCOPE
+    }
+  }
+
+  /** Cached app-only token; refreshed one minute before expiry. */
+  async token(): Promise<string> {
+    if (this.cached !== undefined && this.cached.expiresAt > Date.now() + 60_000) return this.cached.token
+    const { tenantId, clientId, clientSecret } = this.config
+    if (tenantId.trim() === '' || clientId.trim() === '' || clientSecret === '') {
+      throw new Error('SharePoint/OneDrive is not configured (tenant id, client id, client secret)')
+    }
+    const tokenUrl = this.config.tokenUrl?.trim()
+      || `https://login.microsoftonline.com/${encodeURIComponent(tenantId)}/oauth2/v2.0/token`
+    const response = await this.fetchImpl(tokenUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'client_credentials',
+        client_id: clientId,
+        client_secret: clientSecret,
+        scope: this.scope(),
+      }).toString(),
+    })
+    if (!response.ok) {
+      const detail = await response.text().catch(() => '')
+      throw new Error(`SharePoint sign-in failed (${response.status})${detail ? `: ${detail.slice(0, 300)}` : ''}`)
+    }
+    const body = (await response.json()) as { access_token?: unknown; expires_in?: unknown }
+    if (typeof body.access_token !== 'string' || body.access_token === '') {
+      throw new Error('SharePoint sign-in returned no access token')
+    }
+    const expiresIn = typeof body.expires_in === 'number' && Number.isFinite(body.expires_in) ? body.expires_in : 3600
+    this.cached = { token: body.access_token, expiresAt: Date.now() + expiresIn * 1000 }
+    return body.access_token
+  }
+
+  /** GET a Graph path (relative) or an absolute next/delta link. */
+  async get<T>(path: string, signal?: AbortSignal): Promise<T> {
+    const token = await this.token()
+    const url = /^https?:\/\//i.test(path)
+      ? path
+      : `${this.graphRoot()}${path.startsWith('/') ? path : `/${path}`}`
+    const response = await this.fetchImpl(url, {
+      headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
+      ...(signal !== undefined ? { signal } : {}),
+    })
+    if (!response.ok) {
+      const detail = await response.text().catch(() => '')
+      throw new Error(`Graph ${path} failed (${response.status})${detail ? `: ${detail.slice(0, 300)}` : ''}`)
+    }
+    return (await response.json()) as T
+  }
+
+  /** Download one item's bytes (`/content` follows Graph's redirect). */
+  async downloadItem(
+    driveId: string,
+    itemId: string,
+    signal?: AbortSignal,
+  ): Promise<Uint8Array> {
+    const token = await this.token()
+    const response = await this.fetchImpl(
+      `${this.graphRoot()}/drives/${encodeURIComponent(driveId)}/items/${encodeURIComponent(itemId)}/content`,
+      {
+        headers: { authorization: `Bearer ${token}` },
+        redirect: 'follow',
+        ...(signal !== undefined ? { signal } : {}),
+      },
+    )
+    if (!response.ok) {
+      const detail = await response.text().catch(() => '')
+      throw new Error(`SharePoint download failed (${response.status})${detail ? `: ${detail.slice(0, 200)}` : ''}`)
+    }
+    return new Uint8Array(await response.arrayBuffer())
+  }
+
+  async permissions(
+    driveId: string,
+    itemId: string,
+    signal?: AbortSignal,
+  ): Promise<readonly SharePointAclEntry[]> {
+    const page = await this.get<{ value?: readonly GraphPermission[] }>(
+      `/drives/${encodeURIComponent(driveId)}/items/${encodeURIComponent(itemId)}/permissions`,
+      signal,
+    )
+    return aclEntriesFromPermissions(page.value ?? [])
+  }
+
+  /**
+   * Resolve a SharePoint site URL, a OneDrive UPN/personal-site URL, or an
+   * explicit drive id to the site and default drive.
+   */
+  async resolveDrive(target: string): Promise<SharePointResolvedDrive> {
+    const trimmed = target.trim()
+    if (trimmed === '') throw new Error('Enter a SharePoint site URL or OneDrive account')
+    const upn = oneDriveUpn(trimmed)
+    if (upn !== undefined) {
+      const drive = await this.get<GraphDrive>(`/users/${encodeURIComponent(upn)}/drive?$select=id,driveType,sharePointIds`)
+      return {
+        target: trimmed,
+        siteId: drive.sharePointIds?.siteId ?? `onedrive:${upn.toLowerCase()}`,
+        driveId: drive.id,
+        oneDrive: true,
+      }
+    }
+    if (/^https?:\/\//i.test(trimmed)) {
+      const url = new URL(trimmed)
+      const sitePath = url.pathname.replace(/\/+$/, '')
+      // Graph site addressing: `host:/` for the tenant root,
+      // `host:/sites/HR:/` for a named site (one colon before the path).
+      const host = encodeURIComponent(url.hostname)
+      const siteAddress = sitePath === '' ? `${host}:/` : `${host}:${sitePath}:/`
+      const site = await this.get<GraphSite>(`/sites/${siteAddress}?$select=id`)
+      const drive = await this.get<GraphDrive>(`/sites/${encodeURIComponent(site.id)}/drive?$select=id,driveType,sharePointIds`)
+      return {
+        target: trimmed,
+        siteId: site.id,
+        driveId: drive.id,
+        oneDrive: drive.driveType === 'business' && /-my\.sharepoint\.com$/i.test(url.hostname),
+      }
+    }
+    // Explicit drive id: `drive:b!abc` or a bare Graph drive id.
+    const driveId = trimmed.replace(/^drive:/i, '')
+    if (driveId === '') throw new Error('Enter a SharePoint site URL, OneDrive account, or drive id')
+    const drive = await this.get<GraphDrive>(`/drives/${encodeURIComponent(driveId)}?$select=id,driveType,sharePointIds`)
+    return {
+      target: trimmed,
+      siteId: drive.sharePointIds?.siteId ?? `drive:${drive.id}`,
+      driveId: drive.id,
+      oneDrive: drive.driveType === 'business',
+    }
+  }
+}
+
+/** Map Graph permissions to durable ACL entries (deduplicated, strongest role kept). */
+export function aclEntriesFromPermissions(permissions: readonly GraphPermission[]): SharePointAclEntry[] {
+  const entries = new Map<string, SharePointAclEntry>()
+  const rank: Record<SharePointAclEntry['permission'], number> = { read: 1, write: 2, full: 3 }
+  for (const permission of permissions) {
+    const role = roleOf(permission.roles ?? [])
+    if (role === undefined) continue
+    const identities = [
+      ...(permission.grantedToIdentitiesV2 ?? []),
+      ...(permission.grantedToIdentities ?? []),
+      ...(permission.grantedToV2 !== undefined ? [permission.grantedToV2] : []),
+      ...(permission.grantedTo !== undefined ? [permission.grantedTo] : []),
+    ]
+    for (const identity of identities) {
+      pushEntry(entries, 'user', identity.user?.id, role, rank)
+      pushEntry(entries, 'group', identity.group?.id, role, rank)
+    }
+  }
+  return [...entries.values()]
+}
+
+function pushEntry(
+  entries: Map<string, SharePointAclEntry>,
+  kind: SharePointAclEntry['kind'],
+  principal: string | undefined,
+  permission: SharePointAclEntry['permission'],
+  rank: Record<SharePointAclEntry['permission'], number>,
+): void {
+  const id = principal?.trim()
+  if (id === undefined || id === '') return
+  const key = `${kind}\u0000${id.toLowerCase()}`
+  const current = entries.get(key)
+  if (current === undefined || rank[permission] > rank[current.permission]) {
+    entries.set(key, { kind, principal: id, permission })
+  }
+}
+
+function roleOf(roles: readonly string[]): SharePointAclEntry['permission'] | undefined {
+  const normalized = roles.map(role => role.toLowerCase())
+  if (normalized.includes('owner') || normalized.includes('fullcontrol')) return 'full'
+  if (normalized.includes('write')) return 'write'
+  if (normalized.includes('read')) return 'read'
+  return undefined
+}
+
+/** OneDrive UPN from a bare address or a personal-site URL, else undefined. */
+export function oneDriveUpn(target: string): string | undefined {
+  if (/^[^/@\s]+@[^/@\s]+\.[^/@\s]+$/.test(target)) return target
+  const match = /-my\.sharepoint\.com\/personal\/([^/?#]+)/i.exec(target)
+  if (match === null) return undefined
+  const tail = match[1]!.replace(/\/+$/, '')
+  // Personal-site paths encode alice_contoso_com for alice@contoso.com.
+  const parts = tail.split('_')
+  if (parts.length < 3) return undefined
+  return `${parts[0]}@${parts.slice(1, -1).join('')}.${parts[parts.length - 1]}`
+}
+
+/** Drive-relative path of a delta item; `name` alone when the parent is unknown. */
+export function sharePointRelPath(item: GraphDriveItem): string | undefined {
+  if (item.name === undefined || item.name === '') return undefined
+  const parent = item.parentReference?.path ?? ''
+  const marker = parent.indexOf(':')
+  if (marker < 0) return item.name
+  const inner = parent.slice(marker + 1).replace(/^\/+|\/+$/g, '')
+  return inner === '' ? item.name : `${inner}/${item.name}`
+}
+
+/** Whether an item's name is a format the knowledge pipeline accepts. */
+export function isSupportedSharePointFile(name: string): boolean {
+  return SUPPORTED_EXTENSIONS.has(extensionOf(name))
+}
+
+export interface SharePointSyncOptions {
+  readonly baseId: string
+  readonly source: SharePointSource
+  readonly client: GraphClient
+  readonly host: SharePointSyncHost
+  readonly signal?: AbortSignal
+  readonly maxPages?: number
+  readonly maxItems?: number
+  readonly maxFileBytes?: number
+}
+
+/**
+ * Reconcile one graph-backed base with its drive.
+ *
+ * Delta pages are followed until a delta link arrives. Supported files are
+ * downloaded and handed to the host for normal parsing/embedding; deleted
+ * items remove their document. The cursor is only committed when the whole run
+ * had no item failures and was not truncated, so a later sync re-reads the same
+ * delta window and retries failed items.
+ */
+export async function syncSharePoint(options: SharePointSyncOptions): Promise<SharePointSyncOutcome> {
+  const { baseId, source, client, host, signal } = options
+  const maxPages = options.maxPages ?? SHAREPOINT_MAX_PAGES
+  const maxItems = options.maxItems ?? SHAREPOINT_MAX_ITEMS
+  const maxFileBytes = options.maxFileBytes ?? SHAREPOINT_MAX_FILE_BYTES
+  const startedAt = Date.now()
+  const report: SharePointSyncItem[] = []
+  let created = 0
+  let updated = 0
+  let unchanged = 0
+  let deleted = 0
+  let failed = 0
+  let pages = 0
+  let itemsSeen = 0
+  let truncated = false
+  let deltaLink: string | undefined
+  let path: string | undefined = source.deltaToken !== undefined && source.deltaToken !== ''
+    ? `/drives/${encodeURIComponent(source.driveId)}/root/delta?token=${encodeURIComponent(source.deltaToken)}`
+    : `/drives/${encodeURIComponent(source.driveId)}/root/delta`
+
+  while (path !== undefined && path !== '') {
+    if (pages >= maxPages || itemsSeen >= maxItems) {
+      truncated = true
+      break
+    }
+    const page: GraphDeltaPage = await client.get<GraphDeltaPage>(path, signal)
+    pages += 1
+    for (const item of page.value ?? []) {
+      if (itemsSeen >= maxItems) {
+        truncated = true
+        break
+      }
+      itemsSeen += 1
+      const relPath = sharePointRelPath(item)
+      if (item.deleted !== undefined) {
+        if (relPath === undefined && item.id === '') continue
+        const existing = await host.findDocument(baseId, source.driveId, item.id, relPath ?? '')
+        if (existing !== undefined) {
+          try {
+            await host.remove(baseId, existing.id)
+            deleted += 1
+            report.push({ path: relPath ?? item.id, action: 'deleted', documentId: existing.id })
+          } catch (error) {
+            failed += 1
+            report.push({ path: relPath ?? item.id, action: 'failed', error: errorMessage(error) })
+          }
+        }
+        continue
+      }
+      if (item.folder !== undefined) continue
+      if (item.file === undefined || item.name === undefined || item.name === '') continue
+      if (!isSupportedSharePointFile(item.name)) continue
+      const itemPath = relPath ?? item.name
+      if (item.size !== undefined && item.size > maxFileBytes) {
+        failed += 1
+        report.push({ path: itemPath, action: 'failed', error: `file exceeds the ${maxFileBytes} byte sync limit` })
+        continue
+      }
+      try {
+        const bytes = await client.downloadItem(source.driveId, item.id, signal)
+        if (bytes.byteLength > maxFileBytes) {
+          failed += 1
+          report.push({ path: itemPath, action: 'failed', error: `file exceeds the ${maxFileBytes} byte sync limit` })
+          continue
+        }
+        // Permissions are fetched BEFORE ingest. A document without a
+        // permission snapshot must not be indexed into a non-shared base: the
+        // ACL layer fails closed on an absent/empty snapshot, so a failure
+        // here would otherwise create an invisible document with no retry path.
+        const acl = await client.permissions(source.driveId, item.id, signal)
+        const result = await host.ingest({
+          baseId,
+          driveId: source.driveId,
+          ...(source.siteId !== undefined ? { siteId: source.siteId } : {}),
+          itemId: item.id,
+          relPath: itemPath,
+          name: item.name,
+          ...(item.file.mimeType !== undefined ? { mimeType: item.file.mimeType } : {}),
+          bytes,
+          acl,
+        })
+        if (result.action === 'created') created += 1
+        else if (result.action === 'updated') updated += 1
+        else unchanged += 1
+        report.push({ path: itemPath, action: result.action, documentId: result.documentId })
+      } catch (error) {
+        failed += 1
+        report.push({ path: itemPath, action: 'failed', error: errorMessage(error) })
+      }
+    }
+    const next: string | undefined = page.nextLink ?? page['@odata.nextLink']
+    if (next !== undefined && next !== '') {
+      path = next
+      continue
+    }
+    deltaLink = page.deltaLink ?? page['@odata.deltaLink']
+    path = undefined
+  }
+
+  const deltaToken = deltaLink !== undefined ? deltaTokenOf(deltaLink) : undefined
+  const finishedAt = Date.now()
+  return {
+    baseId,
+    status: failed > 0 || truncated ? 'partial' : created + updated + deleted > 0 ? 'synced' : 'unchanged',
+    created,
+    updated,
+    unchanged,
+    deleted,
+    failed,
+    deltaCommitted: failed === 0 && !truncated && deltaToken !== undefined,
+    truncated,
+    startedAt,
+    finishedAt,
+    items: report,
+    ...(deltaToken !== undefined ? { deltaToken } : {}),
+  }
+}
+
+function deltaTokenOf(deltaLink: string): string | undefined {
+  try {
+    const url = new URL(deltaLink)
+    return url.searchParams.get('token')
+      ?? url.searchParams.get('$deltaToken')
+      ?? url.searchParams.get('$deltatoken')
+      ?? undefined
+  } catch {
+    return undefined
+  }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/** SHA-256 of downloaded bytes (used by the service for change detection). */
+export function sharePointItemDigest(bytes: Uint8Array): string {
+  return createHash('sha256').update(bytes).digest('hex')
+}

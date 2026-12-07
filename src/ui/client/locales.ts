@@ -21,6 +21,12 @@ export type KnowledgeKey =
   | 'authLoading' | 'signIn' | 'signOut' | 'username' | 'password' | 'setAdminPassword'
   | 'adminPasswordHint' | 'signInHintSetup' | 'signInHintLocal' | 'signInHintAd' | 'adSignInHint'
   | 'signInFailed' | 'shared' | 'availableToEveryone' | 'sharedHint'
+  | 'sourceKind' | 'sourceInternal' | 'sourceSharePoint' | 'sharePointTarget' | 'sharePointTargetHint'
+  | 'sharePointConnection' | 'sharePointConnectionHint' | 'sharePointTenantId' | 'sharePointClientId'
+  | 'sharePointClientSecret' | 'sharePointSecretSaved' | 'sharePointBaseUrl' | 'sharePointTokenUrl'
+  | 'sharePointSettingsSaved' | 'syncNow' | 'syncRunning' | 'sharePointNeverSynced'
+  | 'sharePointLastSync' | 'sharePointSyncSummary' | 'sharePointSyncFailed' | 'sharePointSource'
+  | 'sharePointAdminOnly' | 'sharePointStatus'
   | 'newBase'
   | 'baseName'
   | 'baseDescription'
@@ -449,6 +455,29 @@ export const zh: Record<KnowledgeKey, string> = {
   shared: '共享',
   availableToEveryone: '所有登录用户可见',
   sharedHint: '开启后，任何已登录用户都可以检索这个知识库，不再逐个文件检查 SMB 权限。',
+  sourceKind: '来源类型',
+  sourceInternal: '普通知识库（文件 / 文本 / 网页）',
+  sourceSharePoint: 'SharePoint / OneDrive（Microsoft Graph）',
+  sharePointTarget: '站点 URL、OneDrive 账号或驱动器 ID',
+  sharePointTargetHint: '例如 https://contoso.sharepoint.com/sites/HR、alice@contoso.com 或 b!driveId。创建时通过 Graph 解析站点和默认驱动器。',
+  sharePointConnection: 'Microsoft Graph 应用凭据（管理员）',
+  sharePointConnectionHint: '使用仅应用身份的客户端凭据流程；需要 Sites.Read.All（或 Sites.Selected）应用权限并已授予管理员同意。',
+  sharePointTenantId: '租户 ID',
+  sharePointClientId: '客户端 ID',
+  sharePointClientSecret: '客户端密钥',
+  sharePointSecretSaved: '已保存密钥；留空表示不修改。',
+  sharePointBaseUrl: 'Graph 根地址（可选）',
+  sharePointTokenUrl: '令牌端点（可选）',
+  sharePointSettingsSaved: 'Graph 设置已保存',
+  syncNow: '同步',
+  syncRunning: '同步中…',
+  sharePointNeverSynced: '尚未同步',
+  sharePointLastSync: '上次同步',
+  sharePointSyncSummary: '新增 {created}，更新 {updated}，删除 {deleted}，失败 {failed}',
+  sharePointSyncFailed: '同步失败',
+  sharePointSource: 'Graph 驱动器',
+  sharePointAdminOnly: '只有管理员可以修改 Graph 连接设置。',
+  sharePointStatus: '同步状态',
   newBase: '新建知识库',
   baseName: '名称',
   baseDescription: '描述',
@@ -875,6 +904,29 @@ export const en: Record<KnowledgeKey, string> = {
   shared: 'Shared',
   availableToEveryone: 'Available to everyone',
   sharedHint: 'Any signed-in reader can search this base without a per-file SMB check.',
+  sourceKind: 'Source type',
+  sourceInternal: 'Regular (files / text / web)',
+  sourceSharePoint: 'SharePoint / OneDrive (Microsoft Graph)',
+  sharePointTarget: 'Site URL, OneDrive account, or drive id',
+  sharePointTargetHint: 'For example https://contoso.sharepoint.com/sites/HR, alice@contoso.com, or b!driveId. Graph resolves the site and default drive when the base is created.',
+  sharePointConnection: 'Microsoft Graph app credentials (admin)',
+  sharePointConnectionHint: 'App-only client-credentials flow. The app needs Sites.Read.All (or Sites.Selected) application permission with admin consent.',
+  sharePointTenantId: 'Tenant id',
+  sharePointClientId: 'Client id',
+  sharePointClientSecret: 'Client secret',
+  sharePointSecretSaved: 'A secret is already saved; leave blank to keep it.',
+  sharePointBaseUrl: 'Graph root (optional)',
+  sharePointTokenUrl: 'Token endpoint (optional)',
+  sharePointSettingsSaved: 'Graph settings saved',
+  syncNow: 'Sync',
+  syncRunning: 'Syncing…',
+  sharePointNeverSynced: 'Never synced',
+  sharePointLastSync: 'Last sync',
+  sharePointSyncSummary: '{created} created, {updated} updated, {deleted} deleted, {failed} failed',
+  sharePointSyncFailed: 'Sync failed',
+  sharePointSource: 'Graph drive',
+  sharePointAdminOnly: 'Only an administrator can change the Graph connection settings.',
+  sharePointStatus: 'Sync status',
   newBase: 'New base',
   baseName: 'Name',
   baseDescription: 'Description',

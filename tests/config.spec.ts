@@ -60,6 +60,11 @@ describe('resolveConfig', () => {
       structuredChunking: true,
       injectUsagePrompt: true,
       autoRetrieveCitation: true,
+      sharepointTenantId: '',
+      sharepointClientId: '',
+      sharepointClientSecret: '',
+      sharepointBaseUrl: '',
+      sharepointTokenUrl: '',
     })
   })
   it('applies runtime overrides', () => {

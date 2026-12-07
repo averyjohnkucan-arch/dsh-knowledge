@@ -41,6 +41,58 @@ export interface SmbCoordinates {
   localRoot?: string
 }
 
+/** Last completed Microsoft Graph delta reconciliation. */
+export interface SharePointSyncRun {
+  startedAt: number
+  finishedAt: number
+  status: 'synced' | 'unchanged' | 'partial' | 'failed'
+  created: number
+  updated: number
+  unchanged: number
+  deleted: number
+  failed: number
+  error?: string
+}
+
+/** Microsoft Graph drive identity attached to a SharePoint/OneDrive base. */
+export interface SharePointSource {
+  target: string
+  siteId?: string
+  driveId: string
+  oneDrive?: boolean
+  deltaToken?: string
+  lastSync?: SharePointSyncRun
+}
+
+export interface SharePointSyncItem {
+  path: string
+  action: 'created' | 'updated' | 'unchanged' | 'deleted' | 'failed'
+  documentId?: string
+  error?: string
+}
+
+export interface SharePointSyncResult {
+  baseId: string
+  status: 'synced' | 'unchanged' | 'partial'
+  created: number
+  updated: number
+  unchanged: number
+  deleted: number
+  failed: number
+  deltaCommitted: boolean
+  truncated: boolean
+  startedAt: number
+  finishedAt: number
+  items: SharePointSyncItem[]
+}
+
+export interface SharePointStatus {
+  configured: boolean
+  documentCount: number
+  source?: SharePointSource
+  lastSync?: SharePointSyncRun
+}
+
 export interface BaseConfig {
   embeddingProvider?: EmbeddingProvider
   embeddingBaseUrl?: string
@@ -86,6 +138,8 @@ export interface BaseConfig {
   shared?: boolean
   /** SMB coordinates used for per-user access checks. */
   smb?: SmbCoordinates
+  /** Microsoft Graph drive backing a SharePoint/OneDrive base. */
+  sharepoint?: SharePointSource
 }
 
 /** One origin line for a base: where its content came from (shown under the
@@ -96,8 +150,8 @@ export interface BaseSourceInfo {
   lastDirectorySync?: DirectorySyncRun
   /** Top-level document/container that owns this source. */
   sourceId: string
-  kind: 'text' | 'file' | 'url' | 'directory'
-  /** Directory path / file name / URL / 'node'. */
+  kind: 'text' | 'file' | 'url' | 'directory' | 'sharepoint'
+  /** Directory path / file name / URL / 'node' / Graph drive target. */
   text: string
   /** Absolute tracked path when this source can be repointed. */
   sourcePath?: string
@@ -297,6 +351,13 @@ export interface KnowledgeConfig {
   /** Local-model worker idle timeout in ms (0 = never release; keeps the
    *  model hot and avoids an onnxruntime binding reload on respawn). */
   localWorkerIdleTimeoutMs: number
+  /** Microsoft Graph app registration for SharePoint/OneDrive bases. */
+  sharepointTenantId: string
+  sharepointClientId: string
+  /** Empty for readers without the settings permission. */
+  sharepointClientSecret: string
+  sharepointBaseUrl: string
+  sharepointTokenUrl: string
 }
 
 export interface SearchHit {
@@ -397,6 +458,8 @@ export interface DocumentDetail {
   sourceType: 'text' | 'file' | 'url' | 'directory'
   fileName?: string
   url?: string
+  /** Microsoft Graph permission snapshot for a graph-backed document. */
+  acl?: Array<{ kind: 'user' | 'group'; principal: string; permission: 'read' | 'write' | 'full' }>
   rawText?: string
   rawTextTruncated?: boolean
   charCount: number
@@ -605,12 +668,34 @@ export class KnowledgeApi {
     return this.call('GET', '/bases')
   }
 
-  createBase(name: string, description: string, group: string, config?: BaseConfig): Promise<{ id: string; name: string }> {
-    return this.call('POST', '/bases', { name, description, group, config })
+  createBase(
+    name: string,
+    description: string,
+    group: string,
+    config?: BaseConfig,
+    sharepoint?: { target: string },
+  ): Promise<{ id: string; name: string }> {
+    return this.call('POST', '/bases', {
+      name,
+      description,
+      group,
+      config,
+      ...(sharepoint !== undefined ? { sharepoint } : {}),
+    })
   }
 
   updateBase(id: string, patch: { name?: string; description?: string; group?: string; config?: BaseConfig }): Promise<{ id: string; name: string }> {
     return this.call('PATCH', `/bases/${encodeURIComponent(id)}`, patch)
+  }
+
+  /** Run one Microsoft Graph delta sync for a SharePoint/OneDrive base. */
+  syncSharePoint(baseId: string): Promise<SharePointSyncResult> {
+    return this.call('POST', `/bases/${encodeURIComponent(baseId)}/sharepoint/sync`, {}, 10 * 60_000)
+  }
+
+  /** Origin, configured state and last delta run of a graph-backed base. */
+  getSharePointStatus(baseId: string): Promise<SharePointStatus> {
+    return this.call('GET', `/bases/${encodeURIComponent(baseId)}/sharepoint/status`)
   }
 
   /**

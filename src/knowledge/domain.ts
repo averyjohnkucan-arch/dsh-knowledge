@@ -15,6 +15,24 @@ import type {
   KnowledgeDocument,
 } from './types.js'
 
+const sharePointSyncRunSchema = z.object({
+  startedAt: z.number(),
+  finishedAt: z.number(),
+  status: z.enum(['synced', 'unchanged', 'partial', 'failed']),
+  created: z.number().int().gte(0),
+  updated: z.number().int().gte(0),
+  unchanged: z.number().int().gte(0),
+  deleted: z.number().int().gte(0),
+  failed: z.number().int().gte(0),
+  error: z.string().optional(),
+})
+
+const sharePointAclEntrySchema = z.object({
+  kind: z.enum(['user', 'group']),
+  principal: z.string().min(1),
+  permission: z.enum(['read', 'write', 'full']),
+})
+
 /** Per-base config overrides, validated at the durable boundary. */
 export const baseConfigSchema = z.object({
   embeddingProvider: z.enum(['openai', 'ollama', 'local', 'none']).optional(),
@@ -71,6 +89,15 @@ export const baseConfigSchema = z.object({
     prefix: z.string().optional(),
     localRoot: z.string().optional(),
   }).optional(),
+  /** Microsoft Graph drive source for a SharePoint/OneDrive base. */
+  sharepoint: z.object({
+    target: z.string().min(1),
+    siteId: z.string().optional(),
+    driveId: z.string().min(1),
+    oneDrive: z.boolean().optional(),
+    deltaToken: z.string().optional(),
+    lastSync: sharePointSyncRunSchema.optional(),
+  }).optional(),
 })
 
 const baseSchema = z.object({
@@ -113,6 +140,10 @@ const documentSchema = z.object({
    *  (Cherry's pathStorage): reindexing the container rescans the path and
    *  picks up new/removed files. Absent on legacy/created containers. */
   sourcePath: z.string().optional(),
+  sharePointDriveId: z.string().optional(),
+  sharePointItemId: z.string().optional(),
+  sharePointPath: z.string().optional(),
+  acl: z.array(sharePointAclEntrySchema).optional(),
   syncIntervalMinutes: z.union([z.literal(0), z.literal(5), z.literal(15), z.literal(60)]).optional(),
   lastDirectorySync: z.object({
       runId: z.string().optional(),
@@ -184,6 +215,11 @@ export const configOverridesSchema = z.object({
   autoRetrieveWeight: z.number().int().gte(0).lte(5).optional(),
   localModelCacheDir: z.string().optional(),
   localWorkerIdleTimeoutMs: z.number().int().gte(0).optional(),
+  sharepointTenantId: z.string().optional(),
+  sharepointClientId: z.string().optional(),
+  sharepointClientSecret: z.string().optional(),
+  sharepointBaseUrl: z.string().optional(),
+  sharepointTokenUrl: z.string().optional(),
 })
 
 /** Partial runtime config stored in the domain global slot. */
@@ -233,6 +269,11 @@ export interface ConfigOverrides {
   autoRetrieveWeight?: number
   localModelCacheDir?: string
   localWorkerIdleTimeoutMs?: number
+  sharepointTenantId?: string
+  sharepointClientId?: string
+  sharepointClientSecret?: string
+  sharepointBaseUrl?: string
+  sharepointTokenUrl?: string
 }
 
 export const knowledgeDomainSpec = defineDomain({

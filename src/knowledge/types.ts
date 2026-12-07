@@ -59,6 +59,87 @@ export interface SmbCoordinates {
   readonly localRoot?: string
 }
 
+/** One permission snapshot entry copied from Microsoft Graph for a drive item. */
+export interface SharePointAclEntry {
+  readonly kind: 'user' | 'group'
+  /** Entra object id of the user or group. */
+  readonly principal: string
+  /** Graph role; every role grants read access in this layer. */
+  readonly permission: 'read' | 'write' | 'full'
+}
+
+/** Last completed delta reconciliation of a SharePoint/OneDrive base. */
+export interface SharePointSyncRun {
+  readonly startedAt: number
+  readonly finishedAt: number
+  readonly status: 'synced' | 'unchanged' | 'partial' | 'failed'
+  readonly created: number
+  readonly updated: number
+  readonly unchanged: number
+  readonly deleted: number
+  readonly failed: number
+  readonly error?: string
+}
+
+/**
+ * Microsoft Graph drive source for a base. Created from a SharePoint site URL,
+ * a OneDrive UPN/personal-site URL, or an explicit drive id. `siteId`/`driveId`
+ * are resolved through Graph before the base is persisted.
+ */
+export interface SharePointSource {
+  /** Operator-supplied site URL, OneDrive UPN, personal-site URL, or drive id. */
+  readonly target: string
+  readonly siteId?: string
+  readonly driveId: string
+  readonly oneDrive?: boolean
+  /** Opaque delta cursor from the last complete, failure-free sync. */
+  readonly deltaToken?: string
+  readonly lastSync?: SharePointSyncRun
+}
+
+/** Drive coordinates resolved through Microsoft Graph. */
+export interface SharePointResolvedDrive {
+  readonly target: string
+  readonly siteId: string
+  readonly driveId: string
+  readonly oneDrive: boolean
+}
+
+/** One itemized outcome of a SharePoint delta sync. */
+export interface SharePointSyncItem {
+  /** Drive-relative path of the item (name only when the parent is unknown). */
+  readonly path: string
+  readonly action: 'created' | 'updated' | 'unchanged' | 'deleted' | 'failed'
+  readonly documentId?: string
+  readonly error?: string
+}
+
+/** Truthful aggregate result for one SharePoint delta sync. */
+export interface SharePointSyncResult {
+  readonly baseId: string
+  readonly status: 'synced' | 'unchanged' | 'partial'
+  readonly created: number
+  readonly updated: number
+  readonly unchanged: number
+  readonly deleted: number
+  readonly failed: number
+  /** True when the next delta cursor was persisted (no failures/truncation). */
+  readonly deltaCommitted: boolean
+  /** True when the per-run page/item ceiling stopped the sync early. */
+  readonly truncated: boolean
+  readonly startedAt: number
+  readonly finishedAt: number
+  readonly items: readonly SharePointSyncItem[]
+}
+
+/** Status projection for the panel; never includes the tenant secret. */
+export interface SharePointStatus {
+  readonly configured: boolean
+  readonly documentCount: number
+  readonly source?: SharePointSource
+  readonly lastSync?: SharePointSyncRun
+}
+
 /** Per-base configuration overrides (Cherry Studio: every base picks its own model). */
 export interface BaseConfig {
   readonly embeddingProvider?: EmbeddingProvider
@@ -123,6 +204,12 @@ export interface BaseConfig {
    * bases. Absent = internal base (readable by every authenticated user).
    */
   readonly smb?: SmbCoordinates
+  /**
+   * Microsoft Graph drive that backs this base. Absent = an ordinary internal
+   * or folder base. Documents keep a per-item permission snapshot (`acl`) and
+   * are reconciled through delta queries by the SharePoint sync.
+   */
+  readonly sharepoint?: SharePointSource
 }
 
 /** One knowledge base (a namespace of documents). */
@@ -275,6 +362,13 @@ export interface KnowledgeDocument {
    *  (Cherry's pathStorage): reindexing the container rescans the path and
    *  picks up new/removed files. Absent on legacy/created containers. */
   readonly sourcePath?: string
+  /** Microsoft Graph drive/item coordinates for a SharePoint/OneDrive document. */
+  readonly sharePointDriveId?: string
+  readonly sharePointItemId?: string
+  /** Drive-relative path recorded at the last sync. */
+  readonly sharePointPath?: string
+  /** Per-item permission snapshot fetched from Graph. Absent on non-graph documents. */
+  readonly acl?: readonly SharePointAclEntry[]
   readonly syncIntervalMinutes?: number
   readonly lastDirectorySync?: DirectorySyncRun
   /** SHA-256 of the source text, for duplicate detection. */
@@ -413,6 +507,14 @@ export interface KnowledgeConfig {
   readonly autoRetrieveWeight: number
   /** Local-model worker idle timeout in ms (0 = never release; see Config). */
   readonly localWorkerIdleTimeoutMs: number
+  /** Microsoft Graph app registration for SharePoint/OneDrive bases. */
+  readonly sharepointTenantId: string
+  readonly sharepointClientId: string
+  readonly sharepointClientSecret: string
+  /** Graph root; empty = public cloud. */
+  readonly sharepointBaseUrl: string
+  /** Token endpoint; empty = public cloud login host. */
+  readonly sharepointTokenUrl: string
 }
 
 /** One file of a batch import (content optional for the detect round). */
@@ -557,8 +659,8 @@ export interface BaseSourceInfo {
   readonly lastDirectorySync?: DirectorySyncRun
   /** Top-level document/container that owns this source. */
   readonly sourceId: string
-  readonly kind: DocumentSourceType
-  /** Directory path / file name / URL / 'node'. */
+  readonly kind: DocumentSourceType | 'sharepoint'
+  /** Directory path / file name / URL / 'node' / Graph drive target. */
   readonly text: string
   /** Absolute tracked path when this source can be repointed. */
   readonly sourcePath?: string
@@ -616,6 +718,8 @@ export interface DocumentDetail {
   readonly url?: string
   /** Absolute live path for a locally tracked source, when applicable. */
   readonly sourcePath?: string
+  /** Per-item Microsoft Graph permission snapshot (graph-backed documents). */
+  readonly acl?: readonly SharePointAclEntry[]
   /** Base-relative path of the persisted original source bytes (file docs). */
   readonly rawFilePath?: string
   readonly rawText?: string
@@ -635,6 +739,8 @@ export interface CreateBaseRequest {
   readonly description?: string
   readonly group?: string
   readonly config?: BaseConfig
+  /** Resolve this Microsoft Graph target through Graph and create a graph-backed base. */
+  readonly sharepoint?: { readonly target: string }
 }
 
 /** Payload for updating a knowledge base (name, description, group, per-base config). */

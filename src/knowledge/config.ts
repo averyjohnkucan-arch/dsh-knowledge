@@ -124,6 +124,18 @@ export interface Config {
   adMockFile?: string
   /** Group policy file override; defaults to the AD config's groupPolicyFile. */
   adGroupPolicyFile?: string
+  /**
+   * Microsoft Graph app registration for SharePoint/OneDrive bases (app-only
+   * client-credentials flow). The secret is never returned to readers; only an
+   * administrator (`settings` permission) sees it from the panel.
+   */
+  sharepointTenantId?: string
+  sharepointClientId?: string
+  sharepointClientSecret?: string
+  /** Graph root, e.g. https://graph.microsoft.us/v1.0 (empty = public cloud). */
+  sharepointBaseUrl?: string
+  /** Token endpoint override for sovereign clouds or a test proxy. */
+  sharepointTokenUrl?: string
 }
 
 export const Config: Schema<Config> = Schema.object({
@@ -179,6 +191,11 @@ export const Config: Schema<Config> = Schema.object({
   adBackend: Schema.union(['samba', 'mock']).default('samba'),
   adMockFile: Schema.string().default(''),
   adGroupPolicyFile: Schema.string().default(''),
+  sharepointTenantId: Schema.string().default(''),
+  sharepointClientId: Schema.string().default(''),
+  sharepointClientSecret: Schema.string().default(''),
+  sharepointBaseUrl: Schema.string().default(''),
+  sharepointTokenUrl: Schema.string().default(''),
 })
 
 /** Resolve a full config from deployment defaults plus runtime overrides. */
@@ -241,6 +258,11 @@ export function resolveConfig(config: Config, overrides: ConfigOverrides): Knowl
     autoRetrieveWeight: clampInt(overrides.autoRetrieveWeight ?? config.autoRetrieveWeight, 0, 5, 3),
     localWorkerIdleTimeoutMs: clampInt(overrides.localWorkerIdleTimeoutMs ?? config.localWorkerIdleTimeoutMs, 0, 24 * 3600 * 1000, 60000),
     localModelCacheDir: overrides.localModelCacheDir ?? config.localModelCacheDir,
+    sharepointTenantId: overrides.sharepointTenantId ?? config.sharepointTenantId ?? '',
+    sharepointClientId: overrides.sharepointClientId ?? config.sharepointClientId ?? '',
+    sharepointClientSecret: overrides.sharepointClientSecret ?? config.sharepointClientSecret ?? '',
+    sharepointBaseUrl: overrides.sharepointBaseUrl ?? config.sharepointBaseUrl ?? '',
+    sharepointTokenUrl: overrides.sharepointTokenUrl ?? config.sharepointTokenUrl ?? '',
   }
 }
 

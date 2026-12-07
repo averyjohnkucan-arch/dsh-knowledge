@@ -56,6 +56,14 @@ import type { AuthStatus, Permission, SessionUser } from './auth/session.js'
 import * as authSession from './auth/session.js'
 import { originalCitationFor, type OriginalSourceCitation } from './citations.js'
 import { SUPPORTED_DOCUMENT_EXTENSIONS, extensionOf, mimeTypeForFileName } from './parse.js'
+import {
+  GraphClient,
+  sharePointItemDigest,
+  syncSharePoint,
+  type GraphAuthConfig,
+  type SharePointIngestInput,
+  type SharePointSyncHost,
+} from './sharepoint.js'
 import { searchTextOf } from './retrieval.js'
 import { hashEmbeddingText, resolveChunkStorePath } from './chunkdb.js'
 import { completedChunkState, hasCompletedEmptyIndex, openStore, StorageUnavailableError } from './store.js'
@@ -110,6 +118,11 @@ import type {
   PathImportResult,
   ReindexDocumentResult,
   ReindexDocumentsResult,
+  SharePointAclEntry,
+  SharePointResolvedDrive,
+  SharePointSource,
+  SharePointStatus,
+  SharePointSyncResult,
   UpdateBaseRequest,
 } from './types.js'
 
@@ -336,6 +349,8 @@ export class KnowledgeService extends Service {
   private readonly baseWriteChains = new Map<string, Promise<unknown>>()
   private readonly localEmbeddingBatchLimits = new Map<string, number>()
   private readonly directorySyncChains = new Map<string, Promise<unknown>>()
+  /** Serialize manual/scheduled SharePoint delta runs per base. */
+  private readonly sharePointSyncChains = new Map<string, Promise<unknown>>()
   private readonly directoryScans = new Map<string, DirectoryScan>()
   private readonly shutdown = new AbortController()
   /** Manual and scheduled refreshes of the same snapshot share one writer. */
@@ -945,6 +960,22 @@ export class KnowledgeService extends Service {
     const now = Date.now()
     const store = this.requireStore()
     const group = request.group?.trim()
+    // Resolve the graph target before any durable write: a bad URL/UPN or
+    // missing app credentials must not leave an empty half-created base.
+    let config = request.config
+    const graphTarget = request.sharepoint?.target?.trim()
+    if (graphTarget !== undefined && graphTarget !== '') {
+      const resolved = await this.resolveSharePoint(graphTarget)
+      config = {
+        ...(config ?? {}),
+        sharepoint: {
+          target: resolved.target,
+          siteId: resolved.siteId,
+          driveId: resolved.driveId,
+          oneDrive: resolved.oneDrive,
+        },
+      }
+    }
     if (group !== undefined && group.length > 0 && !store.getGroups().includes(group)) {
       await store.setGroups([...store.getGroups(), group])
     }
@@ -953,7 +984,7 @@ export class KnowledgeService extends Service {
       name,
       description: request.description?.trim() ?? '',
       ...(group !== undefined && group.length > 0 ? { group } : {}),
-      ...(request.config !== undefined ? { config: compactBaseConfig(request.config) } : {}),
+      ...(config !== undefined ? { config: compactBaseConfig(config) } : {}),
       createdAt: now,
       updatedAt: now,
     }
@@ -1045,6 +1076,13 @@ export class KnowledgeService extends Service {
         ...(doc.url !== undefined ? { url: doc.url } : {}),
         ...(doc.urlTitleOverride ? { urlTitleOverride: true } : {}),
         ...(rawFilePath !== undefined ? { rawFilePath } : {}),
+        // A graph-backed base keeps its drive coordinates and permission
+        // snapshots in the rebuilt library, so future delta syncs still map
+        // items by id and readers keep the same visibility.
+        ...(doc.sharePointDriveId !== undefined ? { sharePointDriveId: doc.sharePointDriveId } : {}),
+        ...(doc.sharePointItemId !== undefined ? { sharePointItemId: doc.sharePointItemId } : {}),
+        ...(doc.sharePointPath !== undefined ? { sharePointPath: doc.sharePointPath } : {}),
+        ...(doc.acl !== undefined ? { acl: doc.acl } : {}),
         text,
       })
     }
@@ -1146,7 +1184,7 @@ export class KnowledgeService extends Service {
       const charCount = documents.reduce((sum, doc) => sum + doc.charCount, 0)
       const tokenCount = documents.reduce((sum, doc) => sum + (doc.tokenCount ?? 0), 0)
       const storedDocCount = documents.reduce((sum, doc) => sum + (doc.rawFilePath !== undefined ? 1 : 0), 0)
-      const sourceInfo = baseSourceLines(documents)
+      const sourceInfo = baseSourceLines(base, documents)
       return {
         id: base.id,
         name: base.name,
@@ -1164,6 +1202,236 @@ export class KnowledgeService extends Service {
         updatedAt: base.updatedAt,
       }
     })
+  }
+
+  // ── SharePoint / OneDrive (Microsoft Graph) ───────────────────────────────
+
+  /** True when the app registration needed for graph-backed bases is complete. */
+  sharePointConfigured(): boolean {
+    const config = this.getConfig()
+    return config.sharepointTenantId.trim() !== ''
+      && config.sharepointClientId.trim() !== ''
+      && config.sharepointClientSecret !== ''
+  }
+
+  /** Resolve a site URL / OneDrive UPN / drive id through Graph before creating a base. */
+  async resolveSharePoint(target: string): Promise<SharePointResolvedDrive> {
+    return new GraphClient(this.graphConfig()).resolveDrive(target)
+  }
+
+  /** Last sync state and origin of one graph-backed base. */
+  sharePointStatus(baseId: string): SharePointStatus {
+    const store = this.requireStore()
+    const base = store.getBase(baseId)
+    if (base === undefined) throw new NotFoundError(`knowledge base not found: ${baseId}`)
+    const source = base.config?.sharepoint
+    let sanitized: SharePointSource | undefined
+    if (source !== undefined) {
+      const { deltaToken: _cursor, ...rest } = source
+      sanitized = rest
+    }
+    return {
+      configured: this.sharePointConfigured(),
+      documentCount: store.listDocuments(baseId).length,
+      ...(sanitized !== undefined ? { source: sanitized } : {}),
+      ...(source?.lastSync !== undefined ? { lastSync: source.lastSync } : {}),
+    }
+  }
+
+  /**
+   * Run one delta sync for a graph-backed base. The cursor is only persisted
+   * after a complete, failure-free run; a failed item keeps the previous
+   * cursor so the next sync retries that delta window.
+   */
+  async syncSharePointBase(baseId: string): Promise<SharePointSyncResult> {
+    return this.withSharePointSyncLock(baseId, async () => {
+      const store = this.requireStore()
+      const base = store.getBase(baseId)
+      if (base === undefined) throw new NotFoundError(`knowledge base not found: ${baseId}`)
+      const source = base.config?.sharepoint
+      if (source === undefined) {
+        throw new Error('this knowledge base is not backed by SharePoint or OneDrive')
+      }
+      const startedAt = Date.now()
+      let outcome
+      try {
+        outcome = await syncSharePoint({
+          baseId,
+          source,
+          client: new GraphClient(this.graphConfig()),
+          host: this.sharePointHost(),
+          signal: this.shutdown.signal,
+        })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        // Keep the previous cursor: the next sync re-reads the same window.
+        await this.recordSharePointSync(baseId, {
+          startedAt,
+          finishedAt: Date.now(),
+          status: 'failed',
+          created: 0,
+          updated: 0,
+          unchanged: 0,
+          deleted: 0,
+          failed: 0,
+          error: safeIndexingErrorMessage(message),
+        }).catch(() => {})
+        throw new Error(`SharePoint sync failed: ${message}`)
+      }
+      await this.recordSharePointSync(baseId, {
+        startedAt,
+        finishedAt: outcome.finishedAt,
+        status: outcome.status,
+        created: outcome.created,
+        updated: outcome.updated,
+        unchanged: outcome.unchanged,
+        deleted: outcome.deleted,
+        failed: outcome.failed,
+      }, outcome.deltaCommitted ? outcome.deltaToken : undefined)
+      const { deltaToken: _cursor, ...result } = outcome
+      return result
+    })
+  }
+
+  private withSharePointSyncLock<T>(baseId: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.sharePointSyncChains.get(baseId) ?? Promise.resolve()
+    const run = previous.then(task, task)
+    this.sharePointSyncChains.set(baseId, run)
+    const cleanup = (): void => {
+      if (this.sharePointSyncChains.get(baseId) === run) this.sharePointSyncChains.delete(baseId)
+    }
+    void run.then(cleanup, cleanup)
+    return run
+  }
+
+  private async recordSharePointSync(
+    baseId: string,
+    lastSync: NonNullable<SharePointSource['lastSync']>,
+    deltaToken?: string,
+  ): Promise<void> {
+    const store = this.requireStore()
+    const current = store.getBase(baseId)
+    if (current?.config?.sharepoint === undefined) return
+    const nextSource: SharePointSource = {
+      ...current.config.sharepoint,
+      ...(deltaToken !== undefined ? { deltaToken } : {}),
+      lastSync,
+    }
+    await store.putBase({
+      ...current,
+      config: { ...current.config, sharepoint: nextSource },
+      updatedAt: Date.now(),
+    })
+  }
+
+  private sharePointHost(): SharePointSyncHost {
+    return {
+      findDocument: async (baseId, driveId, itemId, relPath) => {
+        const documents = this.requireStore().listDocuments(baseId)
+        const doc = documents.find(item => item.sharePointDriveId === driveId && item.sharePointItemId === itemId)
+          ?? documents.find(item => item.sharePointDriveId === driveId && relPath !== '' && item.sharePointPath === relPath)
+        return doc === undefined ? undefined : { id: doc.id, ...(doc.sourceHash !== undefined ? { sourceHash: doc.sourceHash } : {}) }
+      },
+      ingest: input => this.ingestSharePointItem(input),
+      remove: (baseId, documentId) => this.removeSharePointDocument(baseId, documentId),
+    }
+  }
+
+  /**
+   * Parse + chunk + embed one downloaded drive item through the normal upload
+   * pipeline. A changed item reuses its existing document id; identical bytes
+   * only refresh the permission snapshot.
+   */
+  private async ingestSharePointItem(input: SharePointIngestInput): Promise<{
+    documentId: string
+    action: 'created' | 'updated' | 'unchanged'
+  }> {
+    const store = this.requireStore()
+    if (store.getBase(input.baseId) === undefined) {
+      throw new Error('knowledge base no longer exists (deleted while syncing)')
+    }
+    const existing = store.listDocuments(input.baseId)
+      .find(doc => doc.sharePointDriveId === input.driveId && doc.sharePointItemId === input.itemId)
+    const sourceHash = sharePointItemDigest(input.bytes)
+    if (existing !== undefined && existing.sourceHash === sourceHash) {
+      if (!sameAcl(existing.acl, input.acl) || existing.sharePointPath !== input.relPath) {
+        await store.putDocument({
+          ...existing,
+          acl: input.acl,
+          sharePointPath: input.relPath,
+          updatedAt: Date.now(),
+        })
+      }
+      return { documentId: existing.id, action: 'unchanged' }
+    }
+    const documentId = existing?.id ?? crypto.randomUUID()
+    const mimeType = mimeTypeForFileName(input.name, input.mimeType)
+    const rawFilePath = store.raw !== undefined
+      ? await store.raw.write(input.baseId, documentId, safeRawExtension(input.name), input.bytes)
+      : undefined
+    if (existing?.rawFilePath !== undefined && existing.rawFilePath !== rawFilePath) {
+      await store.raw?.delete(existing.rawFilePath).catch(() => {})
+    }
+    try {
+      const extracted = await this.extractDocumentText({
+        baseId: input.baseId,
+        documentId,
+        fileName: input.name,
+        ...(mimeType !== undefined ? { mimeType } : {}),
+        bytes: input.bytes,
+        signal: this.shutdown.signal,
+      })
+      if (extracted.text.trim().length === 0) throw new Error('parsed document is empty')
+      const document = await this.ingestDocument({
+        baseId: input.baseId,
+        title: existing?.title ?? input.name,
+        sourceType: 'file',
+        fileName: input.name,
+        ...(mimeType !== undefined ? { mimeType } : {}),
+        ...(existing !== undefined ? { placeholderId: documentId } : { documentId }),
+        ...(rawFilePath !== undefined ? { rawFilePath } : {}),
+        sourceHash,
+        text: extracted.text,
+        processed: extracted,
+        sharePointDriveId: input.driveId,
+        sharePointItemId: input.itemId,
+        sharePointPath: input.relPath,
+        acl: input.acl,
+      }, this.shutdown.signal)
+      return { documentId: document.id, action: existing === undefined ? 'created' : 'updated' }
+    } catch (error) {
+      // A new document has no row yet; drop its raw copy so the next sync can
+      // retry from the drive instead of leaving an unreferenced orphan.
+      if (existing === undefined && rawFilePath !== undefined) await store.raw?.delete(rawFilePath).catch(() => {})
+      throw error
+    }
+  }
+
+  private async removeSharePointDocument(baseId: string, documentId: string): Promise<void> {
+    const store = this.requireStore()
+    const doc = store.getDocument(documentId)
+    if (doc === undefined || doc.baseId !== baseId) return
+    await store.deleteChunks(documentId, baseId)
+    if (doc.rawFilePath !== undefined) await store.raw?.delete(doc.rawFilePath).catch(() => {})
+    await store.deleteDocument(documentId)
+    await this.touchBase(baseId)
+  }
+
+  private graphConfig(): GraphAuthConfig {
+    const config = this.getConfig()
+    const tenantId = config.sharepointTenantId.trim()
+    const clientId = config.sharepointClientId.trim()
+    const clientSecret = config.sharepointClientSecret
+    if (tenantId === '' || clientId === '' || clientSecret === '') {
+      throw new Error('SharePoint/OneDrive is not configured: set the tenant id, client id and client secret in the knowledge settings')
+    }
+    return {
+      tenantId,
+      clientId,
+      clientSecret,
+      ...(config.sharepointBaseUrl.trim() !== '' ? { baseUrl: config.sharepointBaseUrl.trim() } : {}),
+      ...(config.sharepointTokenUrl.trim() !== '' ? { tokenUrl: config.sharepointTokenUrl.trim() } : {}),
+    }
   }
 
   // ── groups ────────────────────────────────────────────────────────────────
@@ -3495,6 +3763,7 @@ export class KnowledgeService extends Service {
       ...(doc.fileName !== undefined ? { fileName: doc.fileName } : {}),
       ...(doc.url !== undefined ? { url: doc.url } : {}),
       ...(doc.sourcePath !== undefined ? { sourcePath: doc.sourcePath } : {}),
+      ...(doc.acl !== undefined ? { acl: doc.acl } : {}),
       ...(doc.rawFilePath !== undefined ? { rawFilePath: doc.rawFilePath } : {}),
       ...(doc.syncIntervalMinutes !== undefined ? { syncIntervalMinutes: doc.syncIntervalMinutes } : {}),
       ...(doc.lastDirectorySync !== undefined ? { lastDirectorySync: doc.lastDirectorySync } : {}),
@@ -3799,7 +4068,11 @@ export class KnowledgeService extends Service {
     if (this.authMode !== 'ad') return true
     const base = this.store?.getBase(baseId)
     if (base === undefined) return false
-    return base.config?.shared === true || base.config?.smb === undefined
+    if (base.config?.shared === true) return true
+    // A graph base needs the signed-in user's identity for its per-item
+    // permission snapshot; the ticketless service context cannot match one.
+    if (base.config?.sharepoint !== undefined) return false
+    return base.config?.smb === undefined
   }
 
   /** Drop cached per-user decisions (base shared flag/SMB coordinates changed). */
@@ -3906,6 +4179,12 @@ export class KnowledgeService extends Service {
     sourceHash?: string
     /** Absolute source path the item was imported from (file/path imports). */
     sourcePath?: string
+    /** Microsoft Graph coordinates for a SharePoint/OneDrive document. */
+    sharePointDriveId?: string
+    sharePointItemId?: string
+    sharePointPath?: string
+    /** Per-item Graph permission snapshot used by the ACL layer. */
+    acl?: readonly SharePointAclEntry[]
     /** Pre-created placeholder id (already stored, shown while embedding). */
     placeholderId?: string
   }, signal?: AbortSignal): Promise<KnowledgeDocument> {
@@ -3953,6 +4232,10 @@ export class KnowledgeService extends Service {
         ...(rawFilePath !== undefined ? { rawFilePath } : {}),
         ...(input.sourceHash !== undefined ? { sourceHash: input.sourceHash } : {}),
         ...(input.sourcePath !== undefined ? { sourcePath: input.sourcePath } : {}),
+        ...(input.sharePointDriveId !== undefined ? { sharePointDriveId: input.sharePointDriveId } : {}),
+        ...(input.sharePointItemId !== undefined ? { sharePointItemId: input.sharePointItemId } : {}),
+        ...(input.sharePointPath !== undefined ? { sharePointPath: input.sharePointPath } : {}),
+        ...(input.acl !== undefined ? { acl: input.acl } : {}),
         contentHash,
         rawText: input.text,
         charCount: input.text.length,
@@ -4325,8 +4608,17 @@ function safeIndexingErrorMessage(message: string): string {
 /** Bounded list of a base's top-level sources (directory roots / files / URLs /
  *  text nodes), for the detail header. Nested children are covered by their
  *  root, so only `parentDirectoryId === undefined` items are listed. */
-function baseSourceLines(documents: KnowledgeDocument[]): BaseSourceInfo[] {
+function baseSourceLines(base: KnowledgeBase, documents: KnowledgeDocument[]): BaseSourceInfo[] {
   const MAX = 4
+  // A graph-backed base is one origin, not a list of its first files: the
+  // panel shows the drive target (and sync state) instead of four filenames.
+  if (base.config?.sharepoint !== undefined) {
+    return [{
+      sourceId: base.id,
+      kind: 'sharepoint',
+      text: base.config.sharepoint.target,
+    }]
+  }
   const lines: BaseSourceInfo[] = []
   for (const doc of documents) {
     if (doc.parentDirectoryId !== undefined) continue
@@ -4364,6 +4656,21 @@ function sha256(text: string): string {
 
 function sha256Bytes(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex')
+}
+
+/** Permission snapshots are equal when every entry (and order) matches. */
+function sameAcl(
+  left: readonly SharePointAclEntry[] | undefined,
+  right: readonly SharePointAclEntry[] | undefined,
+): boolean {
+  if (left === right) return true
+  if (left === undefined || right === undefined || left.length !== right.length) return false
+  return left.every((entry, index) => {
+    const other = right[index]!
+    return entry.kind === other.kind
+      && entry.principal === other.principal
+      && entry.permission === other.permission
+  })
 }
 
 /** A friendly base name from the first dropped file, or the generic fallback. */

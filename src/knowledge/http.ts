@@ -296,6 +296,8 @@ function requiredPermission(method: string, segments: string[]): Permission | un
   if (segments[0] === 'bases' && ['import-directory', 'import-directory-tree', 'import-path'].includes(segments[2] ?? '')) {
     return 'sync'
   }
+  if (segments[0] === 'bases' && segments[2] === 'sharepoint' && segments[3] === 'sync') return 'sync'
+  if (segments[0] === 'bases' && segments[2] === 'sharepoint' && segments[3] === 'status' && method === 'GET') return 'read'
   if (segments[0] === 'documents' && segments[2] === 'rescan') return 'sync'
   if (segments[0] === 'documents' && segments[2] === 'sync-settings' && method === 'PUT') return 'sync'
   return 'settings'
@@ -582,6 +584,18 @@ async function route(
         if (typeof body.name !== 'string' || body.name.trim() === '') {
           throw new InvalidRequestError('createBase requires a non-empty "name"')
         }
+        if (body.sharepoint !== undefined) {
+          if (typeof body.sharepoint !== 'object' || body.sharepoint === null || Array.isArray(body.sharepoint)) {
+            throw new InvalidRequestError('sharepoint must be an object with a "target"')
+          }
+          const target = (body.sharepoint as { target?: unknown }).target
+          if (typeof target !== 'string' || target.trim() === '') {
+            throw new InvalidRequestError('sharepoint.target must be a SharePoint site URL, OneDrive account, or drive id')
+          }
+          if (!service.sharePointConfigured()) {
+            throw new InvalidRequestError('SharePoint/OneDrive is not configured: set the tenant id, client id and client secret in the knowledge settings')
+          }
+        }
         return service.createBase(body as unknown as CreateBaseRequest)
       }
       return undefined
@@ -590,6 +604,14 @@ async function route(
     if (segments.length === 2) {
       if (method === 'PATCH') return service.renameBase(baseId, body as unknown as UpdateBaseRequest)
       if (method === 'DELETE') return service.deleteBase(baseId).then(() => ({ deleted: true }))
+      return undefined
+    }
+    if (segments.length === 4 && segments[2] === 'sharepoint') {
+      if (!(await canAccessBase(service, user, baseId))) throw new NotFoundError('knowledge base not found')
+      if (segments[3] === 'status' && method === 'GET') return service.sharePointStatus(baseId)
+      if (segments[3] === 'sync' && method === 'POST') {
+        return service.syncSharePointBase(baseId)
+      }
       return undefined
     }
     if (segments.length === 3) {
@@ -907,6 +929,7 @@ function configFor(service: KnowledgeService, user: SessionUser): unknown {
     mineruApiKey: '',
     mineruLocalApiKey: '',
     imageCaptionApiKey: '',
+    sharepointClientSecret: '',
   }
 }
 

@@ -41,6 +41,14 @@
         adMockFile: ''
         # Optional group-policy override for AD mode.
         adGroupPolicyFile: ''
+        # Microsoft Graph app registration for SharePoint/OneDrive bases
+        # (app-only client credentials). See docs/sharepoint.md.
+        sharepointTenantId: ''
+        sharepointClientId: ''
+        sharepointClientSecret: ''
+        # Empty = public cloud. Override for sovereign clouds or a test proxy.
+        sharepointBaseUrl: ''
+        sharepointTokenUrl: ''
 
     - id: tool-knowledge
       name: dsh-knowledge/tool-knowledge

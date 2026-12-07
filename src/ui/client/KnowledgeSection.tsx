@@ -69,11 +69,12 @@ import {
   PromptDialog,
   RestoreBaseDialog,
   SUPPORTED_IMPORT_EXTENSIONS,
+  SharePointSettingsDialog,
   TextDocumentDialog,
   Toasts,
   readFileAsBase64,
 } from './dialogs.js'
-import type { RestoreEmbeddingConfig, Toast } from './dialogs.js'
+import type { CreateSharePointBaseOptions, RestoreEmbeddingConfig, Toast } from './dialogs.js'
 import { ContextMenu, PopoverMenu } from './popover.js'
 import type { MenuEntry } from './popover.js'
 import { RagConfigPanel } from './rag-config.js'
@@ -163,6 +164,7 @@ type DialogState =
   | { kind: 'addPath' }
   | { kind: 'editSourcePath'; sourceId: string; initial: string }
   | { kind: 'addText' }
+  | { kind: 'sharepointSettings' }
   | null
 
 interface RecallEntry {
@@ -349,6 +351,7 @@ function KnowledgeWorkspace(props: {
   const [hits, setHits] = useState<SearchHit[]>([])
   const [searchMeta, setSearchMeta] = useState<{ reranked: boolean; elapsedMs: number; rerank?: RerankStatus } | null>(null)
   const [busy, setBusy] = useState(false)
+  const [syncingBaseId, setSyncingBaseId] = useState<string | null>(null)
   const [toasts, setToasts] = useState<Toast[]>([])
   const [dialog, setDialog] = useState<DialogState>(null)
   const [recallHistory, setRecallHistory] = useState<RecallEntry[]>([])
@@ -624,15 +627,63 @@ function KnowledgeWorkspace(props: {
 
   // ── base actions ────────────────────────────────────────────────────────
 
-  const createBase = useCallback(async (name: string, description: string, group?: string): Promise<void> => {
+  const createBase = useCallback(async (
+    name: string,
+    description: string,
+    group?: string,
+    sharepoint?: CreateSharePointBaseOptions,
+  ): Promise<void> => {
     await run(async () => {
-      const created = await api.createBase(name, description, group ?? '')
+      // Persist only the Graph fields the operator changed (the secret field
+      // is blank unless replaced), then resolve the target and create the base.
+      if (sharepoint?.settings !== undefined && Object.keys(sharepoint.settings).length > 0) {
+        await api.setConfig(sharepoint.settings)
+      }
+      const created = await api.createBase(
+        name,
+        description,
+        group ?? '',
+        undefined,
+        sharepoint !== undefined ? { target: sharepoint.target } : undefined,
+      )
       notify('success', `${t('newBase')}: ${name}`)
       setDialog(null)
       await refreshBases()
       await selectBase(created.id)
     })
   }, [api, run, refreshBases, selectBase, notify, t])
+
+  const saveSharePointSettings = useCallback(async (patch: Partial<KnowledgeConfig>): Promise<void> => {
+    await run(async () => {
+      const next = await api.setConfig(patch)
+      setGlobalConfig(next)
+      setDialog(null)
+      notify('success', t('sharePointSettingsSaved'))
+    })
+  }, [api, run, notify, t])
+
+  const syncSharePointBase = useCallback(async (base: BaseSummary): Promise<void> => {
+    setSyncingBaseId(base.id)
+    try {
+      await run(async () => {
+        try {
+          const result = await api.syncSharePoint(base.id)
+          const summary = t('sharePointSyncSummary')
+            .replace('{created}', String(result.created))
+            .replace('{updated}', String(result.updated))
+            .replace('{deleted}', String(result.deleted))
+            .replace('{failed}', String(result.failed))
+          notify(result.failed > 0 || result.truncated ? 'warning' : 'success', `${t('syncNow')}: ${summary}`)
+        } catch (error) {
+          notify('error', `${t('sharePointSyncFailed')}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+        await refreshBases()
+        if (selectedBaseRef.current === base.id) await reloadDocuments(false)
+      })
+    } finally {
+      setSyncingBaseId(null)
+    }
+  }, [api, run, notify, t, refreshBases, reloadDocuments])
 
   const renameBase = useCallback(async (base: BaseSummary, name: string): Promise<void> => {
     await run(async () => {
@@ -1421,6 +1472,7 @@ function KnowledgeWorkspace(props: {
   }, [])
 
   const selectedBase = bases.find(b => b.id === selectedBaseId) ?? null
+  const canSync = auth.mode === 'none' || auth.user?.permissions.includes('sync') === true
   const hasScheduledSources = documents.some(doc => (doc.syncIntervalMinutes ?? 0) > 0)
   useEffect(() => {
     if (!hasScheduledSources || selectedBaseId === null) return
@@ -1551,11 +1603,12 @@ function KnowledgeWorkspace(props: {
     { key: 'delete', label: t('delete'), danger: true, onSelect: () => setDialog({ kind: 'confirmDeleteGroup', group }) },
   ]
 
-  const baseSourceGlyph = (kind: 'text' | 'file' | 'url' | 'directory'): JSX.Element => {
+  const baseSourceGlyph = (kind: 'text' | 'file' | 'url' | 'directory' | 'sharepoint'): JSX.Element => {
     switch (kind) {
       case 'directory': return <IconFolderOpen size={12} />
       case 'url': return <IconLink size={12} />
       case 'file': return <IconDoc size={12} />
+      case 'sharepoint': return <IconLink size={12} />
       default: return <IconPencil size={12} />
     }
   }
@@ -1796,6 +1849,18 @@ function KnowledgeWorkspace(props: {
                     </button>
                   ) : (
                     <>
+                      {selectedBase.config?.sharepoint !== undefined && canSync && (
+                        <button
+                          className="kb-row"
+                          style={style.ghostButton}
+                          disabled={busy || syncingBaseId === selectedBase.id}
+                          onClick={() => void syncSharePointBase(selectedBase)}
+                          title={t('syncNow')}
+                        >
+                          <IconRefresh size={14} />
+                          {syncingBaseId === selectedBase.id ? t('syncRunning') : t('syncNow')}
+                        </button>
+                      )}
                       <button
                         className="kb-row"
                         style={{ ...style.ghostButton, ...(recallOpen ? { color: C.accent, background: accentSoftText() } : {}) }}
@@ -1817,10 +1882,42 @@ function KnowledgeWorkspace(props: {
                 </span>
               </div>
 
+              {selectedBase.config?.sharepoint !== undefined && (() => {
+                const sp = selectedBase.config.sharepoint
+                const last = sp.lastSync
+                return (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 11.5, color: C.muted }}>
+                    <span style={style.baseSourceGlyph}><IconLink size={12} /></span>
+                    <span>{t('sharePointSource')}: <span style={{ color: C.text }}>{sp.target}</span></span>
+                    <span>·</span>
+                    <span>{last === undefined ? t('sharePointNeverSynced') : `${t('sharePointLastSync')} ${formatRelativeTime(last.finishedAt, t)}`}</span>
+                    {last !== undefined && (
+                      <span>· {t('sharePointSyncSummary')
+                        .replace('{created}', String(last.created))
+                        .replace('{updated}', String(last.updated))
+                        .replace('{deleted}', String(last.deleted))
+                        .replace('{failed}', String(last.failed))}</span>
+                    )}
+                    {last?.status === 'failed' && <span style={{ color: C.danger }}>· {last.error ?? t('sharePointSyncFailed')}</span>}
+                    {auth.canConfigure && (
+                      <button
+                        className="kb-iconbtn"
+                        style={{ ...style.iconOnlyButton, flexShrink: 0 }}
+                        title={t('sharePointConnection')}
+                        aria-label={t('sharePointConnection')}
+                        onClick={() => setDialog({ kind: 'sharepointSettings' })}
+                      >
+                        <IconSliders size={11} />
+                      </button>
+                    )}
+                  </div>
+                )
+              })()}
+
               {/* Base origin(s), between the name and the stats: directory
                   path / file / URL / node for manually added text. The pencil
                   repoints the base's source path (validated server-side). */}
-              {(selectedBase.sourceInfo ?? []).length > 0 && (
+              {selectedBase.config?.sharepoint === undefined && (selectedBase.sourceInfo ?? []).length > 0 && (
                 <div style={style.baseSourceRow}>
                   {selectedBase.sourceInfo!.map(source => (
                     <span key={source.sourceId} style={{ ...style.baseSourceItem, ...(source.kind === 'directory' ? { flexBasis: '100%', flexWrap: 'wrap' } : {}) }}>
@@ -2241,7 +2338,26 @@ function KnowledgeWorkspace(props: {
           groups={groups}
           initialGroup={dialog.initialGroup}
           busy={busy}
-          onCreate={(name, description, group) => void createBase(name, description, group)}
+          canConfigureSharePoint={auth.canConfigure}
+          {...(globalConfig !== null ? {
+            sharepointSettings: {
+              sharepointTenantId: globalConfig.sharepointTenantId,
+              sharepointClientId: globalConfig.sharepointClientId,
+              sharepointClientSecret: globalConfig.sharepointClientSecret,
+              sharepointBaseUrl: globalConfig.sharepointBaseUrl,
+              sharepointTokenUrl: globalConfig.sharepointTokenUrl,
+            },
+          } : {})}
+          onCreate={(name, description, group, sharepoint) => void createBase(name, description, group, sharepoint)}
+          onClose={() => setDialog(null)}
+        />
+      )}
+      {dialog?.kind === 'sharepointSettings' && globalConfig !== null && (
+        <SharePointSettingsDialog
+          t={t}
+          settings={globalConfig}
+          busy={busy}
+          onSave={(patch) => void saveSharePointSettings(patch)}
           onClose={() => setDialog(null)}
         />
       )}

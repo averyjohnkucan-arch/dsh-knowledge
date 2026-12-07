@@ -7,7 +7,7 @@
 
 import { useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import type { SearchMode } from './api.js'
+import type { KnowledgeConfig, SearchMode } from './api.js'
 import { C, style } from './theme.js'
 import { IconCheck, IconX } from './icons.js'
 import type { Translate } from './locales.js'
@@ -305,12 +305,23 @@ export function RestoreBaseDialog(props: {
 
 // ── create base ──────────────────────────────────────────────────────────────
 
+export interface CreateSharePointBaseOptions {
+  target: string
+  /** Changed Graph connection fields (tenant/client/secret/baseUrl/tokenUrl). */
+  settings?: Partial<KnowledgeConfig>
+  /** True when a secret already exists and the blank field must keep it. */
+  secretSaved?: boolean
+}
+
 export function CreateBaseDialog(props: {
   t: Translate
   groups: readonly string[]
   initialGroup?: string
   busy?: boolean
-  onCreate: (name: string, description: string, group?: string) => void
+  canConfigureSharePoint?: boolean
+  sharepointSettings?: Pick<KnowledgeConfig,
+    'sharepointTenantId' | 'sharepointClientId' | 'sharepointClientSecret' | 'sharepointBaseUrl' | 'sharepointTokenUrl'>
+  onCreate: (name: string, description: string, group?: string, sharepoint?: CreateSharePointBaseOptions) => void
   onClose: () => void
 }): JSX.Element {
   const [name, setName] = useState('')
@@ -318,12 +329,88 @@ export function CreateBaseDialog(props: {
   const [group, setGroup] = useState(
     props.initialGroup !== undefined && props.groups.includes(props.initialGroup) ? props.initialGroup : ''
   )
+  const [source, setSource] = useState<'internal' | 'sharepoint'>('internal')
+  const [target, setTarget] = useState('')
+  const [connectionOpen, setConnectionOpen] = useState(false)
+  const initial = props.sharepointSettings
+  const [tenantId, setTenantId] = useState(initial?.sharepointTenantId ?? '')
+  const [clientId, setClientId] = useState(initial?.sharepointClientId ?? '')
+  const [clientSecret, setClientSecret] = useState('')
+  const [baseUrl, setBaseUrl] = useState(initial?.sharepointBaseUrl ?? '')
+  const [tokenUrl, setTokenUrl] = useState(initial?.sharepointTokenUrl ?? '')
+  const secretSaved = props.sharepointSettings?.sharepointClientSecret !== undefined
+    && props.sharepointSettings.sharepointClientSecret !== ''
+  const graph = source === 'sharepoint'
+  const submit = (): void => {
+    const settings: Partial<KnowledgeConfig> = {}
+    if (tenantId !== (initial?.sharepointTenantId ?? '')) settings.sharepointTenantId = tenantId.trim()
+    if (clientId !== (initial?.sharepointClientId ?? '')) settings.sharepointClientId = clientId.trim()
+    if (clientSecret !== '') settings.sharepointClientSecret = clientSecret
+    if (baseUrl !== (initial?.sharepointBaseUrl ?? '')) settings.sharepointBaseUrl = baseUrl.trim()
+    if (tokenUrl !== (initial?.sharepointTokenUrl ?? '')) settings.sharepointTokenUrl = tokenUrl.trim()
+    props.onCreate(
+      name.trim(),
+      description.trim(),
+      group.trim() === '' ? undefined : group.trim(),
+      graph
+        ? {
+            target: target.trim(),
+            ...(Object.keys(settings).length > 0 ? { settings } : {}),
+            ...(secretSaved ? { secretSaved: true } : {}),
+          }
+        : undefined,
+    )
+  }
   return (
-    <Modal title={props.t('newBase')} onClose={props.onClose} width={440}>
+    <Modal title={props.t('newBase')} onClose={props.onClose} width={460}>
       <div style={style.field}>
         <label style={style.label}>{props.t('baseName')}</label>
         <input autoFocus style={style.input} value={name} onChange={(e) => setName(e.target.value)} />
       </div>
+      <div style={style.field}>
+        <label style={style.label}>{props.t('sourceKind')}</label>
+        <select style={style.input} value={source} onChange={(e) => setSource(e.target.value === 'sharepoint' ? 'sharepoint' : 'internal')}>
+          <option value="internal">{props.t('sourceInternal')}</option>
+          <option value="sharepoint">{props.t('sourceSharePoint')}</option>
+        </select>
+      </div>
+      {graph && (
+        <>
+          <div style={style.field}>
+            <label style={style.label}>{props.t('sharePointTarget')}</label>
+            <input
+              style={style.input}
+              value={target}
+              placeholder="https://contoso.sharepoint.com/sites/HR"
+              onChange={(e) => setTarget(e.target.value)}
+            />
+            <div style={style.hint}>{props.t('sharePointTargetHint')}</div>
+          </div>
+          <div style={style.field}>
+            <button style={style.accordionHeader} onClick={() => setConnectionOpen(open => !open)}>
+              <span>{props.t('sharePointConnection')}</span>
+              <span style={{ color: C.muted, fontSize: 12 }}>{connectionOpen ? '▾' : '▸'}</span>
+            </button>
+            {connectionOpen && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 }}>
+                {props.canConfigureSharePoint === true ? (
+                  <>
+                    <input style={style.input} value={tenantId} placeholder={props.t('sharePointTenantId')} onChange={(e) => setTenantId(e.target.value)} />
+                    <input style={style.input} value={clientId} placeholder={props.t('sharePointClientId')} onChange={(e) => setClientId(e.target.value)} />
+                    <input style={style.input} type="password" value={clientSecret} placeholder={props.t('sharePointClientSecret')} onChange={(e) => setClientSecret(e.target.value)} />
+                    {secretSaved && <div style={style.hint}>{props.t('sharePointSecretSaved')}</div>}
+                    <input style={style.input} value={baseUrl} placeholder={props.t('sharePointBaseUrl')} onChange={(e) => setBaseUrl(e.target.value)} />
+                    <input style={style.input} value={tokenUrl} placeholder={props.t('sharePointTokenUrl')} onChange={(e) => setTokenUrl(e.target.value)} />
+                    <div style={style.hint}>{props.t('sharePointConnectionHint')}</div>
+                  </>
+                ) : (
+                  <div style={style.hint}>{props.t('sharePointAdminOnly')}</div>
+                )}
+              </div>
+            )}
+          </div>
+        </>
+      )}
       <div style={style.field}>
         <label style={style.label}>{props.t('baseDescription')}</label>
         <textarea style={{ ...style.textarea, minHeight: 60 }} value={description} onChange={(e) => setDescription(e.target.value)} />
@@ -339,11 +426,55 @@ export function CreateBaseDialog(props: {
         <button style={style.button} onClick={props.onClose}>{props.t('cancel')}</button>
         <button
           className="kb-primary" style={style.primary}
-          disabled={props.busy === true || name.trim().length === 0}
-          onClick={() => props.onCreate(name.trim(), description.trim(), group.trim() === '' ? undefined : group.trim())}
+          disabled={props.busy === true || name.trim().length === 0 || (graph && target.trim().length === 0)}
+          onClick={submit}
         >
           {props.t('create')}
         </button>
+      </div>
+    </Modal>
+  )
+}
+
+/** Administrator-only Microsoft Graph connection settings. */
+export function SharePointSettingsDialog(props: {
+  t: Translate
+  settings: Pick<KnowledgeConfig,
+    'sharepointTenantId' | 'sharepointClientId' | 'sharepointClientSecret' | 'sharepointBaseUrl' | 'sharepointTokenUrl'>
+  busy?: boolean
+  onSave: (patch: Partial<KnowledgeConfig>) => void
+  onClose: () => void
+}): JSX.Element {
+  const initial = props.settings
+  const [tenantId, setTenantId] = useState(initial.sharepointTenantId)
+  const [clientId, setClientId] = useState(initial.sharepointClientId)
+  const [clientSecret, setClientSecret] = useState('')
+  const [baseUrl, setBaseUrl] = useState(initial.sharepointBaseUrl)
+  const [tokenUrl, setTokenUrl] = useState(initial.sharepointTokenUrl)
+  const secretSaved = initial.sharepointClientSecret !== ''
+  const submit = (): void => {
+    const patch: Partial<KnowledgeConfig> = {}
+    if (tenantId !== initial.sharepointTenantId) patch.sharepointTenantId = tenantId.trim()
+    if (clientId !== initial.sharepointClientId) patch.sharepointClientId = clientId.trim()
+    if (clientSecret !== '') patch.sharepointClientSecret = clientSecret
+    if (baseUrl !== initial.sharepointBaseUrl) patch.sharepointBaseUrl = baseUrl.trim()
+    if (tokenUrl !== initial.sharepointTokenUrl) patch.sharepointTokenUrl = tokenUrl.trim()
+    props.onSave(patch)
+  }
+  return (
+    <Modal title={props.t('sharePointConnection')} onClose={props.onClose} width={460}>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <input style={style.input} value={tenantId} placeholder={props.t('sharePointTenantId')} onChange={(e) => setTenantId(e.target.value)} />
+        <input style={style.input} value={clientId} placeholder={props.t('sharePointClientId')} onChange={(e) => setClientId(e.target.value)} />
+        <input style={style.input} type="password" value={clientSecret} placeholder={props.t('sharePointClientSecret')} onChange={(e) => setClientSecret(e.target.value)} />
+        {secretSaved && <div style={style.hint}>{props.t('sharePointSecretSaved')}</div>}
+        <input style={style.input} value={baseUrl} placeholder={props.t('sharePointBaseUrl')} onChange={(e) => setBaseUrl(e.target.value)} />
+        <input style={style.input} value={tokenUrl} placeholder={props.t('sharePointTokenUrl')} onChange={(e) => setTokenUrl(e.target.value)} />
+        <div style={style.hint}>{props.t('sharePointConnectionHint')}</div>
+      </div>
+      <div style={{ ...style.actionsRow, justifyContent: 'flex-end', marginTop: 16 }}>
+        <button style={style.button} onClick={props.onClose}>{props.t('cancel')}</button>
+        <button className="kb-primary" style={style.primary} disabled={props.busy === true} onClick={submit}>{props.t('save')}</button>
       </div>
     </Modal>
   )

@@ -1,0 +1,367 @@
+/**
+ * SharePoint / OneDrive ingestion over Microsoft Graph.
+ *
+ * A local HTTP fixture implements the token, site/drive resolution, delta
+ * paging, content download and per-item permission endpoints. The real service,
+ * GraphClient and delta loop run against it, so parsing/chunking and the ACL
+ * postfilter are exercised end to end without a live tenant.
+ */
+import { afterEach, describe, expect, it } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import { createServer, type Server } from 'node:http'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { KnowledgeService } from '../src/knowledge/index.js'
+import { knowledgeRoute } from '../src/knowledge/http.js'
+import { sharePointAllows } from '../src/knowledge/acl.js'
+import type { Config } from '../src/knowledge/config.js'
+import type { SessionUser } from '../src/knowledge/auth/session.js'
+import {
+  aclEntriesFromPermissions,
+  GraphClient,
+  oneDriveUpn,
+  type GraphPermission,
+} from '../src/knowledge/sharepoint.js'
+import type { KnowledgeDocument } from '../src/knowledge/types.js'
+
+const cleanups: Array<() => Promise<void>> = []
+afterEach(async () => {
+  while (cleanups.length > 0) await cleanups.pop()!()
+})
+
+const FILES = {
+  item1: { name: 'policy.md', text: '# Policy\n\nTravel is reimbursed within 14 days.' },
+  item2: { name: 'handbook.md', text: '# Handbook\n\nEngineering owns the deploy pipeline.' },
+  item3: { name: 'secret.md', text: '# Secret\n\nBoard-only material.' },
+} as const
+
+/** Local stand-in for the subset of Microsoft Graph this feature uses. */
+function startFakeGraph(): {
+  server: Server
+  seen: { deltaTokens: Array<string | null>; downloads: string[]; permissions: string[]; tokenRequests: number }
+} {
+  const seen = { deltaTokens: [] as Array<string | null>, downloads: [] as string[], permissions: [] as string[], tokenRequests: 0 }
+  const server = createServer((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://local')
+    const pathname = decodeURIComponent(url.pathname)
+    const json = (body: unknown): void => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(body))
+    }
+    const origin = `http://${req.headers.host}`
+    if (pathname === '/token') {
+      seen.tokenRequests += 1
+      return json({ access_token: 'fixture-token', expires_in: 3600 })
+    }
+    if (pathname === '/v1.0/sites/contoso.sharepoint.com:/sites/HR:/') {
+      return json({ id: 'site-hr' })
+    }
+    if (pathname === '/v1.0/sites/site-hr/drive') {
+      return json({ id: 'drive-hr' })
+    }
+    if (pathname === '/v1.0/sites/contoso.sharepoint.com:/') {
+      return json({ id: 'site-root' })
+    }
+    if (pathname === '/v1.0/sites/site-root/drive') {
+      return json({ id: 'drive-root' })
+    }
+    if (pathname === '/v1.0/users/alice@contoso.com/drive') {
+      return json({ id: 'drive-alice', driveType: 'business', sharePointIds: { siteId: 'site-alice' } })
+    }
+    if (pathname === '/v1.0/drives/b!drive') {
+      return json({ id: 'b!drive', driveType: 'documentLibrary', sharePointIds: { siteId: 'site-drive' } })
+    }
+    if (pathname === '/v1.0/drives/drive-hr/root/delta') {
+      const token = url.searchParams.get('token')
+      seen.deltaTokens.push(token)
+      if (token === 'delta-1') {
+        return json({ value: [], deltaLink: `${origin}/v1.0/drives/drive-hr/root/delta?token=delta-2` })
+      }
+      if (token === 'delta-2') {
+        return json({
+          value: [{ id: 'item2', deleted: { state: 'deleted' } }],
+          deltaLink: `${origin}/v1.0/drives/drive-hr/root/delta?token=delta-3`,
+        })
+      }
+      if (token === 'delta-3') {
+        return json({ value: [], deltaLink: `${origin}/v1.0/drives/drive-hr/root/delta?token=delta-4` })
+      }
+      if (url.searchParams.get('page') === '2') {
+        return json({
+          value: [{ id: 'item3', name: FILES.item3.name, file: { mimeType: 'text/markdown' }, parentReference: { path: '/drives/drive-hr/root:/Board' } }],
+          deltaLink: `${origin}/v1.0/drives/drive-hr/root/delta?token=delta-1`,
+        })
+      }
+      return json({
+        value: [
+          { id: 'item1', name: FILES.item1.name, file: { mimeType: 'text/markdown' }, parentReference: { path: '/drives/drive-hr/root:/Policies' } },
+          { id: 'item2', name: FILES.item2.name, file: { mimeType: 'text/markdown' }, parentReference: { path: '/drives/drive-hr/root:/Engineering' } },
+        ],
+        nextLink: `${origin}/v1.0/drives/drive-hr/root/delta?page=2`,
+      })
+    }
+    const content = /^\/v1\.0\/drives\/drive-hr\/items\/(item\d)\/content$/.exec(pathname)
+    if (content !== null) {
+      const file = FILES[content[1] as keyof typeof FILES]
+      if (file === undefined) {
+        res.writeHead(404)
+        return res.end('not found')
+      }
+      seen.downloads.push(content[1]!)
+      res.writeHead(200, { 'content-type': 'text/markdown' })
+      return res.end(file.text)
+    }
+    const permissions = /^\/v1\.0\/drives\/drive-hr\/items\/(item\d)\/permissions$/.exec(pathname)
+    if (permissions !== null) {
+      seen.permissions.push(permissions[1]!)
+      const value = permissions[1] === 'item1'
+        ? [{ roles: ['read'], grantedToV2: { user: { id: 'u-alice' } } }]
+        : permissions[1] === 'item2'
+          ? [{ roles: ['read'], grantedToIdentitiesV2: [{ group: { id: 'g-eng' } }] }]
+          : [{ roles: ['write'], grantedToV2: { user: { id: 'u-bob' } } }]
+      return json({ value })
+    }
+    res.writeHead(404)
+    res.end('not found')
+  })
+  server.on('close', () => server.closeAllConnections())
+  return { server, seen }
+}
+
+function fakeWebServer() {
+  return { host: '127.0.0.1', register() { return () => undefined } }
+}
+
+function config(patch: Partial<Config>): Config {
+  return {
+    embeddingProvider: 'none',
+    embeddingModel: '',
+    embeddingBaseUrl: '',
+    embeddingApiKey: '',
+    rerankModel: '',
+    chunkStorePath: '',
+    topK: 6,
+    searchMode: 'auto',
+    authMode: 'ad',
+    adBackend: 'mock',
+    ...patch,
+  } as unknown as Config
+}
+
+async function mountService(patch: Partial<Config>): Promise<KnowledgeService> {
+  const ctx = new Context()
+  ctx.provide('webServer', fakeWebServer())
+  await ctx.plugin(KnowledgeService, config(patch))
+  const service = ctx.get('knowledge') as unknown as KnowledgeService
+  await service.whenReady()
+  return service
+}
+
+async function adUserFile(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), 'kb-sp-users-'))
+  cleanups.push(() => rm(dir, { recursive: true, force: true }))
+  const file = join(dir, 'users.json')
+  await writeFile(file, JSON.stringify({
+    users: {
+      alice: { password: 'pw', groups: [], paths: [] },
+      carol: { password: 'pw', groups: ['g-eng'], paths: [] },
+      bob: { password: 'pw', groups: [], paths: [] },
+    },
+  }))
+  return file
+}
+
+const toUser = (id: string, groups: string[] = []): SessionUser => ({
+  id, name: id, kind: 'ad', groups, permissions: ['read'],
+})
+
+describe('SharePoint Graph ingestion', () => {
+  it('resolves a site, syncs delta pages, persists ACLs and removes deleted items', async () => {
+    const { server, seen } = startFakeGraph()
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const address = server.address()
+    if (address === null || typeof address === 'string') throw new Error('missing fixture address')
+    const origin = `http://127.0.0.1:${address.port}`
+    cleanups.push(async () => { await new Promise<void>(resolve => server.close(() => resolve())) })
+    const users = await adUserFile()
+
+    const service = await mountService({
+      adBackend: 'mock',
+      adMockFile: users,
+      aclMode: 'postfilter',
+      sharepointTenantId: 'tenant',
+      sharepointClientId: 'client',
+      sharepointClientSecret: 'secret',
+      sharepointBaseUrl: `${origin}/v1.0`,
+      sharepointTokenUrl: `${origin}/token`,
+    })
+
+    const base = await service.createBase({
+      name: 'HR',
+      sharepoint: { target: 'https://contoso.sharepoint.com/sites/HR' },
+    })
+    expect(base.config?.sharepoint).toMatchObject({
+      target: 'https://contoso.sharepoint.com/sites/HR',
+      siteId: 'site-hr',
+      driveId: 'drive-hr',
+    })
+
+    const first = await service.syncSharePointBase(base.id)
+    expect(first.failed).toBe(0)
+    expect(first.created).toBe(3)
+    expect(first.deltaCommitted).toBe(true)
+    expect(seen.permissions.sort()).toEqual(['item1', 'item2', 'item3'])
+
+    const documents = service.listDocuments(base.id)
+    expect(documents.map(doc => doc.title).sort()).toEqual(['handbook.md', 'policy.md', 'secret.md'])
+    const store = (service as unknown as { store: { getDocument(id: string): KnowledgeDocument | undefined } }).store
+    for (const doc of documents) {
+      expect(doc.chunkCount).toBeGreaterThan(0)
+      const detail = service.getDocument(doc.id)
+      expect(detail.rawText?.length ?? 0).toBeGreaterThan(0)
+      expect(store.getDocument(doc.id)?.acl?.length ?? 0).toBe(1)
+    }
+    const status = service.sharePointStatus(base.id)
+    expect(status.configured).toBe(true)
+    expect(status.lastSync).toMatchObject({ status: 'synced', created: 3, failed: 0 })
+    // The opaque delta cursor is persisted but never projected to readers.
+    expect(status.source?.deltaToken).toBeUndefined()
+
+    const policy = documents.find(doc => doc.title === 'policy.md')!
+    const handbook = documents.find(doc => doc.title === 'handbook.md')!
+    const secret = documents.find(doc => doc.title === 'secret.md')!
+
+    expect(await service.canAccessDocument(toUser('u-alice'), policy.id)).toBe(true)
+    expect(await service.canAccessDocument(toUser('u-alice'), handbook.id)).toBe(false)
+    expect(await service.canAccessDocument(toUser('u-carol', ['g-eng']), handbook.id)).toBe(true)
+    expect(await service.canAccessDocument(toUser('u-carol', ['g-eng']), secret.id)).toBe(false)
+    expect(await service.canAccessDocument(toUser('u-bob'), secret.id)).toBe(true)
+    expect(await service.canAccessDocument(undefined, policy.id)).toBe(false)
+
+    const aliceHits = await service.searchAuthorized(toUser('u-alice'), { query: 'Travel', baseId: base.id, mode: 'lexical' })
+    expect(aliceHits.hits.map(hit => hit.docId)).toEqual([policy.id])
+    const carolHits = await service.searchAuthorized(toUser('u-carol', ['g-eng']), { query: 'deploy', baseId: base.id, mode: 'lexical' })
+    expect(carolHits.hits.map(hit => hit.docId)).toEqual([handbook.id])
+    const bobHits = await service.searchAuthorized(toUser('u-bob'), { query: 'Board', baseId: base.id, mode: 'lexical' })
+    expect(bobHits.hits.map(hit => hit.docId)).toEqual([secret.id])
+
+    // HTTP surface: document detail, raw download, list and search all obey
+    // the per-item Graph snapshot for a signed-in reader.
+    const route = knowledgeRoute(service)
+    if (route.kind !== 'prefix') throw new Error('expected prefix route')
+    const httpServer = createServer((req, res) => { void route.handler(req, res) })
+    await new Promise<void>(resolve => httpServer.listen(0, '127.0.0.1', resolve))
+    const httpAddress = httpServer.address()
+    if (httpAddress === null || typeof httpAddress === 'string') throw new Error('missing HTTP address')
+    cleanups.push(async () => {
+      await new Promise<void>(resolve => { httpServer.close(() => resolve()); httpServer.closeAllConnections() })
+    })
+    const root = `http://127.0.0.1:${httpAddress.port}/knowledge`
+    const cookie = `dsh_kb_session=${encodeURIComponent(service.createSessionFor(toUser('u-alice'), 3600).token)}`
+    const call = async (method: string, path: string, body?: unknown): Promise<{ status: number; body: { ok: boolean; value?: unknown } }> => {
+      const response = await fetch(`${root}${path}`, {
+        method,
+        headers: { cookie, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      })
+      return { status: response.status, body: await response.json() as { ok: boolean; value?: unknown } }
+    }
+    expect((await call('GET', `/documents/${secret.id}`)).status).toBe(404)
+    expect((await call('GET', `/documents/${secret.id}/raw`)).status).toBe(404)
+    const listed = await call('GET', `/bases/${base.id}/documents`)
+    expect((listed.body.value as Array<{ id: string }>).map(row => row.id)).toEqual([policy.id])
+    const searched = await call('POST', '/search', { query: 'Board', baseId: base.id, mode: 'lexical' })
+    // The forbidden document never appears; a zero-score fallback may still
+    // return an allowed document (existing retrieval behaviour).
+    expect((searched.body.value as { hits: Array<{ docId: string }> }).hits.map(hit => hit.docId)).not.toContain(secret.id)
+    const statusHttp = await call('GET', `/bases/${base.id}/sharepoint/status`)
+    expect(statusHttp.status).toBe(200)
+    expect(statusHttp.body.value).toMatchObject({ configured: true, documentCount: 3 })
+
+    // A shared base bypasses the per-item ACL entirely.
+    await service.renameBase(base.id, { config: { shared: true } })
+    expect(await service.canAccessDocument(toUser('u-nobody'), secret.id)).toBe(true)
+    await service.renameBase(base.id, { config: { shared: false } })
+    expect(await service.canAccessDocument(toUser('u-nobody'), secret.id)).toBe(false)
+
+    // Second sync consumes the stored cursor and re-downloads nothing.
+    seen.downloads.length = 0
+    const second = await service.syncSharePointBase(base.id)
+    expect(seen.deltaTokens).toContain('delta-1')
+    expect(second.deltaCommitted).toBe(true)
+    expect(second.created).toBe(0)
+    expect(second.unchanged).toBe(0)
+    expect(seen.downloads).toEqual([])
+
+    const third = await service.syncSharePointBase(base.id)
+    expect(third.deleted).toBe(1)
+    expect(third.failed).toBe(0)
+    expect(service.listDocuments(base.id).map(doc => doc.title).sort()).toEqual(['policy.md', 'secret.md'])
+    expect(await service.canAccessDocument(toUser('u-carol', ['g-eng']), handbook.id)).toBe(false)
+  })
+})
+
+describe('SharePoint Graph vocabulary', () => {
+  it('extracts UPNs from personal-site URLs', () => {
+    expect(oneDriveUpn('alice@contoso.com')).toBe('alice@contoso.com')
+    expect(oneDriveUpn('https://contoso-my.sharepoint.com/personal/alice_contoso_com')).toBe('alice@contoso.com')
+    expect(oneDriveUpn('https://contoso.sharepoint.com/sites/HR')).toBeUndefined()
+  })
+
+  it('maps Graph roles and identity sets, keeping the strongest role', () => {
+    const permissions: GraphPermission[] = [
+      { roles: ['read'], grantedToV2: { user: { id: 'u-1' } } },
+      { roles: ['write'], grantedToV2: { user: { id: 'u-1' } }, grantedToIdentitiesV2: [{ group: { id: 'g-1' } }] },
+      { roles: ['owner'], grantedToIdentitiesV2: [{ group: { id: 'g-1' } }] },
+      { roles: ['read'] },
+    ]
+    expect(aclEntriesFromPermissions(permissions).sort((a, b) => a.principal.localeCompare(b.principal))).toEqual([
+      { kind: 'group', principal: 'g-1', permission: 'full' },
+      { kind: 'user', principal: 'u-1', permission: 'write' },
+    ])
+  })
+
+  it('matches graph ACL entries by account id or group id and fails closed', () => {
+    const document = (patch: Partial<KnowledgeDocument>): KnowledgeDocument => ({
+      id: 'd', baseId: 'b', title: 'd', sourceType: 'file', charCount: 1, chunkCount: 1, createdAt: 1, ...patch,
+    })
+    expect(sharePointAllows(toUser('u-alice'), document({ acl: [{ kind: 'user', principal: 'u-alice', permission: 'read' }] }))).toBe(true)
+    expect(sharePointAllows(toUser('u-alice'), document({ acl: [{ kind: 'group', principal: 'u-alice', permission: 'read' }] }))).toBe(false)
+    expect(sharePointAllows(toUser('u-carol', ['g-eng']), document({ acl: [{ kind: 'group', principal: 'g-eng', permission: 'write' }] }))).toBe(true)
+    expect(sharePointAllows(toUser('u-carol'), document({ acl: [{ kind: 'group', principal: 'g-eng', permission: 'read' }] }))).toBe(false)
+    expect(sharePointAllows(toUser('u-carol'), document({ acl: [] }))).toBe(false)
+    expect(sharePointAllows(toUser('u-carol'), document({}))).toBe(false)
+    expect(sharePointAllows(undefined, document({ acl: [{ kind: 'user', principal: 'u-carol', permission: 'read' }] }))).toBe(false)
+  })
+
+  it('resolves site, OneDrive UPN, root-site and drive-id targets', async () => {
+    const { server } = startFakeGraph()
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const address = server.address()
+    if (address === null || typeof address === 'string') throw new Error('missing fixture address')
+    cleanups.push(async () => { await new Promise<void>(resolve => server.close(() => resolve())) })
+    const client = new GraphClient({
+      tenantId: 'tenant', clientId: 'client', clientSecret: 'secret',
+      baseUrl: `http://127.0.0.1:${address.port}/v1.0`, tokenUrl: `http://127.0.0.1:${address.port}/token`,
+    })
+    expect(await client.resolveDrive('alice@contoso.com')).toMatchObject({ driveId: 'drive-alice', oneDrive: true })
+    expect(await client.resolveDrive('https://contoso.sharepoint.com')).toMatchObject({ siteId: 'site-root', driveId: 'drive-root' })
+    expect(await client.resolveDrive('b!drive')).toMatchObject({ siteId: 'site-drive', driveId: 'b!drive' })
+  })
+
+  it('caches app-only tokens between calls', async () => {
+    const { server, seen } = startFakeGraph()
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const address = server.address()
+    if (address === null || typeof address === 'string') throw new Error('missing fixture address')
+    cleanups.push(async () => { await new Promise<void>(resolve => server.close(() => resolve())) })
+    const client = new GraphClient({
+      tenantId: 'tenant', clientId: 'client', clientSecret: 'secret',
+      baseUrl: 'https://graph.microsoft.com/v1.0', tokenUrl: `http://127.0.0.1:${address.port}/token`,
+    })
+    await client.token()
+    await client.token()
+    expect(seen.tokenRequests).toBe(1)
+  })
+})
