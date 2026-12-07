@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.3
+
+- **Performance notes** (`docs/performance.md`): measured OCR, embedding, ACL and upload limits; guidance for local-vs-remote embeddings.
+- Reverted the experimental interactive-embedding gate (it did not improve default-config latency).
+
 ## 0.7.2
 
 - **Large PDFs**: upload body limit raised to 128 MiB (≈96 MiB PDFs); verified with a 58 MB import.
