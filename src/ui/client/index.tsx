@@ -194,6 +194,15 @@ function KnowledgePanel({ t }: { t: Translate }) {
     }
   }
 
+  async function toggleShared(baseId: string, shared: boolean): Promise<void> {
+    try {
+      await api.updateBase(baseId, { shared })
+      await refreshBases()
+    } catch (failure) {
+      setError(messageOf(failure))
+    }
+  }
+
   async function deleteBase(baseId: string): Promise<void> {
     if (!window.confirm(t('confirmDelete'))) return
     try {
@@ -394,14 +403,14 @@ function KnowledgePanel({ t }: { t: Translate }) {
                       onChange={event => setCreating({ ...creating, kind: event.target.value as ApiBase['kind'] })}>
                       <option value="internal">{t('internal')}</option>
                       <option value="folder">{t('folder')}</option>
-                      <option value="sharepoint">{t('sharepoint')}</option>
+                      <option value="sharepoint">{t('oneDrive')}</option>
                     </select>
                     {creating.kind === 'folder' && (
                       <input style={styles.input} placeholder={t('folderPath')} value={creating.root}
                         onChange={event => setCreating({ ...creating, root: event.target.value })} />
                     )}
                     {creating.kind === 'sharepoint' && (
-                      <input style={styles.input} placeholder={t('siteUrl')} value={creating.siteUrl}
+                      <input style={styles.input} placeholder="https://contoso.sharepoint.com/sites/HR — or alice@contoso.com" value={creating.siteUrl}
                         onChange={event => setCreating({ ...creating, siteUrl: event.target.value })} />
                     )}
                     <div style={styles.row}>
@@ -415,7 +424,9 @@ function KnowledgePanel({ t }: { t: Translate }) {
                     key={base.id} type="button" onClick={() => setActiveId(base.id)}
                     style={{ ...styles.baseRow, ...(base.id === activeId ? styles.baseRowActive : {}) }}
                   >
-                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{base.name}</span>
+                    <span style={styles.baseAvatar}>{base.name.slice(0, 1).toUpperCase()}</span>
+                    <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{base.name}</span>
+                    {base.shared ? <span style={styles.badge}>{t('shared')}</span> : null}
                     <small style={styles.muted}>{base.documentCount}</small>
                   </button>
                 ))}
@@ -434,6 +445,13 @@ function KnowledgePanel({ t }: { t: Translate }) {
                         </small>
                       </div>
                       <div style={styles.row}>
+                        {canConfigure && (
+                          <label style={styles.sharedToggle} title={t('availableToEveryone')}>
+                            <input type="checkbox" checked={active.shared === true}
+                              onChange={event => void toggleShared(active.id, event.target.checked)} />
+                            {t('availableToEveryone')}
+                          </label>
+                        )}
                         <label style={styles.button}>
                           {t('importFiles')}
                           <input type="file" multiple style={{ display: 'none' }}
@@ -726,55 +744,64 @@ const keyframes = `@keyframes kb-pulse{0%,45%{background:#f5cb5588}100%{backgrou
 const styles: Record<string, React.CSSProperties> = {
   overlay: {
     position: 'fixed', inset: 0, zIndex: 1100, display: 'flex', flexDirection: 'column',
-    background: 'Canvas', color: 'CanvasText', font: '13px/1.5 system-ui, -apple-system, Segoe UI, sans-serif',
+    background: '#f3f4f6', color: '#111827', font: '13px/1.5 Inter, system-ui, -apple-system, Segoe UI, sans-serif',
   },
   header: {
     display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12,
-    padding: '10px 16px', borderBottom: '1px solid color-mix(in srgb, CanvasText 14%, transparent)',
+    padding: '12px 20px', background: '#ffffff', borderBottom: '1px solid #e5e7eb',
   },
   headerRight: { display: 'flex', alignItems: 'center', gap: 10 },
-  subtitle: { opacity: 0.6, fontSize: 12 },
-  user: { fontSize: 12, opacity: 0.8 },
-  tabs: { display: 'flex', gap: 4, padding: '6px 12px', borderBottom: '1px solid color-mix(in srgb, CanvasText 12%, transparent)' },
-  tab: { background: 'transparent', color: 'inherit', border: '1px solid transparent', borderRadius: 6, padding: '6px 12px', cursor: 'pointer', fontSize: 13 },
-  tabActive: { background: 'color-mix(in srgb, CanvasText 8%, transparent)', borderColor: 'color-mix(in srgb, CanvasText 18%, transparent)', fontWeight: 600 },
-  body: { display: 'flex', flex: 1, minHeight: 0 },
-  aside: { width: 260, borderRight: '1px solid color-mix(in srgb, CanvasText 12%, transparent)', overflow: 'auto', padding: 10 },
+  subtitle: { color: '#6b7280', fontSize: 12 },
+  user: { fontSize: 12, color: '#4b5563' },
+  tabs: { display: 'flex', gap: 4, margin: '12px 20px 0', background: '#e9ebef', padding: 3, borderRadius: 10, width: 'fit-content' },
+  tab: { background: 'transparent', color: '#4b5563', border: 0, borderRadius: 8, padding: '6px 14px', cursor: 'pointer', fontSize: 13 },
+  tabActive: { background: '#ffffff', color: '#111827', fontWeight: 600, boxShadow: '0 1px 2px rgba(0,0,0,.08)' },
+  body: { display: 'flex', flex: 1, minHeight: 0, margin: '12px 20px 20px', gap: 16 },
+  aside: { width: 272, background: '#ffffff', border: '1px solid #e5e7eb', borderRadius: 12, overflow: 'auto', padding: 12, boxShadow: '0 1px 2px rgba(0,0,0,.04)' },
   asideHeader: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 },
-  asideTitle: { fontWeight: 600, opacity: 0.8, fontSize: 12, textTransform: 'uppercase', letterSpacing: 0.04 },
+  asideTitle: { fontWeight: 600, color: '#6b7280', fontSize: 11, textTransform: 'uppercase', letterSpacing: 0.06 },
   baseRow: {
-    display: 'flex', justifyContent: 'space-between', width: '100%', gap: 8, textAlign: 'left',
-    background: 'transparent', color: 'inherit', border: '1px solid transparent', borderRadius: 8,
-    padding: '8px 10px', cursor: 'pointer', fontSize: 13,
+    display: 'flex', alignItems: 'center', gap: 8, width: '100%', textAlign: 'left',
+    background: 'transparent', color: 'inherit', border: '1px solid transparent', borderRadius: 9,
+    padding: '7px 8px', cursor: 'pointer', fontSize: 13,
   },
-  baseRowActive: { background: 'color-mix(in srgb, CanvasText 8%, transparent)', borderColor: 'color-mix(in srgb, CanvasText 18%, transparent)' },
-  main: { flex: 1, overflow: 'auto', padding: 16, minWidth: 0 },
-  row: { display: 'flex', gap: 8, alignItems: 'center' },
-  rowBetween: { display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, marginBottom: 10 },
-  h3: { margin: '0 0 2px', fontSize: 15 },
-  h4: { margin: '14px 0 8px', fontSize: 13 },
-  hint: { opacity: 0.65, fontSize: 12 },
-  muted: { opacity: 0.6, fontSize: 12 },
+  baseRowActive: { background: '#eff6ff', borderColor: '#bfdbfe' },
+  baseAvatar: {
+    display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 26, height: 26,
+    borderRadius: 8, background: '#e0e7ff', color: '#3730a3', fontWeight: 600, fontSize: 12, flexShrink: 0,
+  },
+  badge: {
+    fontSize: 10, fontWeight: 500, background: '#dcfce7', color: '#166534',
+    borderRadius: 999, padding: '1px 7px', flexShrink: 0,
+  },
+  sharedToggle: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: '#374151', cursor: 'pointer' },
+  main: { flex: 1, overflow: 'auto', padding: '18px 20px', background: '#ffffff', border: '1px solid #e5e7eb', borderRadius: 12, minWidth: 0, boxShadow: '0 1px 2px rgba(0,0,0,.04)' },
+  row: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' },
+  rowBetween: { display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, marginBottom: 12 },
+  h3: { margin: '0 0 3px', fontSize: 16, color: '#111827' },
+  h4: { margin: '18px 0 10px', fontSize: 13, color: '#111827' },
+  hint: { opacity: 0.7, fontSize: 12, color: '#6b7280' },
+  muted: { color: '#6b7280', fontSize: 12 },
   input: {
-    width: '100%', boxSizing: 'border-box', padding: '7px 9px', marginBottom: 8, borderRadius: 7,
-    border: '1px solid color-mix(in srgb, CanvasText 22%, transparent)', background: 'Canvas', color: 'CanvasText', fontSize: 13,
+    width: '100%', boxSizing: 'border-box', padding: '8px 10px', marginBottom: 8, borderRadius: 8,
+    border: '1px solid #d1d5db', background: '#ffffff', color: '#111827', fontSize: 13,
   },
   button: {
-    display: 'inline-flex', alignItems: 'center', gap: 6, padding: '6px 10px', borderRadius: 7,
-    border: '1px solid color-mix(in srgb, CanvasText 22%, transparent)', background: 'Canvas', color: 'CanvasText',
+    display: 'inline-flex', alignItems: 'center', gap: 6, padding: '6px 11px', borderRadius: 8,
+    border: '1px solid #d1d5db', background: '#ffffff', color: '#374151',
     fontSize: 12, cursor: 'pointer', textDecoration: 'none',
   },
   primaryButton: {
-    padding: '6px 12px', borderRadius: 7, border: '1px solid color-mix(in srgb, CanvasText 30%, transparent)',
-    background: 'color-mix(in srgb, CanvasText 12%, Canvas)', color: 'CanvasText', fontSize: 12, fontWeight: 600, cursor: 'pointer',
+    padding: '6px 13px', borderRadius: 8, border: '1px solid #2563eb',
+    background: '#2563eb', color: '#ffffff', fontSize: 12, fontWeight: 600, cursor: 'pointer',
   },
   smallButton: {
-    padding: '3px 8px', borderRadius: 6, border: '1px solid color-mix(in srgb, CanvasText 22%, transparent)',
-    background: 'transparent', color: 'inherit', fontSize: 11, cursor: 'pointer',
+    padding: '3px 9px', borderRadius: 7, border: '1px solid #d1d5db',
+    background: '#ffffff', color: '#374151', fontSize: 11, cursor: 'pointer',
   },
   dangerButton: {
-    padding: '6px 10px', borderRadius: 7, border: '1px solid color-mix(in srgb, #c0392b 60%, transparent)',
-    background: 'transparent', color: '#c0392b', fontSize: 12, cursor: 'pointer',
+    padding: '6px 11px', borderRadius: 8, border: '1px solid #fecaca',
+    background: '#ffffff', color: '#dc2626', fontSize: 12, cursor: 'pointer',
   },
   sidebarButton: {
     display: 'flex', alignItems: 'center', gap: 8, width: '100%', padding: '8px 10px',
@@ -782,31 +809,30 @@ const styles: Record<string, React.CSSProperties> = {
   },
   center: { flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24 },
   card: {
-    border: '1px solid color-mix(in srgb, CanvasText 16%, transparent)', borderRadius: 12,
-    padding: 16, marginBottom: 10, minWidth: 280,
+    border: '1px solid #e5e7eb', borderRadius: 12, padding: 18, marginBottom: 12, minWidth: 280,
+    background: '#ffffff', boxShadow: '0 1px 2px rgba(0,0,0,.04)',
   },
-  createBox: { border: '1px dashed color-mix(in srgb, CanvasText 25%, transparent)', borderRadius: 10, padding: 10, marginBottom: 10 },
-  hr: { border: 0, borderTop: '1px solid color-mix(in srgb, CanvasText 14%, transparent)', margin: '14px 0' },
-  searchRow: { display: 'flex', gap: 8, marginBottom: 12, alignItems: 'center' },
-  resultsMeta: { fontSize: 11, opacity: 0.6, marginBottom: 8 },
+  createBox: { border: '1px dashed #cbd5e1', borderRadius: 10, padding: 10, marginBottom: 10, background: '#f9fafb' },
+  hr: { border: 0, borderTop: '1px solid #e5e7eb', margin: '14px 0' },
+  searchRow: { display: 'flex', gap: 8, marginBottom: 14, alignItems: 'center' },
+  resultsMeta: { fontSize: 11, color: '#6b7280', marginBottom: 8 },
   hit: {
-    display: 'block', width: '100%', textAlign: 'left', background: 'transparent', color: 'inherit',
-    border: '1px solid color-mix(in srgb, CanvasText 14%, transparent)', borderRadius: 10,
-    padding: '10px 12px', marginBottom: 8, cursor: 'pointer',
+    display: 'block', width: '100%', textAlign: 'left', background: '#ffffff', color: 'inherit',
+    border: '1px solid #e5e7eb', borderRadius: 10, padding: '10px 12px', marginBottom: 8, cursor: 'pointer',
   },
-  hitTitle: { fontWeight: 600, fontSize: 12.5, marginBottom: 4 },
-  hitText: { fontSize: 12, opacity: 0.85, whiteSpace: 'pre-wrap', maxHeight: 130, overflow: 'hidden' },
+  hitTitle: { fontWeight: 600, fontSize: 12.5, marginBottom: 4, color: '#111827' },
+  hitText: { fontSize: 12, color: '#4b5563', whiteSpace: 'pre-wrap', maxHeight: 130, overflow: 'hidden' },
   table: { width: '100%', borderCollapse: 'collapse', fontSize: 12.5 },
-  th: { textAlign: 'left', opacity: 0.6, fontWeight: 500, padding: '6px 6px', borderBottom: '1px solid color-mix(in srgb, CanvasText 14%, transparent)' },
-  td: { padding: '6px 6px', borderBottom: '1px solid color-mix(in srgb, CanvasText 8%, transparent)', verticalAlign: 'top' },
-  link: { background: 'transparent', border: 0, color: 'inherit', textDecoration: 'underline', cursor: 'pointer', padding: 0, fontSize: 12.5 },
-  docError: { color: '#c0392b', fontSize: 11, marginTop: 2 },
-  error: { margin: '8px 16px', padding: '8px 10px', borderRadius: 8, background: '#c0392b22', color: '#c0392b', fontSize: 12 },
-  viewer: { flex: 1, display: 'flex', flexDirection: 'column', padding: 16, minHeight: 0 },
-  pre: { flex: 1, overflow: 'auto', whiteSpace: 'pre-wrap', font: '12.5px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace', margin: 0, padding: 12, background: 'color-mix(in srgb, CanvasText 4%, transparent)', borderRadius: 10 },
-  mark: { background: '#f5cb5528', borderLeft: '3px solid #ce9b13', color: 'inherit' },
-  settingsGrid: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: 10, alignContent: 'start' },
-  label: { display: 'block', fontSize: 12, opacity: 0.85, marginBottom: 2 },
+  th: { textAlign: 'left', color: '#6b7280', fontWeight: 500, fontSize: 11, textTransform: 'uppercase', letterSpacing: 0.04, padding: '6px 6px', borderBottom: '1px solid #e5e7eb' },
+  td: { padding: '7px 6px', borderBottom: '1px solid #f3f4f6', verticalAlign: 'top' },
+  link: { background: 'transparent', border: 0, color: '#2563eb', textDecoration: 'none', cursor: 'pointer', padding: 0, fontSize: 12.5 },
+  docError: { color: '#dc2626', fontSize: 11, marginTop: 2 },
+  error: { margin: '10px 20px 0', padding: '8px 12px', borderRadius: 8, background: '#fef2f2', color: '#b91c1c', fontSize: 12, border: '1px solid #fecaca' },
+  viewer: { flex: 1, display: 'flex', flexDirection: 'column', padding: '16px 20px', minHeight: 0, background: '#ffffff', margin: '12px 20px 20px', borderRadius: 12, border: '1px solid #e5e7eb' },
+  pre: { flex: 1, overflow: 'auto', whiteSpace: 'pre-wrap', font: '12.5px/1.65 ui-monospace, SFMono-Regular, Menlo, monospace', margin: 0, padding: 14, background: '#f9fafb', borderRadius: 10, border: '1px solid #f3f4f6' },
+  mark: { background: '#fef3c7', borderLeft: '3px solid #d97706', color: 'inherit' },
+  settingsGrid: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(310px, 1fr))', gap: 12, alignContent: 'start' },
+  label: { display: 'block', fontSize: 12, color: '#374151', marginBottom: 2 },
 }
 
 function messageOf(value: unknown): string {

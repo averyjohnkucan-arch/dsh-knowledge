@@ -4,8 +4,10 @@ A clean rebuild of the DeepSeek Harness knowledge-base plugin.
 
 ## What it does
 
-- **Bases** — internal (uploads), external folder, or SharePoint. Folder and
-  SharePoint bases reconcile new, changed and deleted files.
+- **Bases** — internal (uploads), external folder, SharePoint or OneDrive.
+  Folder and graph-backed bases reconcile new, changed and deleted files.
+  An admin can mark a base **shared** so every signed-in reader can use it
+  without per-file ACL checks.
 - **OCR ingestion** — PDFs are split into pages; pages without a usable text
   layer are rasterized and OCR'd (tesseract.js locally, or an external OCR
   endpoint), producing Markdown with `<!-- page: N -->` anchors before the

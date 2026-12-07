@@ -40,3 +40,27 @@ test('sharepoint ACL: matches user and group principals', async () => {
   const allowed = await access.allowed(user, [userDoc.id, groupDoc.id, noneDoc.id])
   assert.deepEqual(new Set(allowed), new Set([userDoc.id, groupDoc.id]))
 })
+
+test('shared bases bypass per-user ACL checks', async () => {
+  const { store } = openStore()
+  const dir = tempDir()
+  const file = join(dir, 'ad.json')
+  writeFileSync(file, JSON.stringify({
+    users: { 'alice@corp.example': { password: 'pw', groups: ['KB-Readers'], paths: ['Engineering/**'] } },
+  }))
+  const ad = await MockAdBackend.load(file)
+  const config = { ...DEFAULT_CONFIG, authMode: 'ad' }
+  const access = new AccessController({ store, ad: () => ad, config: () => config })
+  const base = store.createBase('Shared', 'folder', { kind: 'folder', root: '/mnt/share', smb: { server: 'fs01', share: 'Dept', prefix: '' } })
+  const doc = store.upsertDocument({ baseId: base.id, relPath: 'HR/salaries.md', title: 'Salaries', mime: 'text/markdown', sha256: 'ccc' })
+  const user = { id: 'alice@corp.example', name: 'Alice', kind: 'ad', groups: ['KB-Readers'], permissions: ['read'] }
+  setTicket(user.id, 'mock:alice@corp.example')
+
+  let allowed = await access.allowed(user, [doc.id])
+  assert.equal(allowed.size, 0)
+
+  store.updateBase(base.id, { config: { shared: true } })
+  access.clear()
+  allowed = await access.allowed(user, [doc.id])
+  assert.equal(allowed.size, 1)
+})

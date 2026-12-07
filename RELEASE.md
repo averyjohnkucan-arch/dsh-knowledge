@@ -47,7 +47,7 @@ remove it for a deliberate npm release.
 
 ## Verification performed
 
-- 35 unit tests (`node --test tests/*.test.mjs`) pass.
+- 38 unit tests (`node --test tests/*.test.mjs`) pass.
 - Fresh profile **kb2test** (linked source): boot, panel, base creation, folder
   sync, PDF text-layer import, search, source viewer highlight, AD mock sign-in
   with per-user SMB filtering, permission-separated settings access.
@@ -56,6 +56,9 @@ remove it for a deliberate npm release.
 - Panel settings round-trip (`docs/screenshots/settings.jpeg`): auth mode,
   embedding, OCR provider (tesseract/Ovis), Ovis model dir, chunking and ACL
   mode render and save; `topK`/`aclMode` verified through the API.
+- **Real AD domain**: Samba AD DC + Kerberos + SMB shares; alice (KB-Readers)
+  sees Engineering and is denied HR; bob (KB-Admins) sees both; marking HR
+  shared lets alice in. `docs/ad-lab.md` has the recipe.
 - Real OvisOCR3 pipeline: scanned PDF → Markdown with page anchors, 34.6 s
   first-document latency (model startup), warm worker after.
 - OCR: mupdf render + tesseract.js smoke test on a rendered page.

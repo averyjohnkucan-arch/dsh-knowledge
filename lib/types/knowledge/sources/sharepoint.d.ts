@@ -22,10 +22,15 @@ export declare class GraphClient {
         data: Uint8Array;
         name: string;
     }>;
-    /** Resolve a site's default drive from a site URL. */
-    resolveDrive(siteUrl: string): Promise<{
+    /**
+     * Resolve a SharePoint site URL or a OneDrive target to its drive.
+     * OneDrive targets: a UPN (`alice@contoso.com`) or a personal-site URL
+     * (`https://contoso-my.sharepoint.com/personal/alice_contoso_com`).
+     */
+    resolveDrive(target: string): Promise<{
         siteId: string;
         driveId: string;
+        oneDrive?: boolean;
     }>;
 }
 export interface SharePointSyncReport {

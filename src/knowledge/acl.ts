@@ -29,6 +29,11 @@ export class AccessController {
 
   constructor(private readonly deps: AclDeps) {}
 
+  /** Drop cached decisions (base visibility or ACL source changed). */
+  clear(): void {
+    this.cache.clear()
+  }
+
   /** Resolve which of `documentIds` the user may read. */
   async allowed(user: SessionUser, documentIds: string[]): Promise<Set<string>> {
     const config = this.deps.config()
@@ -48,6 +53,10 @@ export class AccessController {
       if (!doc) continue
       const base = this.deps.store.getBase(doc.baseId)
       if (!base) continue
+      if (base.config.shared === true) {
+        allowed.add(docId)
+        continue
+      }
       if (base.kind === 'folder' && base.source?.kind === 'folder') {
         const smb = base.source.smb
         if (!smb) {
@@ -69,7 +78,14 @@ export class AccessController {
     if (probes.length) {
       const ad = this.deps.ad()
       if (!ad) throw new Error('Active Directory backend is not configured')
-      const ticket = ticketFor(user)
+      let ticket: string
+      try {
+        ticket = ticketFor(user)
+      } catch {
+        // A session without a Kerberos ticket (e.g. after a restart) hides
+        // everything until the user signs in again.
+        return new Set()
+      }
       let results: boolean[]
       try {
         results = await ad.checkAccess(ticket, probes.map(entry => entry.probe))

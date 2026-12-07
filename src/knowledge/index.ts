@@ -97,6 +97,7 @@ export class KnowledgeService extends Service {
       this.store = new Store(join(directory, 'knowledge.sqlite'), join(directory, 'raw'))
       this.overrides = await this.loadOverrides()
       await this.configureAuth()
+      if (this.config().authMode === 'ad') this.store.clearSessions() // tickets do not survive a restart
       this.ocr = await this.buildOcr()
       this.ctx.effect(() => () => { void this.ocr.dispose() }, 'knowledge: OCR worker')
       this.ingestor = new Ingestor({
@@ -440,7 +441,8 @@ export class KnowledgeService extends Service {
       if (!siteId || !driveId) throw new HttpError(400, 'SharePoint bases need a site id and drive id (resolve a site URL first)')
       source = { kind: 'sharepoint', siteId, driveId, siteUrl: typeof rawSource?.siteUrl === 'string' ? rawSource.siteUrl : undefined }
     }
-    const base = this.store.createBase(name, kind, source, {})
+    const shared = body.shared === true
+    const base = this.store.createBase(name, kind, source, shared ? { shared: true } : {})
     if (kind === 'folder') void this.syncFolderQuietly(base.id)
     this.store.audit(this.user(req)?.id ?? 'local', 'base-create', { name, kind })
     return this.store.listBases().find(candidate => candidate.id === base.id)!
@@ -459,7 +461,14 @@ export class KnowledgeService extends Service {
     const base = this.store.getBase(baseId)
     if (!base) throw new HttpError(404, 'Base not found')
     const name = typeof body.name === 'string' && body.name.trim() ? body.name.trim() : base.name
-    this.store.updateBase(baseId, { name })
+    const config = { ...base.config }
+    if (typeof body.shared === 'boolean') {
+      if (body.shared) config.shared = true
+      else delete config.shared
+    }
+    this.store.updateBase(baseId, { name, config })
+    this.access.clear()
+    this.store.audit(this.user(req)?.id ?? 'local', 'base-update', { baseId, shared: config.shared === true })
     return this.store.listBases().find(candidate => candidate.id === baseId)!
   }
 

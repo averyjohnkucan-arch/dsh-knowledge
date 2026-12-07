@@ -14,6 +14,7 @@ export interface ApiBase {
   id: string
   name: string
   kind: 'internal' | 'folder' | 'sharepoint'
+  shared?: boolean
   source?: { kind: string; root?: string; smb?: { server: string; share: string; prefix: string }; siteId?: string; driveId?: string }
   documentCount: number
   chunkCount: number
@@ -97,6 +98,10 @@ export class KnowledgeApi {
 
   createBase(body: unknown): Promise<ApiBase> {
     return this.request('/knowledge/bases', { method: 'POST', body: JSON.stringify(body) })
+  }
+
+  updateBase(id: string, body: { name?: string; shared?: boolean }): Promise<ApiBase> {
+    return this.request(`/knowledge/bases/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) })
   }
 
   deleteBase(id: string): Promise<unknown> {

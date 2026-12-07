@@ -23,6 +23,8 @@ export declare class AccessController {
     private readonly deps;
     private readonly cache;
     constructor(deps: AclDeps);
+    /** Drop cached decisions (base visibility or ACL source changed). */
+    clear(): void;
     /** Resolve which of `documentIds` the user may read. */
     allowed(user: SessionUser, documentIds: string[]): Promise<Set<string>>;
     private remember;

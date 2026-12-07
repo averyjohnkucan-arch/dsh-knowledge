@@ -472,6 +472,7 @@ export class Store {
     return {
       ...base,
       source: base.source ?? undefined,
+      shared: base.config.shared === true,
       documentCount: Number(row.document_count ?? 0),
       chunkCount: Number(row.chunk_count ?? 0),
     }

@@ -20,8 +20,13 @@ Ground-up rebuild of the knowledge plugin on the upstream baseline.
   the ACL snapshot recorded at sync. Retrieval filters candidates before
   ranking and re-checks the winners.
 - **Sources** — internal uploads, external folders (periodic reconcile), and
-  SharePoint via Microsoft Graph delta sync (app-only) with permission
-  snapshots.
+  SharePoint/OneDrive via Microsoft Graph delta sync (app-only) with
+  permission snapshots.
+- **Shared bases** — admins mark a base available to everyone; access checks
+  are skipped for it without exposing private bases.
+- **Real AD validation** — verified end to end against a local Samba AD DC
+  (Kerberos kinit, nested groups, SMB3 ACL denial/allow, shared-base toggle).
+  Reproducible recipe in `docs/ad-lab.md`.
 - **Retrieval** — FTS5 BM25 + vector cosine fused by weighted RRF, optional
   remote reranker, token/threshold controls, exact citation links.
 - **ACL strategies** — prefilter and postfilter permission checks, selectable

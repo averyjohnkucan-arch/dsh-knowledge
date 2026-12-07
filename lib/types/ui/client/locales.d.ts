@@ -31,6 +31,9 @@ export declare const en: {
     resolve: string;
     resolved: string;
     documents: string;
+    availableToEveryone: string;
+    shared: string;
+    oneDrive: string;
     importFiles: string;
     sync: string;
     delete: string;

@@ -35,6 +35,7 @@ export interface BaseSummary {
   id: string
   name: string
   kind: BaseKind
+  shared?: boolean
   source?: BaseSource
   documentCount: number
   chunkCount: number

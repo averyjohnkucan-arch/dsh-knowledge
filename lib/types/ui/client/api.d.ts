@@ -18,6 +18,7 @@ export interface ApiBase {
     id: string;
     name: string;
     kind: 'internal' | 'folder' | 'sharepoint';
+    shared?: boolean;
     source?: {
         kind: string;
         root?: string;
@@ -108,6 +109,10 @@ export declare class KnowledgeApi {
     logout(): Promise<unknown>;
     bases(): Promise<ApiBase[]>;
     createBase(body: unknown): Promise<ApiBase>;
+    updateBase(id: string, body: {
+        name?: string;
+        shared?: boolean;
+    }): Promise<ApiBase>;
     deleteBase(id: string): Promise<unknown>;
     documents(baseId: string): Promise<ApiDocument[]>;
     importDocument(baseId: string, body: unknown): Promise<unknown>;

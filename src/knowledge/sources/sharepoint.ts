@@ -69,9 +69,18 @@ export class GraphClient {
     return { data: new Uint8Array(await response.arrayBuffer()), name: itemId }
   }
 
-  /** Resolve a site's default drive from a site URL. */
-  async resolveDrive(siteUrl: string): Promise<{ siteId: string; driveId: string }> {
-    const url = new URL(siteUrl)
+  /**
+   * Resolve a SharePoint site URL or a OneDrive target to its drive.
+   * OneDrive targets: a UPN (`alice@contoso.com`) or a personal-site URL
+   * (`https://contoso-my.sharepoint.com/personal/alice_contoso_com`).
+   */
+  async resolveDrive(target: string): Promise<{ siteId: string; driveId: string; oneDrive?: boolean }> {
+    const upn = oneDriveUpn(target)
+    if (upn) {
+      const drive = await this.get<{ id: string }>(`/users/${encodeURIComponent(upn)}/drive`)
+      return { siteId: `onedrive:${upn}`, driveId: drive.id, oneDrive: true }
+    }
+    const url = new URL(target)
     const sitePath = url.pathname.replace(/\/+$/, '')
     const site = await this.get<{ id: string }>(`/sites/${encodeURIComponent(url.hostname)}:${sitePath || '/'}:/`)
     const drive = await this.get<{ id: string }>(`/sites/${encodeURIComponent(site.id)}/drive`)
@@ -174,6 +183,18 @@ export async function syncSharePoint(
     if (token) store.setMeta(tokenKey, token)
   }
   return report
+}
+
+/** OneDrive UPN from a bare address or a personal-site URL, else undefined. */
+function oneDriveUpn(target: string): string | undefined {
+  if (/^[^/@\s]+@[^/@\s]+\.[^/@\s]+$/.test(target)) return target
+  const match = /-my\.sharepoint\.com\/personal\/([^/?#]+)/i.exec(target)
+  if (!match) return undefined
+  const tail = match[1]!.replace(/\/$/, '')
+  // Personal site paths encode alice_contoso_com for alice@contoso.com.
+  const parts = tail.split('_')
+  if (parts.length < 3) return undefined
+  return `${parts[0]}@${parts.slice(1, -1).join('')}.${parts[parts.length - 1]}`
 }
 
 function relPathOf(item: GraphDriveItem): string | undefined {
