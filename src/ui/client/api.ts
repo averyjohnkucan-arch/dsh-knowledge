@@ -87,6 +87,8 @@ export interface BaseSummary {
   config?: BaseConfig
   /** Top-level sources of the base's content, for display (bounded). */
   sourceInfo?: BaseSourceInfo[]
+  /** True for the base that receives imports made without an explicit base. */
+  isDefault?: boolean
   createdAt: number
   updatedAt: number
 }
@@ -573,6 +575,46 @@ export class KnowledgeApi {
     | { status: 'added'; accepted: Array<{ id: string; title: string; fileName: string; skipped?: boolean }> }
   > {
     return this.call('POST', `/bases/${encodeURIComponent(baseId)}/files-batch`, { files, conflict, parentDirectoryId })
+  }
+
+  /** Base that receives imports made without an explicit base selection. */
+  getDefaultBase(): Promise<{ baseId: string | null; base: BaseSummary | null }> {
+    return this.call('GET', '/default-base')
+  }
+
+  /** Set (or clear, with `null`) the default import base. */
+  setDefaultBase(baseId: string | null): Promise<{ baseId: string | null; base: BaseSummary | null }> {
+    return this.call('PUT', '/default-base', { baseId })
+  }
+
+  /** Resolve (and if needed create) the default base for a base-less import. */
+  ensureDefaultBase(nameHint?: string): Promise<{
+    baseId: string
+    baseName: string
+    baseCreated: boolean
+    base: BaseSummary | null
+  }> {
+    return this.call('POST', '/default-base/ensure', nameHint === undefined ? {} : { nameHint })
+  }
+
+  /** Base-less batch import; returns the base that received the batch. */
+  importFiles(
+    files: Array<{ fileName: string; mimeType?: string; contentBase64?: string }>,
+    conflict: 'detect' | 'rename' | 'replace',
+    parentDirectoryId?: string,
+    baseId?: string,
+  ): Promise<
+    ({ status: 'conflicts'; conflicts: string[] }
+      | { status: 'clean' }
+      | { status: 'added'; accepted: Array<{ id: string; title: string; fileName: string; skipped?: boolean }> })
+    & { baseId: string; baseName: string; baseCreated: boolean }
+  > {
+    return this.call('POST', '/import', {
+      files,
+      conflict,
+      parentDirectoryId,
+      ...(baseId !== undefined ? { baseId } : {}),
+    })
   }
 
   deleteBase(id: string): Promise<{ deleted: boolean }> {

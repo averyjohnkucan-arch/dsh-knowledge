@@ -75,6 +75,8 @@ import type {
   BaseStats,
   BaseSummary,
   CreateBaseRequest,
+  DefaultImportRequest,
+  DefaultImportResult,
   ContextWindow,
   DeleteImpact,
   DocumentDetail,
@@ -185,6 +187,44 @@ const FAILURE_LINGER_TTL_MS = 10 * 60_000
 const EMBED_MAX_ATTEMPTS = 3
 const EMBED_RETRY_BASE_DELAY_MS = 1000
 const EMBED_RETRY_MAX_DELAY_MS = 30_000
+/**
+ * Parse/OCR retry policy: bounded retries for transient processor failures
+ * (local OCR worker crash/timeout/queue pressure, generic parser I/O). Two
+ * retries keep a flaky extraction from permanently failing an import without
+ * multiplying a paid/remote request: deterministic failures and the remote
+ * processor's combined `parse_failed` terminal are never retried.
+ */
+const PROCESS_MAX_ATTEMPTS = 3
+const PROCESS_RETRY_BASE_DELAY_MS = 200
+const PROCESS_RETRY_MAX_DELAY_MS = 2_000
+/** Failures that are deterministic or cost-sensitive; retrying cannot help. */
+const TERMINAL_PROCESSING_CODES = new Set([
+  'canceled',
+  'empty_result',
+  'configuration_missing',
+  'submission_unknown',
+  'recovery_limit_reached',
+  'job_lost',
+  // Remote+local both failed: a repeat would re-issue a potentially paid call.
+  'parse_failed',
+  'unsupported_document',
+])
+/** Transient local processor/work-queue failures worth a bounded retry. */
+const TRANSIENT_PROCESSING_CODES = new Set([
+  'ocr_busy',
+  'ocr_timeout',
+  'ocr_process_crash',
+  'ocr_failed',
+  'processing_failed',
+  'provider_unavailable',
+  'rate_limited',
+  'timeout',
+  'network_error',
+])
+/** Fallback auto-base name; a file hint gives a friendlier name. */
+const AUTO_BASE_NAME = 'Knowledge'
+/** Sentinel key serializing concurrent first-drop default-base creation. */
+const DEFAULT_BASE_LOCK_KEY = '\u0000default-base'
 /** Startup artifact GC is I/O-bound; a few workers finish it faster without
  *  letting a huge library monopolize the disk while the app becomes usable. */
 const ARTIFACT_CLEANUP_CONCURRENCY = 4
@@ -365,6 +405,21 @@ export class KnowledgeService extends Service {
     this.artifacts = new ArtifactRepository(store.raw !== undefined
       ? join(dirname(resolveChunkStorePath(this.baseConfig.chunkStorePath)), 'knowledge-artifacts')
       : undefined)
+    // Legacy libraries predate the default-import flag. Adopt the only base so
+    // a base-less drop keeps working after an upgrade; a stale default (base
+    // deleted outside the service) is cleared instead of silently targeting a
+    // nonexistent library.
+    try {
+      const configuredDefault = store.getDefaultBaseId()
+      if (configuredDefault !== undefined && store.getBase(configuredDefault) === undefined) {
+        await store.setDefaultBaseId(undefined)
+      } else if (configuredDefault === undefined) {
+        const bases = store.listBases()
+        if (bases.length === 1 && bases[0] !== undefined) await store.setDefaultBaseId(bases[0].id)
+      }
+    } catch (error) {
+      this.ctx.logger.warn(`knowledge: could not initialize the default import base: ${error instanceof Error ? error.message : String(error)}`)
+    }
     this.resolveStore()
     this.ctx.effect(() => () => {
       this.shutdown.abort()
@@ -827,7 +882,52 @@ export class KnowledgeService extends Service {
       updatedAt: now,
     }
     await store.putBase(base)
+    // The first base a user ever creates becomes the drop target: a later
+    // import with no explicit selection lands here instead of silently
+    // creating another library.
+    if (store.getDefaultBaseId() === undefined) await store.setDefaultBaseId(base.id)
     return base
+  }
+
+  /** Base that receives imports made without an explicit base selection. */
+  getDefaultBaseId(): string | undefined {
+    const store = this.requireStore()
+    const id = store.getDefaultBaseId()
+    return id !== undefined && store.getBase(id) !== undefined ? id : undefined
+  }
+
+  /** Set (or clear, with `undefined`) the default import base. */
+  async setDefaultBase(baseId: string | undefined): Promise<KnowledgeBase | undefined> {
+    const store = this.requireStore()
+    if (baseId === undefined) {
+      await store.setDefaultBaseId(undefined)
+      return undefined
+    }
+    const base = store.getBase(baseId)
+    if (base === undefined) throw new NotFoundError(`knowledge base not found: ${baseId}`)
+    await store.setDefaultBaseId(baseId)
+    return base
+  }
+
+  /**
+   * Resolve the base a base-less import should use, creating and persisting a
+   * default base when none exists. The name hint is usually the dropped file
+   * name; `Knowledge` is the fallback.
+   */
+  async ensureDefaultBase(nameHint?: string): Promise<{ base: KnowledgeBase; created: boolean }> {
+    // Serialize the read-then-create section: two files dropped at once on a
+    // fresh install must land in ONE auto-created base, not two libraries
+    // racing to become the default.
+    return this.withBaseWriteLock(DEFAULT_BASE_LOCK_KEY, async () => {
+      const store = this.requireStore()
+      const configuredId = store.getDefaultBaseId()
+      const configured = configuredId === undefined ? undefined : store.getBase(configuredId)
+      if (configured !== undefined) return { base: configured, created: false }
+      // Heal a default pointing at a deleted base before creating the successor.
+      if (configuredId !== undefined) await store.setDefaultBaseId(undefined)
+      const base = await this.createBase({ name: autoBaseName(nameHint) })
+      return { base, created: true }
+    })
   }
 
   /** Cherry-style restore: re-embed every source document into a fresh base
@@ -882,6 +982,9 @@ export class KnowledgeService extends Service {
   private async deleteBaseUnlocked(id: string): Promise<void> {
     const store = this.requireStore()
     if (store.getBase(id) === undefined) throw new Error(`knowledge base not found: ${id}`)
+    // A deleted drop target must not remain "default": the next base-less
+    // import creates a fresh default instead of resolving to a dead id.
+    if (store.getDefaultBaseId() === id) await store.setDefaultBaseId(undefined)
     for (const doc of store.listDocuments(id)) {
       this.directorySyncScheduler.remove(doc.id)
       this.processingControllers.get(doc.id)?.abort()
@@ -955,6 +1058,7 @@ export class KnowledgeService extends Service {
     const allowed = baseIds === undefined ? undefined : new Set(baseIds)
     const bases = store.listBases().filter(base => allowed === undefined || allowed.has(base.id))
     if (bases.length === 0) return []
+    const defaultBaseId = store.getDefaultBaseId()
     const byBase = new Map(bases.map(base => [base.id, [] as KnowledgeDocument[]]))
     for (const doc of store.listDocuments()) byBase.get(doc.baseId)?.push(doc)
     return bases.map(base => {
@@ -976,6 +1080,7 @@ export class KnowledgeService extends Service {
         tokenCount,
         ...(base.config !== undefined ? { config: base.config } : {}),
         ...(sourceInfo.length > 0 ? { sourceInfo } : {}),
+        ...(defaultBaseId === base.id ? { isDefault: true } : {}),
         createdAt: base.createdAt,
         updatedAt: base.updatedAt,
       }
@@ -1051,6 +1156,11 @@ export class KnowledgeService extends Service {
     // Directory imports (and some upload clients) omit the MIME; derive it from
     // the extension so raw previews do not fall back to octet-stream.
     const mimeType = mimeTypeForFileName(request.fileName, request.mimeType)
+    // Hash the original bytes up front. The duplicate check runs under the same
+    // per-base write lock as the placeholder insert, so a concurrent re-drop of
+    // identical bytes cannot create a second row even before parsing.
+    const sourceBytes = decodeBase64(request.contentBase64)
+    const sourceHash = sha256Bytes(sourceBytes)
     // Cherry Studio parity: publish the row FIRST (with "parsing" status) and
     // return immediately; the parse+embed runs on a per-base worker pool
     // (concurrency 5) and the row flips processing → completed/failed as it
@@ -1063,6 +1173,13 @@ export class KnowledgeService extends Service {
     let fileName = request.fileName
     let title = request.title?.trim() || request.fileName
     const lockResult = await this.withBaseWriteLock(request.baseId, async () => {
+      // Content-hash idempotency first: re-dropping the same bytes must be a
+      // no-op regardless of the conflict strategy or file name. This also
+      // covers a placeholder whose parse is still running (its sourceHash is
+      // already persisted) and a failed parse (the raw source remains for an
+      // explicit reindex).
+      const duplicate = store.listDocuments(request.baseId).find(doc => doc.sourceHash === sourceHash)
+      if (duplicate !== undefined) return { skippedDoc: duplicate }
       // Re-run the conflict check against the freshest document list (a
       // concurrent add may have landed since the first pass above).
       const conflictStrategyNow = request.conflict ?? this.getConfigFor(request.baseId).conflictStrategy
@@ -1113,6 +1230,7 @@ export class KnowledgeService extends Service {
         fileName: resolvedFileName,
         ...(mimeType !== undefined ? { mimeType } : {}),
         ...(request.parentDirectoryId !== undefined ? { parentDirectoryId: request.parentDirectoryId } : {}),
+        sourceHash,
         charCount: 0,
         chunkCount: 0,
         createdAt: Date.now(),
@@ -1123,7 +1241,7 @@ export class KnowledgeService extends Service {
       // it, and a crash before/during parse is recoverable from the file
       // instead of being a lost upload.
       const newRawFilePath = store.raw !== undefined
-        ? await store.raw.write(request.baseId, newDocId, safeRawExtension(resolvedFileName), decodeBase64(request.contentBase64))
+        ? await store.raw.write(request.baseId, newDocId, safeRawExtension(resolvedFileName), sourceBytes)
         : undefined
       const storedDoc = { ...placeholder, ...(newRawFilePath !== undefined ? { rawFilePath: newRawFilePath } : {}) }
       await store.putDocument(storedDoc)
@@ -1192,6 +1310,7 @@ export class KnowledgeService extends Service {
           ...(request.parentDirectoryId !== undefined ? { parentDirectoryId: request.parentDirectoryId } : {}),
           placeholderId: docId,
           rawFilePath,
+          sourceHash,
           text,
           processed: extracted,
         }, taskController.signal)
@@ -1282,6 +1401,35 @@ export class KnowledgeService extends Service {
       })
     }
     return { status: 'added', accepted }
+  }
+
+  /**
+   * Base-less batch import: "drop one file and it just works". With no
+   * explicit `baseId`, the persisted default base receives the batch; if no
+   * default exists yet, one is created (named after the first file) and saved
+   * as the default so every later bare import reuses it.
+   */
+  async addFilesToDefault(request: DefaultImportRequest): Promise<DefaultImportResult> {
+    const store = this.requireStore()
+    if (request.files.length === 0) throw new Error('import requires at least one file')
+    let base: KnowledgeBase
+    let baseCreated = false
+    if (request.baseId === undefined || request.baseId.trim() === '') {
+      const resolved = await this.ensureDefaultBase(request.files[0]?.fileName)
+      base = resolved.base
+      baseCreated = resolved.created
+    } else {
+      const existing = store.getBase(request.baseId)
+      if (existing === undefined) throw new NotFoundError(`knowledge base not found: ${request.baseId}`)
+      base = existing
+    }
+    const result = await this.addFiles({
+      baseId: base.id,
+      files: request.files,
+      ...(request.conflict !== undefined ? { conflict: request.conflict } : {}),
+      ...(request.parentDirectoryId !== undefined ? { parentDirectoryId: request.parentDirectoryId } : {}),
+    })
+    return { ...result, baseId: base.id, baseName: base.name, baseCreated }
   }
 
   /** Start importing a local directory as a cancellable background job. */
@@ -2003,15 +2151,35 @@ export class KnowledgeService extends Service {
     const budget = processingBudget(config.documentProcessingTimeoutMs ?? 1_800_000, signal)
     this.processingProgress.set(input.documentId, { stage: 'queued' })
     try {
-      return await this.processingQueue.run(() => processDocumentFile({ ...input, config, artifacts: this.artifacts, signal: budget.signal,
+      const runOnce = (): Promise<ProcessedFile> => this.processingQueue.run(() => processDocumentFile({
+        ...input, config, artifacts: this.artifacts, signal: budget.signal,
         onProgress: progress => { this.processingProgress.set(input.documentId, progress) },
       }), budget.signal)
+      return await this.withProcessorRetry(runOnce, budget.signal, input.documentId)
     } catch (error) {
       this.ctx.logger.warn(`knowledge: document processor ${processorErrorCode(error)}`)
       throw error
     } finally {
       budget.dispose()
       if (this.processingControllers.get(input.documentId) === controller) this.processingControllers.delete(input.documentId)
+    }
+  }
+
+  /** Retry a transient parse/OCR failure a bounded number of times. */
+  private async withProcessorRetry<T>(work: () => Promise<T>, signal: AbortSignal, documentId: string): Promise<T> {
+    let attempt = 1
+    for (;;) {
+      try {
+        return await work()
+      } catch (error) {
+        if (signal.aborted || attempt >= PROCESS_MAX_ATTEMPTS || !isTransientProcessingError(error)) throw error
+        const failedAttempt = attempt
+        attempt += 1
+        const delay = Math.min(PROCESS_RETRY_BASE_DELAY_MS * 2 ** (failedAttempt - 1), PROCESS_RETRY_MAX_DELAY_MS)
+        this.ctx.logger.warn(`knowledge: document processor attempt ${failedAttempt}/${PROCESS_MAX_ATTEMPTS} failed (${processorErrorCode(error)}), retrying in ${delay}ms: ${error instanceof Error ? error.message : String(error)}`)
+        this.processingProgress.set(documentId, { stage: 'queued' })
+        await abortableDelay(delay, signal)
+      }
     }
   }
 
@@ -2490,7 +2658,7 @@ export class KnowledgeService extends Service {
       if (store.getBase(baseId) === undefined) throw new NotFoundError('knowledge base no longer exists')
       await store.putDocument({ id: documentId, baseId, title: fileName, fileName, sourceType: 'file',
         ...(mimeType !== undefined ? { mimeType } : {}),
-        sourcePath, rawFilePath, parentDirectoryId, charCount: 0, chunkCount: 0, createdAt: Date.now(), incomplete: true })
+        sourcePath, rawFilePath, sourceHash: sha256Bytes(buffer), parentDirectoryId, charCount: 0, chunkCount: 0, createdAt: Date.now(), incomplete: true })
       this.indexing.set(documentId, { baseId, title: fileName, phase: 'parsing', total: 0, progress: 0, controller })
       const processed = await this.extractDocumentText({ baseId, documentId, bytes: buffer, fileName, ...(mimeType !== undefined ? { mimeType } : {}), signal: controller.signal })
       return await this.ingestDocument({
@@ -2503,6 +2671,7 @@ export class KnowledgeService extends Service {
         placeholderId: documentId,
         processed,
         rawFilePath,
+        sourceHash: sha256Bytes(buffer),
         sourcePath,
         text: processed.text,
       }, controller.signal)
@@ -3507,6 +3676,8 @@ export class KnowledgeService extends Service {
     processed?: ProcessedFile
     /** Base-relative path of the persisted original source bytes (file docs). */
     rawFilePath?: string
+    /** SHA-256 of the original uploaded bytes (re-drop idempotency). */
+    sourceHash?: string
     /** Absolute source path the item was imported from (file/path imports). */
     sourcePath?: string
     /** Pre-created placeholder id (already stored, shown while embedding). */
@@ -3554,6 +3725,7 @@ export class KnowledgeService extends Service {
         ...(input.urlTitleOverride ? { urlTitleOverride: true } : {}),
         ...(input.parentDirectoryId !== undefined ? { parentDirectoryId: input.parentDirectoryId } : {}),
         ...(rawFilePath !== undefined ? { rawFilePath } : {}),
+        ...(input.sourceHash !== undefined ? { sourceHash: input.sourceHash } : {}),
         ...(input.sourcePath !== undefined ? { sourcePath: input.sourcePath } : {}),
         contentHash,
         rawText: input.text,
@@ -3962,6 +4134,48 @@ function baseSourceLines(documents: KnowledgeDocument[]): BaseSourceInfo[] {
 
 function sha256(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex')
+}
+
+function sha256Bytes(bytes: Uint8Array): string {
+  return createHash('sha256').update(bytes).digest('hex')
+}
+
+/** A friendly base name from the first dropped file, or the generic fallback. */
+function autoBaseName(fileName?: string): string {
+  if (fileName === undefined || fileName.trim() === '') return AUTO_BASE_NAME
+  const stem = basename(fileName, extname(fileName)).trim()
+  const cleaned = stem.replace(/[\u0000-\u001f<>:"/\\|?*]+/g, ' ').replace(/\s+/g, ' ').trim()
+  return cleaned.length > 0 ? cleaned.slice(0, 120) : AUTO_BASE_NAME
+}
+
+/** Whether a processor failure looks transient enough to retry. */
+function isTransientProcessingError(error: unknown): boolean {
+  if (error instanceof Error && error.name === 'AbortError') return false
+  const code = processorErrorCode(error)
+  if (TERMINAL_PROCESSING_CODES.has(code)) return false
+  if (TRANSIENT_PROCESSING_CODES.has(code)) return true
+  const message = error instanceof Error ? error.message : String(error)
+  return /timeout|timed out|temporar|rate.?limit|overload|ECONNRESET|ECONNREFUSED|ETIMEDOUT|socket hang up|fetch failed|network/i.test(message)
+}
+
+/** Sleep that rejects promptly when the import is cancelled/deleted. */
+function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason instanceof Error ? signal.reason : new Error('aborted'))
+      return
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const onAbort = (): void => {
+      if (timer !== undefined) clearTimeout(timer)
+      reject(signal.reason instanceof Error ? signal.reason : new Error('aborted'))
+    }
+    timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 function estimateTokens(text: string): number {

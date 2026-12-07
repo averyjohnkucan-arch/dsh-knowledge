@@ -21,6 +21,7 @@ import type {
   AddTextDocumentRequest,
   BaseConfig,
   CreateBaseRequest,
+  DefaultImportRequest,
   EmbeddingProvider,
   ImportUrlRequest,
   SearchRequest,
@@ -338,6 +339,67 @@ async function route(
       return { cancelled: true }
     }
     return undefined
+  }
+
+  // /default-base — read/change the base that receives base-less imports,
+  // /default-base/ensure — resolve it, creating one from the name hint.
+  if (segments[0] === 'default-base') {
+    if (segments.length === 1) {
+      if (method === 'GET') {
+        const baseId = service.getDefaultBaseId()
+        return { baseId: baseId ?? null, base: baseId === undefined ? null : service.listBases([baseId])[0] ?? null }
+      }
+      if (method === 'PUT') {
+        if (body.baseId !== null && typeof body.baseId !== 'string') {
+          throw new InvalidRequestError('baseId must be a string or null')
+        }
+        const base = await service.setDefaultBase(body.baseId === null ? undefined : body.baseId)
+        return {
+          baseId: base?.id ?? null,
+          base: base === undefined ? null : service.listBases([base.id])[0] ?? null,
+        }
+      }
+      return undefined
+    }
+    if (segments.length === 2 && segments[1] === 'ensure' && method === 'POST') {
+      if (body.nameHint !== undefined && typeof body.nameHint !== 'string') {
+        throw new InvalidRequestError('nameHint must be a string')
+      }
+      const resolved = await service.ensureDefaultBase(body.nameHint as string | undefined)
+      return {
+        baseId: resolved.base.id,
+        baseName: resolved.base.name,
+        baseCreated: resolved.created,
+        base: service.listBases([resolved.base.id])[0] ?? null,
+      }
+    }
+    return undefined
+  }
+
+  // /import — a base-less batch import. The default base is created on the
+  // first drop and reused afterwards; an explicit baseId still wins.
+  if (segments[0] === 'import' && segments.length === 1 && method === 'POST') {
+    const bodyRequest = body as Partial<DefaultImportRequest>
+    if (!Array.isArray(bodyRequest.files)) {
+      throw new InvalidRequestError('import requires a "files" array')
+    }
+    if (bodyRequest.files.length === 0) {
+      throw new InvalidRequestError('import requires at least one file')
+    }
+    return service.addFilesToDefault({
+      files: bodyRequest.files
+        .filter((file): file is AddFilesItem => typeof file === 'object' && file !== null && typeof (file as AddFilesItem).fileName === 'string')
+        .map(file => ({
+          fileName: file.fileName,
+          ...(typeof file.mimeType === 'string' ? { mimeType: file.mimeType } : {}),
+          ...(typeof file.contentBase64 === 'string' ? { contentBase64: file.contentBase64 } : {}),
+        })),
+      ...(typeof bodyRequest.baseId === 'string' ? { baseId: bodyRequest.baseId } : {}),
+      ...(bodyRequest.conflict === 'rename' || bodyRequest.conflict === 'replace' || bodyRequest.conflict === 'detect'
+        ? { conflict: bodyRequest.conflict }
+        : {}),
+      ...(typeof bodyRequest.parentDirectoryId === 'string' ? { parentDirectoryId: bodyRequest.parentDirectoryId } : {}),
+    })
   }
 
   // /bases

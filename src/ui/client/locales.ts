@@ -165,6 +165,11 @@ export type KnowledgeKey =
   | 'notEmbedded'
   | 'noBases'
   | 'selectBase'
+  | 'defaultBase'
+  | 'setDefaultBase'
+  | 'defaultBaseSet'
+  | 'autoBaseCreated'
+  | 'dropToCreateBase'
   | 'noDocuments'
   | 'docCount'
   | 'chunkCount'
@@ -565,6 +570,11 @@ export const zh: Record<KnowledgeKey, string> = {
   notEmbedded: '未向量化',
   noBases: '暂无知识库',
   selectBase: '选择一个知识库',
+  defaultBase: '默认知识库',
+  setDefaultBase: '设为默认知识库',
+  defaultBaseSet: '已设为默认知识库',
+  autoBaseCreated: '已创建知识库「{name}」并设为默认',
+  dropToCreateBase: '拖入文件即可自动创建知识库并导入',
   noDocuments: '暂无数据源',
   docCount: '个文档',
   chunkCount: '个分块',
@@ -971,6 +981,11 @@ export const en: Record<KnowledgeKey, string> = {
   notEmbedded: 'not embedded',
   noBases: 'No knowledge bases',
   selectBase: 'Select a knowledge base',
+  defaultBase: 'Default base',
+  setDefaultBase: 'Set as default base',
+  defaultBaseSet: 'Set as the default base',
+  autoBaseCreated: 'Created knowledge base “{name}” and set it as default',
+  dropToCreateBase: 'Drop a file to create a knowledge base and import it',
   noDocuments: 'No data sources',
   docCount: ' docs',
   chunkCount: ' chunks',

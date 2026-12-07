@@ -114,6 +114,7 @@ const documentSchema = z.object({
     error: z.string().optional(),
   }).optional(),
   contentHash: z.string().optional(),
+  sourceHash: z.string().optional(),
   rawFilePath: z.string().optional(),
   rawText: z.string().optional(),
   processing: documentProcessingInfoSchema.optional(),
@@ -234,6 +235,8 @@ export const knowledgeDomainSpec = defineDomain({
       groups: z.array(z.string()).optional(),
       enabled: z.boolean().optional(),
       enabledBaseIds: z.array(z.string()).optional(),
+      /** Base that receives imports made without an explicit base selection. */
+      defaultBaseId: z.string().optional(),
     }),
     initial: { overrides: {} as ConfigOverrides, enabled: true, enabledBaseIds: [] as string[] },
   },

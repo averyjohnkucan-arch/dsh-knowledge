@@ -371,6 +371,15 @@ function PanelBody(props: { api: KnowledgeApi; t: Translate; onClose: () => void
     })
   }, [api, run, watchScan])
 
+  // The persisted default is the "drop one file" target. When the panel opens
+  // (or the selected base was removed) land on it so a drop needs no manual
+  // selection; with no default yet the drop itself creates one.
+  useEffect(() => {
+    if (selectedBaseId !== null) return
+    const fallback = bases.find(base => base.isDefault === true)
+    if (fallback !== undefined) void selectBase(fallback.id)
+  }, [bases, selectedBaseId, selectBase])
+
   const openDocument = useCallback(async (id: string, mode: 'preview' | 'chunks'): Promise<void> => {
     const seq = ++navSeq.current
     setSelectedDocId(id)
@@ -496,6 +505,14 @@ function PanelBody(props: { api: KnowledgeApi; t: Translate; onClose: () => void
       await api.updateBase(base.id, { name, description: base.description })
       notify('success', t('save'))
       setDialog(null)
+      await refreshBases()
+    })
+  }, [api, run, refreshBases, notify, t])
+
+  const makeDefaultBase = useCallback(async (base: BaseSummary): Promise<void> => {
+    await run(async () => {
+      await api.setDefaultBase(base.id)
+      notify('success', t('defaultBaseSet'))
       await refreshBases()
     })
   }, [api, run, refreshBases, notify, t])
@@ -726,7 +743,7 @@ function PanelBody(props: { api: KnowledgeApi; t: Translate; onClose: () => void
   // A batch with same-name files opens the conflict dialog (Cherry's
   // KnowledgeAddConflictDialog) before anything is submitted; the chosen
   // resolution then applies to the whole batch.
-  const [pendingConflict, setPendingConflict] = useState<{ files: File[]; conflicts?: string[] } | null>(null)
+  const [pendingConflict, setPendingConflict] = useState<{ files: File[]; conflicts?: string[]; baseId?: string } | null>(null)
   /** Conflict resolution in flight — buttons show loading and the dialog cannot be closed mid-resolution. */
   const [pendingResolution, setPendingResolution] = useState<'rename' | 'replace' | null>(null)
 
@@ -738,8 +755,12 @@ function PanelBody(props: { api: KnowledgeApi; t: Translate; onClose: () => void
     notify('error', err instanceof Error ? err.message : String(err))
   }, [notify])
 
-  const runFileImport = useCallback(async (files: File[], conflict?: 'rename' | 'replace'): Promise<void> => {
-    if (selectedBaseId === null || files.length === 0) return
+  const runFileImport = useCallback(async (
+    files: File[],
+    conflict?: 'rename' | 'replace',
+    targetBaseId?: string,
+  ): Promise<void> => {
+    if (files.length === 0) return
     // The upload API caps the JSON body at 32MB (base64 → ~24MB of file).
     // Reject oversized files up front with a clear message instead of a
     // server-side 500.
@@ -748,25 +769,38 @@ function PanelBody(props: { api: KnowledgeApi; t: Translate; onClose: () => void
     for (const file of oversized) notify('warning', t('fileTooLarge').replace('{name}', file.name))
     if (accepted.length === 0) return
     const nameOf = (file: File): string => file.webkitRelativePath || file.name
+    // "Drop one file and it just works": with no explicit base, resolve the
+    // persisted default — creating one named after the first file on the very
+    // first drop — then select it so the rows/progress are visible.
+    let baseId = targetBaseId ?? selectedBaseId
+    if (baseId === null || baseId === undefined) {
+      const resolved = await api.ensureDefaultBase(nameOf(accepted[0]!))
+      baseId = resolved.baseId
+      await refreshBases()
+      await selectBase(baseId)
+      if (resolved.baseCreated) {
+        notify('success', t('autoBaseCreated').replace('{name}', resolved.baseName))
+      }
+    }
     // Cherry's server-authoritative detect: one round reports every collision
     // (existing documents AND batch-internal duplicates) without adding
     // anything, so the conflict dialog is authoritative and never stale.
     if (conflict === undefined) {
       const detect = await api.addFiles(
-        selectedBaseId,
+        baseId,
         accepted.map(file => ({ fileName: nameOf(file) })),
         'detect',
         currentDirectoryId ?? undefined,
       )
       if (detect.status === 'conflicts') {
-        setPendingConflict({ files: accepted, conflicts: detect.conflicts })
+        setPendingConflict({ files: accepted, conflicts: detect.conflicts, baseId })
         return
       }
       if (detect.status === 'clean') {
         // No collisions — submit the whole batch under the default rename
         // strategy in one round.
         const result = await api.addFiles(
-          selectedBaseId,
+          baseId,
           await Promise.all(accepted.map(async file => ({
             fileName: nameOf(file),
             mimeType: file.type || 'application/octet-stream',
@@ -775,7 +809,10 @@ function PanelBody(props: { api: KnowledgeApi; t: Translate; onClose: () => void
           'rename',
           currentDirectoryId ?? undefined,
         )
-        await reloadDocuments()
+        // The auto-created base was selected before the submit; reloading the
+        // explicit id covers that path (the closure's selectedBaseId is stale).
+        if (selectedBaseId === baseId) await reloadDocuments()
+        else await selectBase(baseId)
         if (result.status === 'added') {
           const skipped = result.accepted.filter(doc => doc.skipped === true).length
           const imported = result.accepted.length - skipped
@@ -801,14 +838,15 @@ function PanelBody(props: { api: KnowledgeApi; t: Translate; onClose: () => void
         // (Cherry disables adding inside directories; carrying the parent id
         // keeps the drill-down consistent instead of silently dropping the
         // file at the base root).
-        const result = await api.addFileDocument(selectedBaseId, nameOf(file), file.type || 'application/octet-stream', contentBase64, effective, currentDirectoryId ?? undefined)
+        const result = await api.addFileDocument(baseId, nameOf(file), file.type || 'application/octet-stream', contentBase64, effective, currentDirectoryId ?? undefined)
         if (result.skipped === true) skipped += 1
       } catch (err) {
         failed += 1
         if (firstError === '') firstError = err instanceof Error ? err.message : String(err)
       }
     }
-    await reloadDocuments()
+    if (selectedBaseId === baseId) await reloadDocuments()
+    else await selectBase(baseId)
     const imported = accepted.length - failed - skipped
     if (failed === 0 && skipped === 0) {
       notify('success', `${accepted.length} ${t('uploaded')}`)
@@ -817,15 +855,15 @@ function PanelBody(props: { api: KnowledgeApi; t: Translate; onClose: () => void
       if (skipped > 0) notify('warning', `${skipped} ${t('conflictSkipped')}`)
       if (failed > 0) notify('error', `${failed} ${t('importFailed')}: ${firstError}`)
     }
-  }, [api, notify, reloadDocuments, selectedBaseId, currentDirectoryId, t])
+  }, [api, notify, reloadDocuments, selectedBaseId, currentDirectoryId, t, refreshBases, selectBase])
 
   const resolveConflict = useCallback((resolution: 'rename' | 'replace' | 'cancel'): void => {
     if (pendingConflict === null || pendingResolution !== null) return
-    const { files } = pendingConflict
+    const { files, baseId } = pendingConflict
     setPendingConflict(null)
     if (resolution !== 'cancel') {
       setPendingResolution(resolution)
-      void runFileImport(files, resolution).finally(() => setPendingResolution(null)).catch(reportImportFailure)
+      void runFileImport(files, resolution, baseId).finally(() => setPendingResolution(null)).catch(reportImportFailure)
     }
   }, [pendingConflict, pendingResolution, runFileImport])
 
@@ -1355,6 +1393,9 @@ function PanelBody(props: { api: KnowledgeApi; t: Translate; onClose: () => void
   }
 
   const baseRowMenu = (base: BaseSummary): MenuEntry[] => [
+    ...(base.isDefault === true
+      ? []
+      : [{ key: 'set-default', label: t('setDefaultBase'), onSelect: () => void makeDefaultBase(base) }] as MenuEntry[]),
     { key: 'rename', label: t('rename'), onSelect: () => setDialog({ kind: 'renameBase', base }) },
     {
       key: 'move',
@@ -1400,6 +1441,7 @@ function PanelBody(props: { api: KnowledgeApi; t: Translate; onClose: () => void
           {base.name}
         </span>
         <span style={style.baseMeta}>
+          {base.isDefault === true ? `★ ${t('defaultBase')} · ` : ''}
           {base.documentCount}{t('docCount')} · {formatSize(base.charCount)}
         </span>
       </span>
@@ -1548,10 +1590,27 @@ function PanelBody(props: { api: KnowledgeApi; t: Translate; onClose: () => void
 
         <main style={style.main} className="kb-scroll">
           {selectedBaseId === null || selectedBase === null ? (
-            <div style={{ ...style.card, ...style.empty }}>
+            <div
+              style={{ ...style.card, ...style.empty, ...(dragOver ? { outline: `2px dashed ${C.accent}`, outlineOffset: -4 } : {}) }}
+              onDragEnter={handleDragEnter}
+              onDragOver={handleDragOver}
+              onDragLeave={handleDragLeave}
+              onDrop={handleDrop}
+            >
               <div style={{ fontSize: 30, marginBottom: 8, color: C.muted }}><IconBook size={30} color={C.muted} /></div>
               <div style={{ fontSize: 14, fontWeight: 600, color: C.text, marginBottom: 4 }}>{t('selectBase')}</div>
               <div style={{ fontSize: 12 }}>{t('noDocsHint')}</div>
+              <div style={{ ...style.dropzone, marginLeft: 'auto', marginRight: 'auto', maxWidth: 380 }}>
+                {t('dropToCreateBase')}
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'center', gap: 8, marginTop: 12 }}>
+                <button className="kb-primary" style={style.primary} disabled={busy} onClick={() => fileInputRef.current?.click()}>
+                  <IconPlus />{t('tabFile')}
+                </button>
+                <button style={style.button} disabled={busy} onClick={() => setDialog({ kind: 'createBase' })}>
+                  <IconPlus />{t('newBase')}
+                </button>
+              </div>
             </div>
           ) : (
             <>

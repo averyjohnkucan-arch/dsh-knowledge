@@ -232,6 +232,9 @@ export interface Store {
   getEnabled(): boolean
   getEnabledBaseIds(): string[]
   setInvocationSettings(patch: { enabled?: boolean; enabledBaseIds?: string[] }): Promise<void>
+  /** Base that receives imports made without an explicit base selection. */
+  getDefaultBaseId(): string | undefined
+  setDefaultBaseId(baseId: string | undefined): Promise<void>
 
   close(): Promise<void>
 }
@@ -388,6 +391,7 @@ class DomainStore implements Store {
         this.chunkDb.discardDocumentGenerations(docId)
         await this.metadata.run(() => this.documents.delete(docId))
       }
+      if (this.getDefaultBaseId() === id) await this.setDefaultBaseId(undefined)
     })
   }
 
@@ -573,6 +577,10 @@ class DomainStore implements Store {
       // Parsing failed in a completed import. Keep its raw source for an
       // explicit retry, but never re-run a potentially paid processor at boot.
       if (doc.errorCode === 'parse_failed') continue
+      // A settled failure (embedding provider down, dimension mismatch,
+      // interrupted recovery) is terminal until the user retries explicitly:
+      // resuming it on every boot would re-run the failing work forever.
+      if (doc.incomplete !== true && (doc.embeddingError !== undefined || doc.errorCode !== undefined)) continue
       // An `incomplete` document holds persisted rawText and (probably) some
       // embedded batches — a crash mid-ingest. Recovery re-runs the embed:
       // hash reuse (decision A4) re-embeds only the missing batches, so the
@@ -700,13 +708,34 @@ class DomainStore implements Store {
     return this.writeGlobal(patch)
   }
 
-  private readGlobal(): { overrides: ConfigOverrides; groups: string[]; enabled: boolean; enabledBaseIds: string[] } {
-    const global = this.domain.global.get() as { overrides?: ConfigOverrides; groups?: string[]; enabled?: boolean; enabledBaseIds?: string[] }
+  getDefaultBaseId(): string | undefined {
+    return this.readGlobal().defaultBaseId
+  }
+
+  setDefaultBaseId(baseId: string | undefined): Promise<void> {
+    return this.writeGlobal({ defaultBaseId: baseId })
+  }
+
+  private readGlobal(): {
+    overrides: ConfigOverrides
+    groups: string[]
+    enabled: boolean
+    enabledBaseIds: string[]
+    defaultBaseId: string | undefined
+  } {
+    const global = this.domain.global.get() as {
+      overrides?: ConfigOverrides
+      groups?: string[]
+      enabled?: boolean
+      enabledBaseIds?: string[]
+      defaultBaseId?: string
+    }
     return {
       overrides: global.overrides ?? {},
       groups: global.groups ?? [],
       enabled: global.enabled ?? true,
       enabledBaseIds: global.enabledBaseIds ?? [],
+      defaultBaseId: global.defaultBaseId,
     }
   }
 
@@ -717,7 +746,13 @@ class DomainStore implements Store {
    *  with its own patch). */
   private globalWriteChain: Promise<void> = Promise.resolve()
 
-  private writeGlobal(patch: { overrides?: ConfigOverrides; groups?: string[]; enabled?: boolean; enabledBaseIds?: string[] }): Promise<void> {
+  private writeGlobal(patch: {
+    overrides?: ConfigOverrides
+    groups?: string[]
+    enabled?: boolean
+    enabledBaseIds?: string[]
+    defaultBaseId?: string
+  }): Promise<void> {
     const next = this.globalWriteChain.then(async () => {
       const current = this.readGlobal()
       const next = { ...current, ...patch, overrides: { ...current.overrides, ...patch.overrides } }
@@ -747,6 +782,7 @@ class MemoryStore implements Store {
   private groups: string[] = []
   private enabled = true
   private enabledBaseIds: string[] = []
+  private defaultBaseId: string | undefined
 
   listBases(): KnowledgeBase[] {
     return [...this.bases.values()]
@@ -768,6 +804,7 @@ class MemoryStore implements Store {
       this.staged.delete(docId)
       this.documents.delete(docId)
     }
+    if (this.defaultBaseId === id) this.defaultBaseId = undefined
   }
 
   listDocuments(baseId?: string): KnowledgeDocument[] {
@@ -1010,6 +1047,14 @@ class MemoryStore implements Store {
   async setInvocationSettings(patch: { enabled?: boolean; enabledBaseIds?: string[] }): Promise<void> {
     if (patch.enabled !== undefined) this.enabled = patch.enabled
     if (patch.enabledBaseIds !== undefined) this.enabledBaseIds = [...patch.enabledBaseIds]
+  }
+
+  getDefaultBaseId(): string | undefined {
+    return this.defaultBaseId
+  }
+
+  async setDefaultBaseId(baseId: string | undefined): Promise<void> {
+    this.defaultBaseId = baseId
   }
 
   async close(): Promise<void> {}

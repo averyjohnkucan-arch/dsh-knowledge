@@ -245,6 +245,10 @@ export interface KnowledgeDocument {
   readonly lastDirectorySync?: DirectorySyncRun
   /** SHA-256 of the source text, for duplicate detection. */
   readonly contentHash?: string
+  /** SHA-256 of the original uploaded bytes, for re-drop idempotency before
+   *  the file is parsed (a failed parse still leaves this marker, so a retry
+   *  can recognize the same bytes). */
+  readonly sourceHash?: string
   /**
    * Base-relative path of the document's original source bytes in the raw
    * store (`<baseId>/<docId><ext>`, under `<chunkStoreDir>/knowledge-raw`).
@@ -400,6 +404,26 @@ export type AddFilesResult =
       accepted: Array<{ id: string; title: string; fileName: string; skipped?: boolean }>
     }
 
+/** Base-less import: `baseId` remains optional so callers that already know
+ *  the target can keep using it, while a bare drop resolves the default. */
+export interface DefaultImportRequest extends Omit<AddFilesRequest, 'baseId'> {
+  readonly baseId?: string
+}
+
+/** Import outcome plus the base that actually received the batch. */
+export type DefaultImportResult = AddFilesResult & {
+  readonly baseId: string
+  readonly baseName: string
+  /** True when this request created the base automatically. */
+  readonly baseCreated: boolean
+}
+
+/** Response shape for GET/PUT /knowledge/default-base. `null` means unset. */
+export interface DefaultBaseResponse {
+  readonly baseId: string | null
+  readonly base: BaseSummary | null
+}
+
 /** One bounded excerpt from a canonical document chunk. Character offsets are
  * relative to {@link KnowledgeChunk.text}, never to the original source file. */
 export interface ContextChunkExcerpt {
@@ -521,6 +545,8 @@ export interface BaseSummary {
   readonly config?: BaseConfig
   /** Top-level sources of the base's content, for display (bounded). */
   readonly sourceInfo?: BaseSourceInfo[]
+  /** True for the base that receives imports made without an explicit base. */
+  readonly isDefault?: boolean
   readonly createdAt: number
   readonly updatedAt: number
 }
