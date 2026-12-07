@@ -27,6 +27,13 @@ description and accepts:
 In `manual` mode the description tells the model to search the internal bases
 before any web search.
 
+## Adaptive passage count
+
+Automatic retrieval no longer injects a fixed three passages. It inspects the
+score distribution: one clear winner with a distant second injects only that
+passage; a tight cluster injects up to six (average ~3–4). Same-topic
+follow-ups still inject at most one new delta.
+
 ## Omitting irrelevant results (optional second step)
 
 After a search the model may call `knowledge_omit_results` with the `chunkIds`

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  adaptiveEvidenceCount,
   autoRetrieveBackground,
   buildAutoRetrieveMessage,
   userTextOf,
@@ -154,6 +155,14 @@ describe('autoRetrieveBackground', () => {
     message!.commit()
     expect(await buildAutoRetrieveMessage(first, agent, query)).toBeUndefined()
     expect(await buildAutoRetrieveMessage(second, agent, query)).toBeDefined()
+  })
+
+  it('adapts the evidence count to score clustering', () => {
+    expect(adaptiveEvidenceCount([{ score: 0.8 }, { score: 0.2 }, { score: 0.1 }])).toBe(1)
+    expect(adaptiveEvidenceCount([{ score: 0.8 }, { score: 0.75 }, { score: 0.1 }])).toBe(3)
+    expect(adaptiveEvidenceCount([{ score: 0.8 }, { score: 0.79 }, { score: 0.77 }, { score: 0.76 }, { score: 0.1 }])).toBe(4)
+    expect(adaptiveEvidenceCount([{ score: 0.9 }])).toBe(1)
+    expect(adaptiveEvidenceCount([{ score: 0.9 }, { score: 0.88 }])).toBe(2)
   })
 
   it('never injects automatically in manual mode', async () => {

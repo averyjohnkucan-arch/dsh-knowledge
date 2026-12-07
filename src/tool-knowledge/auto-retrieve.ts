@@ -95,8 +95,27 @@ interface AutoRetrieveMessage {
   readonly source?: { readonly kind?: string; readonly plugin?: string }
 }
 
-/** How many top chunks to inject as background. */
+/** Baseline top-k; the actual count adapts to how tightly scores cluster. */
 const AUTO_RETRIEVE_TOP_K = 3
+const AUTO_RETRIEVE_MAX_K = 6
+
+/**
+ * Fewer passages when only one clearly stands out, more when several are
+ * within ~10% of the best score: aims for an average of 3–4 without padding
+ * context with weak matches.
+ */
+export function adaptiveEvidenceCount(ranked: readonly { score: number }[]): number {
+  if (ranked.length === 0) return 0
+  if (ranked.length === 1) return 1
+  const top = ranked[0]!.score
+  if (!(top > 0) || !Number.isFinite(top)) return Math.min(AUTO_RETRIEVE_TOP_K, ranked.length)
+  // One clear winner and a distant second: inject only the winner.
+  if (ranked[1]!.score < top * 0.5) return 1
+  // Several near-equal candidates: allow a few more, bounded.
+  const tight = ranked.filter(hit => hit.score >= top * 0.9).length
+  if (tight > 3) return Math.min(AUTO_RETRIEVE_MAX_K, tight)
+  return Math.min(AUTO_RETRIEVE_TOP_K, ranked.length)
+}
 /**
  * Minimum gap between injections for one agent: injected background rides a
  * user-role message that persists in the session log, so without a throttle a
@@ -336,7 +355,7 @@ export async function buildAutoRetrieveMessage(
       }
     }
     const chosen = selectAutoRetrieveEvidence(
-      ranked, scoreKind, throttled && sameTopic ? 1 : AUTO_RETRIEVE_TOP_K,
+      ranked, scoreKind, throttled && sameTopic ? 1 : adaptiveEvidenceCount(ranked),
       id => basesById.has(id) ? knowledge.getConfigFor(id).autoRetrieveWeight : 0,
     )
     if (chosen.length === 0 || signal?.aborted) return undefined

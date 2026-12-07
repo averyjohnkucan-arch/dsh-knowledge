@@ -15,7 +15,7 @@ import { registerDocumentTools } from './document-tools.js'
 import { registerPruneTool } from './prune-tool.js'
 
 export { knowledgeDestructiveApprovalReason } from './tool-access.js'
-export { autoRetrieveBackground, buildAutoRetrieveMessage, foldBackground, userTextOf, type AutoRetrieveBackground } from './auto-retrieve.js'
+export { adaptiveEvidenceCount, autoRetrieveBackground, buildAutoRetrieveMessage, foldBackground, userTextOf, type AutoRetrieveBackground } from './auto-retrieve.js'
 export {
   clipAroundQuery, renderKnowledgeDocumentPage, renderKnowledgeEvidence,
   renderKnowledgeReadResult, renderKnowledgeSearchResult, SEARCH_RENDER_MAX_TOKENS,

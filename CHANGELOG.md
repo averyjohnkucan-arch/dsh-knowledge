@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.1
+
+- **Adaptive automatic-retrieval count**: 1 passage when only one stands out, up to 6 when scores form a tight cluster (average ~3–4).
+- Tests for the score-clustering rule.
+
 ## 0.8.0
 
 - **Automatic retrieval modes**: `every`, `first`, or `manual` (`autoRetrieveMode`), selectable in the panel.
