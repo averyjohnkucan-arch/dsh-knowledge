@@ -393,7 +393,7 @@ async function route(
   }
 
   if (segments[0] === 'setup-status' && method === 'GET') return service.setupStatus()
-  if (segments[0] === 'usage' && method === 'GET') return service.usageSummary()
+  if (segments[0] === 'usage' && method === 'GET') return service.usageOverview()
 
   // /local-model-status?model=...
   if (segments[0] === 'local-model-status' && method === 'GET') {

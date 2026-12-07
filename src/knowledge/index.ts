@@ -4185,6 +4185,59 @@ export class KnowledgeService extends Service {
     return this.requireStore().usageSummary()
   }
 
+  /**
+   * Admin overview: search metering merged with storage held by each owner.
+   * Storage is an estimate (source chars + chunk text + 1024-dim float vectors);
+   * it never exposes document contents.
+   */
+  usageOverview(): {
+    users: Array<{ userId: string; searches: number; tokens: number; totalMs: number; avgMs: number; lastAt: number; storageBytes: number; bases: number; documents: number; chunks: number }>
+    totals: { users: number; searches: number; tokens: number; totalMs: number; storageBytes: number; bases: number; documents: number; chunks: number }
+  } {
+    const store = this.requireStore()
+    const stat = new Map<string, { searches: number; tokens: number; totalMs: number; lastAt: number; storageBytes: number; bases: number; documents: number; chunks: number }>()
+    const entry = (id: string) => {
+      let value = stat.get(id)
+      if (value === undefined) {
+        value = { searches: 0, tokens: 0, totalMs: 0, lastAt: 0, storageBytes: 0, bases: 0, documents: 0, chunks: 0 }
+        stat.set(id, value)
+      }
+      return value
+    }
+    for (const row of store.usageSummary()) {
+      if (row.kind !== 'search') continue
+      const user = entry(row.userId)
+      user.searches += row.count
+      user.tokens += row.tokens
+      user.totalMs += row.totalMs
+      user.lastAt = Math.max(user.lastAt, row.lastAt)
+    }
+    for (const base of store.listBases()) {
+      const owner = base.config?.ownerId !== undefined && base.config.ownerId !== '' ? base.config.ownerId : 'public'
+      const user = entry(owner)
+      user.bases += 1
+      for (const document of store.listDocuments(base.id)) {
+        user.documents += 1
+        user.chunks += document.chunkCount
+        user.storageBytes += document.charCount + document.chunkCount * (1024 * 4 + 256) + 512
+      }
+    }
+    const users = [...stat.entries()]
+      .map(([userId, value]) => ({ userId, ...value, avgMs: value.searches === 0 ? 0 : Math.round(value.totalMs / value.searches) }))
+      .sort((a, b) => b.storageBytes - a.storageBytes || b.lastAt - a.lastAt)
+    const totals = users.reduce((acc, user) => ({
+      users: acc.users + 1,
+      searches: acc.searches + user.searches,
+      tokens: acc.tokens + user.tokens,
+      totalMs: acc.totalMs + user.totalMs,
+      storageBytes: acc.storageBytes + user.storageBytes,
+      bases: acc.bases + user.bases,
+      documents: acc.documents + user.documents,
+      chunks: acc.chunks + user.chunks,
+    }), { users: 0, searches: 0, tokens: 0, totalMs: 0, storageBytes: 0, bases: 0, documents: 0, chunks: 0 })
+    return { users, totals }
+  }
+
   /** Base list visible to one principal (AD hides unreachable SMB bases). */
   async listBasesFor(user: SessionUser | undefined): Promise<BaseSummary[]> {
     const visibleIds = this.visibleBaseIds(user)
