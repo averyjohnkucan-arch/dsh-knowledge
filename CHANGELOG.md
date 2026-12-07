@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.0
+
+- **OvisOCR3-only OCR**: scanned PDFs go through the tuned managed Ovis pipeline (auto-discovered); Paddle/Tesseract paths removed from the UI.
+- **Local model defaults**: Qwen3-Embedding-0.6B + bge-reranker-base, provisioned automatically on startup.
+- **One-drop auto-base**: a base-less drop creates a default base and later drops land in it.
+- **Idempotent imports**: content-hash dedupe, bounded retries, ready only after chunks and vectors commit.
+- **Clickable citations**: search hits carry links to the original PDF (`/knowledge/documents/<id>/raw`), page-anchored when metadata exists.
+- **Auth + ACLs**: none/local/AD sign-in, group policy, per-user SMB ACL probes, shared bases, document/raw filtering.
+- **SharePoint/OneDrive**: Microsoft Graph delta sync with per-item permission snapshots.
+- **Tool schema**: search description now describes the extensive multi-base library.
+- Tests: 42 new/updated targeted tests; typecheck/build green.
 ## 0.6.0-beta.1 — 2026-11-19 — Markdown sources and scoped retrieval
 
 - Import raw Markdown URLs from the panel, HTTP API or agent tool. Bound downloads to 8 MiB and 30 seconds. Concurrent refreshes share one request and publish through the existing generation journal. A failed candidate preserves the previous snapshot and index. Scheduled refreshes use the current settings for each base (#57).
