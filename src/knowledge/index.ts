@@ -383,6 +383,8 @@ export class KnowledgeService extends Service {
         tenantId: typeof sp.tenantId === 'string' ? sp.tenantId : current.sharepoint.tenantId,
         clientId: typeof sp.clientId === 'string' ? sp.clientId : current.sharepoint.clientId,
         clientSecret: typeof sp.clientSecret === 'string' && sp.clientSecret !== '••••' ? sp.clientSecret : current.sharepoint.clientSecret,
+        baseUrl: typeof sp.baseUrl === 'string' ? sp.baseUrl : current.sharepoint.baseUrl,
+        tokenUrl: typeof sp.tokenUrl === 'string' ? sp.tokenUrl : current.sharepoint.tokenUrl,
       }
     }
     if (typeof body.adminPassword === 'string' && body.adminPassword) {

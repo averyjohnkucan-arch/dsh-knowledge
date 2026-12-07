@@ -10,6 +10,10 @@ Create an Entra ID app registration with **application** permission
 `Sites.Read.All` (or `Sites.Selected` scoped to the site) and grant admin
 consent. Record tenant id, client id and client secret in the panel settings.
 
+Sovereign clouds and test proxies can override the endpoints with
+`sharepoint.baseUrl` (e.g. `https://graph.microsoft.us/v1.0`) and
+`sharepoint.tokenUrl`. Absent values use the public Graph and login hosts.
+
 ## Creating a base
 
 1. Panel → **New base** → **SharePoint**.
@@ -41,5 +45,9 @@ UPN that Graph can resolve, or a mapping layer.
   the reader's ACL filter, so keep the app's scope tight.
 - Sharing links, sensitivity labels and conditional-access policies are not
   evaluated; only item role assignments are.
+- The HTTP client supports absolute `http(s)://` delta links, so local Graph
+  fixtures and proxies work; the integration test (`tests/sharepoint-integration.test.mjs`)
+  runs the real sync loop against a fixture server, including delta paging,
+  content download, permission snapshots and per-user filtering.
 - A full delta reset may be required after long offline periods; delete and
   re-sync the base if Microsoft expires the token.

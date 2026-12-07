@@ -30,7 +30,9 @@ export class GraphClient {
     if (!this.config.tenantId || !this.config.clientId || !this.config.clientSecret) {
       throw new Error('SharePoint is not configured (tenantId, clientId, clientSecret)')
     }
-    const response = await this.fetchImpl(`https://login.microsoftonline.com/${encodeURIComponent(this.config.tenantId)}/oauth2/v2.0/token`, {
+    const tokenUrl = this.config.tokenUrl
+      || `https://login.microsoftonline.com/${encodeURIComponent(this.config.tenantId)}/oauth2/v2.0/token`
+    const response = await this.fetchImpl(tokenUrl, {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
@@ -47,9 +49,13 @@ export class GraphClient {
     return body.access_token
   }
 
+  private graph(): string {
+    return (this.config.baseUrl || GRAPH).replace(/\/+$/, '')
+  }
+
   async get<T>(path: string): Promise<T> {
     const token = await this.token()
-    const response = await this.fetchImpl(path.startsWith('https://') ? path : `${GRAPH}${path}`, {
+    const response = await this.fetchImpl(/^https?:\/\//i.test(path) ? path : `${this.graph()}${path}`, {
       headers: { authorization: `Bearer ${token}` },
     })
     if (!response.ok) {
@@ -61,7 +67,7 @@ export class GraphClient {
 
   async download(itemId: string, driveId: string): Promise<{ data: Uint8Array; name: string }> {
     const token = await this.token()
-    const response = await this.fetchImpl(`${GRAPH}/drives/${encodeURIComponent(driveId)}/items/${encodeURIComponent(itemId)}/content`, {
+    const response = await this.fetchImpl(`${this.graph()}/drives/${encodeURIComponent(driveId)}/items/${encodeURIComponent(itemId)}/content`, {
       headers: { authorization: `Bearer ${token}` },
       redirect: 'follow',
     })
@@ -172,7 +178,7 @@ export async function syncSharePoint(
       }
     }
     if (page.nextLink) {
-      path = page.nextLink.replace(GRAPH, '')
+      path = page.nextLink
     } else {
       deltaLink = page.deltaLink
       path = ''

@@ -47,7 +47,7 @@ remove it for a deliberate npm release.
 
 ## Verification performed
 
-- 38 unit tests (`node --test tests/*.test.mjs`) pass.
+- 39 unit/integration tests (`node --test tests/*.test.mjs`) pass.
 - Fresh profile **kb2test** (linked source): boot, panel, base creation, folder
   sync, PDF text-layer import, search, source viewer highlight, AD mock sign-in
   with per-user SMB filtering, permission-separated settings access.
@@ -56,6 +56,8 @@ remove it for a deliberate npm release.
 - Panel settings round-trip (`docs/screenshots/settings.jpeg`): auth mode,
   embedding, OCR provider (tesseract/Ovis), Ovis model dir, chunking and ACL
   mode render and save; `topK`/`aclMode` verified through the API.
+- **SharePoint full stack**: fixture Graph server exercises token, delta
+  paging, content download, permission snapshots and per-user filtering.
 - **Real AD domain**: Samba AD DC + Kerberos + SMB shares; alice (KB-Readers)
   sees Engineering and is denied HR; bob (KB-Admins) sees both; marking HR
   shared lets alice in. `docs/ad-lab.md` has the recipe.

@@ -14,6 +14,10 @@ export interface SharePointConfig {
   tenantId: string
   clientId: string
   clientSecret: string
+  /** Graph root, e.g. https://graph.microsoft.us/v1.0 (empty = public cloud). */
+  baseUrl: string
+  /** Token endpoint override for sovereign clouds or a test proxy. */
+  tokenUrl: string
 }
 
 export interface Config {
@@ -95,7 +99,7 @@ export const DEFAULT_CONFIG: Config = {
   adBackend: 'samba',
   adMockFile: '',
   adGroupPolicyFile: '',
-  sharepoint: { tenantId: '', clientId: '', clientSecret: '' },
+  sharepoint: { tenantId: '', clientId: '', clientSecret: '', baseUrl: '', tokenUrl: '' },
   folderSyncSeconds: 60,
   localModelCacheDir: '',
   storageDir: '',
@@ -114,6 +118,8 @@ export function resolveConfig(base: Config, overrides?: ConfigOverrides | null):
     tenantId: sp.tenantId ?? base.sharepoint.tenantId,
     clientId: sp.clientId ?? base.sharepoint.clientId,
     clientSecret: sp.clientSecret ?? base.sharepoint.clientSecret,
+    baseUrl: sp.baseUrl ?? base.sharepoint.baseUrl,
+    tokenUrl: sp.tokenUrl ?? base.sharepoint.tokenUrl,
   }
   return merged
 }

@@ -40,5 +40,8 @@ Ground-up rebuild of the knowledge plugin on the upstream baseline.
   `knowledge_list_bases`, `knowledge_stats`.
 - **Migration** — reads v1 `<DSH_HOME>/storages/knowledge.json` overrides;
   leaves the v1 database untouched.
-- **Tests** — 33 unit tests (chunking, store, parse/OCR, retrieval, ACL, AD
-  mock, SharePoint mock, folders, migration, citations).
+- **Tests** — 39 unit/integration tests (chunking, store, parse/OCR, retrieval,
+  ACL, AD mock, folder sync, SharePoint fixture server with delta paging and
+  permission snapshots, migration, citations).
+- **Graph endpoints** — `sharepoint.baseUrl` / `tokenUrl` for sovereign clouds
+  and local test servers; absolute `http(s)` delta links are handled.

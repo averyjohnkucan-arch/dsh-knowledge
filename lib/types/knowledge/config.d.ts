@@ -9,6 +9,10 @@ export interface SharePointConfig {
     tenantId: string;
     clientId: string;
     clientSecret: string;
+    /** Graph root, e.g. https://graph.microsoft.us/v1.0 (empty = public cloud). */
+    baseUrl: string;
+    /** Token endpoint override for sovereign clouds or a test proxy. */
+    tokenUrl: string;
 }
 export interface Config {
     embeddingProvider: 'none' | 'openai' | 'ollama';

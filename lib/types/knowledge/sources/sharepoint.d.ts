@@ -17,6 +17,7 @@ export declare class GraphClient {
     private cached;
     constructor(config: SharePointConfig, fetchImpl?: typeof fetch);
     token(): Promise<string>;
+    private graph;
     get<T>(path: string): Promise<T>;
     download(itemId: string, driveId: string): Promise<{
         data: Uint8Array;
