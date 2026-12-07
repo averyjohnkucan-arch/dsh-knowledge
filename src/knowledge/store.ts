@@ -190,6 +190,8 @@ export interface Store {
   listEmbeddingVectorsByHashes(hashes: readonly string[], embeddingModel: string): Map<string, number[]>
   /** Actual chunk count per document, for reconciling stale document metadata. */
   chunkCountsByDoc(baseIds: readonly string[]): Map<string, number>
+  recordUsage(userId: string, kind: string, tokens: number, ms: number): void
+  usageSummary(): Array<{ userId: string; kind: string; count: number; tokens: number; totalMs: number; lastAt: number }>
   /** Per-doc chunk presence + embedding coverage in one pass (document lists). */
   docChunkStatus(baseId: string): { withChunks: Set<string>; missingEmbedding: Set<string> }
   /**
@@ -551,6 +553,14 @@ class DomainStore implements Store {
 
   listEmbeddingVectorsByHashes(hashes: readonly string[], embeddingModel: string): Map<string, number[]> {
     return this.chunkDb.listEmbeddingVectorsByHashes(hashes, embeddingModel)
+  }
+
+  recordUsage(userId: string, kind: string, tokens: number, ms: number): void {
+    this.chunkDb.recordUsage(userId, kind, tokens, ms)
+  }
+
+  usageSummary(): Array<{ userId: string; kind: string; count: number; tokens: number; totalMs: number; lastAt: number }> {
+    return this.chunkDb.usageSummary()
   }
 
   chunkCountsByDoc(baseIds: readonly string[]): Map<string, number> {
@@ -946,6 +956,14 @@ class MemoryStore implements Store {
       if (wanted.has(hash)) vectors.set(hash, chunk.embedding)
     }
     return vectors
+  }
+
+  recordUsage(_userId: string, _kind: string, _tokens: number, _ms: number): void {
+    // Memory stores do not persist usage.
+  }
+
+  usageSummary(): Array<{ userId: string; kind: string; count: number; tokens: number; totalMs: number; lastAt: number }> {
+    return []
   }
 
   chunkCountsByDoc(baseIds: readonly string[]): Map<string, number> {

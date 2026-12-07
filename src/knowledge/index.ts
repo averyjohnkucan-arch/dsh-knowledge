@@ -4066,8 +4066,21 @@ export class KnowledgeService extends Service {
     return { ...request, baseIds: [...allowed] }
   }
 
-  /** Search with per-user ACL filtering (no-op outside `authMode: ad`). */
+  /** Search with per-user ACL filtering and per-user usage metering. */
   async searchAuthorized(
+    user: SessionUser | undefined,
+    request: SearchRequest,
+    execution: SearchExecutionOptions = {},
+  ): Promise<SearchResult> {
+    const startedAt = Date.now()
+    try {
+      return await this.searchAuthorizedInner(user, request, execution)
+    } finally {
+      this.store?.recordUsage(user?.id ?? 'service', 'search', Math.ceil(request.query.length / 4), Date.now() - startedAt)
+    }
+  }
+
+  private async searchAuthorizedInner(
     user: SessionUser | undefined,
     request: SearchRequest,
     execution: SearchExecutionOptions = {},
@@ -4165,6 +4178,11 @@ export class KnowledgeService extends Service {
     }
     if (this.authMode !== 'ad') return true
     return this.access.baseVisible(user, base)
+  }
+
+  /** Admin usage summary (per user/kind counts, tokens, total ms). */
+  usageSummary(): Array<{ userId: string; kind: string; count: number; tokens: number; totalMs: number; lastAt: number }> {
+    return this.requireStore().usageSummary()
   }
 
   /** Base list visible to one principal (AD hides unreachable SMB bases). */

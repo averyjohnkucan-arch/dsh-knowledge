@@ -399,6 +399,8 @@ export class ChunkDatabase implements RetrievalLane {
     // older build simply rebuilds once. (FTS5's own 'integrity-check' cannot be
     // used here: on an external-content table it accepts an empty index.)
     this.db.exec('CREATE TABLE IF NOT EXISTS chunk_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+    this.db.exec('CREATE TABLE IF NOT EXISTS usage_event (user_id TEXT NOT NULL, kind TEXT NOT NULL, at INTEGER NOT NULL, tokens INTEGER NOT NULL DEFAULT 0, ms INTEGER NOT NULL DEFAULT 0)')
+    this.db.exec('CREATE INDEX IF NOT EXISTS usage_event_user ON usage_event(user_id, at)')
     if (this.readMeta('fts_rowid_migrated') === '1') return
 
     const columns = this.db.prepare('PRAGMA table_info(chunk)').all() as Array<{ name: string }>
@@ -446,6 +448,22 @@ export class ChunkDatabase implements RetrievalLane {
       }
       throw error
     }
+  }
+
+  /** Record one metered request for admin usage reporting. */
+  recordUsage(userId: string, kind: string, tokens: number, ms: number): void {
+    try {
+      this.db.prepare('INSERT INTO usage_event(user_id, kind, at, tokens, ms) VALUES (?, ?, ?, ?, ?)')
+        .run(userId, kind, Date.now(), Math.max(0, Math.trunc(tokens)), Math.max(0, Math.trunc(ms)))
+    } catch {
+      // Metering must never break a request.
+    }
+  }
+
+  /** Aggregated usage per user and kind (admin only). */
+  usageSummary(): Array<{ userId: string; kind: string; count: number; tokens: number; totalMs: number; lastAt: number }> {
+    return this.db.prepare(`SELECT user_id AS userId, kind, COUNT(*) AS count, SUM(tokens) AS tokens,
+      SUM(ms) AS totalMs, MAX(at) AS lastAt FROM usage_event GROUP BY user_id, kind ORDER BY lastAt DESC`).all() as Array<{ userId: string; kind: string; count: number; tokens: number; totalMs: number; lastAt: number }>
   }
 
   private readMeta(key: string): string | undefined {
