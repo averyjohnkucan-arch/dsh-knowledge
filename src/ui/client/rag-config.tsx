@@ -843,6 +843,18 @@ export function RagConfigPanel(props: PanelProps): JSX.Element {
                   onChange={(e) => patch({ autoRetrieve: e.target.checked })}
                 />
               </FieldRow>
+              <FieldRow label={t('autoRetrieveMode')} hint={t('autoRetrieveModeHint')}>
+                <select
+                  style={style.input}
+                  aria-label={t('autoRetrieveMode')}
+                  value={values.autoRetrieveMode ?? 'every'}
+                  onChange={(e) => patch({ autoRetrieveMode: e.target.value as 'first' | 'every' | 'manual' })}
+                >
+                  <option value="every">{t('autoRetrieveEvery')}</option>
+                  <option value="first">{t('autoRetrieveFirst')}</option>
+                  <option value="manual">{t('autoRetrieveManual')}</option>
+                </select>
+              </FieldRow>
               {scope === 'global' && (
                 <FieldRow label={t('autoRetrieveCitation')} hint={t('autoRetrieveCitationHint')}>
                   <input

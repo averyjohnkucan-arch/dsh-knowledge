@@ -119,6 +119,7 @@ const AUTO_RETRIEVE_MAX_MEMORY = 50
 interface RetrievalHistory {
   recent: string[]
   lastInjection: number
+  firstInjected: boolean
   keywords: string[]
   chunks: Set<string>
 }
@@ -133,7 +134,7 @@ function retrievalHistory(knowledge: KnowledgeService, agentId: string): Retriev
   }
   let history = agents.get(agentId)
   if (!history) {
-    history = { recent: [], lastInjection: 0, keywords: [], chunks: new Set() }
+    history = { recent: [], lastInjection: 0, firstInjected: false, keywords: [], chunks: new Set() }
     agents.set(agentId, history)
   }
   return history
@@ -168,7 +169,8 @@ export async function buildAutoRetrieveMessage(
 ): Promise<AutoRetrieveBackground | undefined> {
   try {
     if (signal?.aborted) return undefined
-    if (!knowledge.isEnabled() || !knowledge.getConfig().autoRetrieve) {
+    const retrievalMode = knowledge.getConfig().autoRetrieveMode ?? 'every'
+    if (!knowledge.isEnabled() || !knowledge.getConfig().autoRetrieve || retrievalMode === 'manual') {
       retrievalHistories.get(knowledge)?.delete(agent.id)
       return undefined
     }
@@ -196,6 +198,7 @@ export async function buildAutoRetrieveMessage(
     const currentQuery = queryPlan.primary
     if (currentQuery.length === 0) return undefined
     const history = retrievalHistory(knowledge, agent.id)
+    if (retrievalMode === 'first' && history.firstInjected) return undefined
     const throttled = now - history.lastInjection < AUTO_RETRIEVE_MIN_INTERVAL_MS
     const prevKeywords = history.keywords
     const intent = retrievalIntent(text, queryPlan)
@@ -254,9 +257,11 @@ export async function buildAutoRetrieveMessage(
     // Optional so lightweight service stubs and non-web hosts keep working;
     // the real service always resolves original-file links when raw bytes exist.
     const citationOfHit = (hit: SearchHit): OriginalSourceCitation | undefined => knowledge.citationFor?.(hit)
+    const omittedAuto = knowledge.omittedFor(agent.id)
     const scored = searchResult.hits
       .map(hit => pruneInjectedEvidence(hit, injected))
       .filter((hit): hit is SearchHit => hit !== undefined)
+      .filter(hit => !omittedAuto.has(hit.chunkId))
       .map(hit => ({
         hit,
         score: hit.score,
@@ -354,6 +359,7 @@ export async function buildAutoRetrieveMessage(
         if (committed) return
         committed = true
         history.lastInjection = Date.now()
+        history.firstInjected = true
         history.keywords = topicSignal
         const nextInjected = history.chunks
         for (const hit of rendered.delivered) {

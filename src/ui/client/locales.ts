@@ -224,6 +224,11 @@ export type KnowledgeKey =
   | 'resumeInterrupted'
   | 'autoRetrieve'
   | 'autoRetrieveHint'
+  | 'autoRetrieveMode'
+  | 'autoRetrieveModeHint'
+  | 'autoRetrieveEvery'
+  | 'autoRetrieveFirst'
+  | 'autoRetrieveManual'
   | 'autoRetrieveCitation'
   | 'autoRetrieveCitationHint'
   | 'injectUsagePrompt'
@@ -670,6 +675,11 @@ export const zh: Record<KnowledgeKey, string> = {
   injectUsagePrompt: '可用知识库提示',
   injectUsagePromptHint: '每次请求仅提示库名；关闭不影响知识库工具或自动检索',
   autoRetrieveHint: '开启后，模型回答事实性问题时自动使用知识库内容，无需显式提到“知识库”；关闭后仅按需调用（knowledge_search 工具 + 显式请求）',
+  autoRetrieveMode: '自动检索时机',
+  autoRetrieveModeHint: '每条消息自动检索、仅首条消息检索，或完全手动（只在模型调用 knowledge_search 时检索）',
+  autoRetrieveEvery: '每条消息',
+  autoRetrieveFirst: '仅首条消息',
+  autoRetrieveManual: '手动（模型请求时）',
   autoRetrieveCitation: '自动检索时要求引用来源标签',
   autoRetrieveCitationHint: '关闭后仍会注入参考资料和“不可信内容”边界，只是不再要求模型输出 [source: …] 标签；引用信息仍保留在注入内容里',
   autoRetrieveWeight: '自动检索权重（每库可注入的分块数，0 = 不参与）',
@@ -1119,6 +1129,11 @@ export const en: Record<KnowledgeKey, string> = {
   injectUsagePrompt: 'Available knowledge-base prompt',
   injectUsagePromptHint: 'Lists base names on each request; turning it off keeps tools and auto-retrieval available',
   autoRetrieveHint: 'When on, the model automatically uses knowledge-base content for factual questions without an explicit "knowledge base" mention; when off, only on-demand calls (knowledge_search tool + explicit requests)',
+  autoRetrieveMode: 'Automatic retrieval',
+  autoRetrieveModeHint: 'Search automatically on every message, only the first message, or never (only when the model calls knowledge_search)',
+  autoRetrieveEvery: 'Every message',
+  autoRetrieveFirst: 'First message only',
+  autoRetrieveManual: 'Manual (model-requested)',
   autoRetrieveCitation: 'Ask the model to cite auto-retrieve source labels',
   autoRetrieveCitationHint: 'Off keeps the injected evidence and the untrusted-content boundary, but drops the instruction to print [source: …] labels; the labels remain in the injected text',
   autoRetrieveWeight: 'Auto-retrieve weight (chunks this base may contribute, 0 = excluded)',

@@ -344,6 +344,7 @@ export interface KnowledgeConfig {
   structuredChunking?: boolean
   resumeInterruptedOnStartup: boolean
   autoRetrieve: boolean
+  autoRetrieveMode?: 'first' | 'every' | 'manual'
   /** Ask the model to cite auto-retrieve source labels (default true). */
   autoRetrieveCitation?: boolean
   injectUsagePrompt?: boolean

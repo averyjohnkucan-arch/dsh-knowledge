@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.0
+
+- **Automatic retrieval modes**: `every`, `first`, or `manual` (`autoRetrieveMode`), selectable in the panel.
+- **Tool schema lists bases** and accepts `userMessage` or `query` plus `keywords`; subset selection via `baseIds`.
+- **Manual-first prompt** when automatic retrieval is off.
+- **`knowledge_omit_results`**: optional second step to exclude irrelevant chunks from future retrieval; honest prefill/compaction notes.
+- Docs: `docs/retrieval-controls.md`.
+
 ## 0.7.4
 
 - **Hybrid search ≈1 s**: queries embed on a dedicated worker (never queued behind indexing) and reranking is capped by `rerankCandidates` (default 12).

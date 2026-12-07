@@ -186,6 +186,7 @@ export interface BaseConfig {
   readonly imageCaptionApiKey?: string
   /** Whether this base participates in proactive retrieval. */
   readonly autoRetrieve?: boolean
+  readonly autoRetrieveMode?: 'first' | 'every' | 'manual'
   /** Include this base in the optional system-prompt base list. */
   readonly injectUsagePrompt?: boolean
   /**
@@ -504,6 +505,7 @@ export interface KnowledgeConfig {
   readonly resumeInterruptedOnStartup: boolean
   /** Proactive auto-retrieval on every user message. */
   readonly autoRetrieve: boolean
+  readonly autoRetrieveMode?: 'first' | 'every' | 'manual'
   /** Ask the model to cite the auto-retrieve source labels (default true). */
   readonly autoRetrieveCitation?: boolean
   /** Include the available-base list in the system prompt (default true). */

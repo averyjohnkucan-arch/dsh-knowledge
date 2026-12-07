@@ -80,6 +80,7 @@ export const baseConfigSchema = z.object({
   resumeInterruptedOnStartup: z.boolean().optional(),
   /** Proactive auto-retrieval on every user message. */
   autoRetrieve: z.boolean().optional(),
+  autoRetrieveMode: z.enum(['first', 'every', 'manual']).optional(),
   injectUsagePrompt: z.boolean().optional(),
   /** Every authenticated reader may search this base (admin-managed). */
   shared: z.boolean().optional(),
@@ -213,6 +214,7 @@ export const configOverridesSchema = z.object({
   imageCaptionApiKey: z.string().optional(),
   resumeInterruptedOnStartup: z.boolean().optional(),
   autoRetrieve: z.boolean().optional(),
+  autoRetrieveMode: z.enum(['first', 'every', 'manual']).optional(),
   autoRetrieveCitation: z.boolean().optional(),
   injectUsagePrompt: z.boolean().optional(),
   autoRetrieveWeight: z.number().int().gte(0).lte(5).optional(),
@@ -268,6 +270,7 @@ export interface ConfigOverrides {
   imageCaptionApiKey?: string
   resumeInterruptedOnStartup?: boolean
   autoRetrieve?: boolean
+  autoRetrieveMode?: 'first' | 'every' | 'manual'
   autoRetrieveCitation?: boolean
   injectUsagePrompt?: boolean
   autoRetrieveWeight?: number

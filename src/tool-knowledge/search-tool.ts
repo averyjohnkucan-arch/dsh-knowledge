@@ -6,9 +6,16 @@ import { contextWindowSchema, sourceSpansSchema, toolOutput } from './tool-schem
 
 export function registerSearchTool(ctx: Context): void {
   const knowledge = ctx.knowledge
+  const bases = knowledge.listBases()
+  const baseList = bases.map(base => `${base.name} (${base.id})`).join('; ')
+  const manual = (knowledge.getConfig().autoRetrieveMode ?? 'every') === 'manual'
   ctx.tools.register(defineTool({
     name: 'knowledge_search',
-    description: 'Search an extensive, multi-base knowledge library for chunks relevant to a query. '
+    description: (manual
+      ? 'Automatic knowledge retrieval is OFF: search the internal knowledge bases BEFORE any web search when the answer may live there. '
+      : '')
+      + 'Search an extensive, multi-base knowledge library for chunks relevant to a query. '
+      + `Available bases: ${baseList || 'none configured'}. Pass baseIds to search a subset; omit to search all. `
       + 'The library can hold many bases, groups, documents and passages covering company policies, manuals, '
       + 'contracts and notes; assume the answer may be in it and search before answering. '
       + 'Returns ranked excerpts with scores (hybrid BM25+vector when embeddings exist, lexical otherwise) '
@@ -21,7 +28,9 @@ export function registerSearchTool(ctx: Context): void {
       + 'via extraQueries. Each hit carries a source line whose Markdown link opens the original uploaded '
       + 'file; for PDFs it targets the cited page. Quote that source link beside the claim it supports.',
     parameters: {
-      query: { type: 'string', required: true, description: 'The search query.' },
+      query: { type: 'string', description: 'A model-written search query. Either query or userMessage is required.' },
+      userMessage: { type: 'string', description: 'Use the user\'s latest message verbatim as the vector-search query (no rewriting).' },
+      keywords: { type: 'array', items: { type: 'string' }, description: 'A few extra keywords/phrases added as query variants.' },
       baseId: { type: 'string', description: 'Optional knowledge base id to restrict the search to.' },
       baseIds: { type: 'array', items: { type: 'string' }, description: 'Search a subset of enabled bases. Use either baseId or baseIds. An empty list matches nothing.' },
       topK: { type: 'number', description: 'Optional number of results (default from config).' },
@@ -129,9 +138,10 @@ export function registerSearchTool(ctx: Context): void {
         return [{ type: 'text', text: renderKnowledgeSearchResult(value, baseId => baseNames.get(baseId), citationFor) }]
       },
     },
-    async execute(args) {
-      if (args.query.trim().length === 0) throw new Error('search query is required')
-      if (args.query.length > 2000) throw new Error('search query must not exceed 2000 characters')
+    async execute(args, exec: { agent?: { id?: string } }) {
+      const query = ((args.query ?? '').trim() || (args.userMessage ?? '').trim())
+      if (query.length === 0) throw new Error('search query is required (pass query or userMessage)')
+      if (query.length > 2000) throw new Error('search query must not exceed 2000 characters')
       if (args.updatedAfter !== undefined && args.updatedBefore !== undefined && args.updatedAfter > args.updatedBefore) {
         throw new Error('updatedAfter must be less than or equal to updatedBefore')
       }
@@ -148,11 +158,13 @@ export function registerSearchTool(ctx: Context): void {
       if (args.sourceTypes !== undefined) filter.sourceTypes = args.sourceTypes
       if (args.updatedAfter !== undefined) filter.updatedAfter = args.updatedAfter
       if (args.updatedBefore !== undefined) filter.updatedBefore = args.updatedBefore
+      const variants = [
+        ...(args.extraQueries ?? []),
+        ...(args.keywords ?? []),
+      ].filter((variant): variant is string => typeof variant === 'string' && variant.trim() !== '')
       const value = await knowledge.search({
-        query: args.query,
-        ...(args.extraQueries !== undefined && args.extraQueries.length > 0
-          ? { queries: args.extraQueries.filter((variant: unknown): variant is string => typeof variant === 'string') }
-          : {}),
+        query,
+        ...(variants.length > 0 ? { queries: variants.slice(0, 3) } : {}),
         ...(args.baseId !== undefined ? { baseId: args.baseId } : {}),
         ...(args.baseId === undefined && scope !== undefined ? { baseIds: scope } : {}),
         ...(args.topK !== undefined ? { topK: args.topK } : {}),
@@ -161,8 +173,10 @@ export function registerSearchTool(ctx: Context): void {
       })
       // Traceable citations: quote blocks + source line, one per top hit —
       // the model can quote them verbatim so answers stay grounded.
+      const omitted = knowledge.omittedFor(exec.agent?.id)
+      const visible = value.hits.filter(hit => !omitted.has(hit.chunkId))
       const citationFor = (hit: SearchHit) => knowledge.citationFor(hit)
-      return toolOutput({ ...value, citations: value.hits.map(hit => citationOf(hit, citationFor(hit))) })
+      return toolOutput({ ...value, hits: visible, citations: visible.map(hit => citationOf(hit, citationFor(hit))) })
     },
   }))
 }

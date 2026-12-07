@@ -12,6 +12,7 @@ import { registerAutoRetrieve } from './auto-retrieve.js'
 import { registerSearchTool } from './search-tool.js'
 import { registerLibraryTools } from './library-tools.js'
 import { registerDocumentTools } from './document-tools.js'
+import { registerPruneTool } from './prune-tool.js'
 
 export { knowledgeDestructiveApprovalReason } from './tool-access.js'
 export { autoRetrieveBackground, buildAutoRetrieveMessage, foldBackground, userTextOf, type AutoRetrieveBackground } from './auto-retrieve.js'
@@ -28,5 +29,6 @@ export function apply(ctx: Context): void {
   registerSearchTool(ctx)
   registerLibraryTools(ctx)
   registerDocumentTools(ctx)
+  registerPruneTool(ctx)
   registerAutoRetrieve(ctx)
 }

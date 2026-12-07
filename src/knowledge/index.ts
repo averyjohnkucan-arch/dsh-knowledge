@@ -359,6 +359,9 @@ export class KnowledgeService extends Service {
     id => this.reindexDocument(id),
     (id, error) => this.ctx.logger.warn(`knowledge: scheduled directory sync ${id} failed: ${error instanceof Error ? error.message : String(error)}`),
   )
+  /** Chunk ids a model explicitly dropped from its retrieval context, per agent. */
+  private readonly omittedChunks = new Map<string, Set<string>>()
+
   private readonly searchEngine = new KnowledgeSearch(
     () => this.requireStore(),
     baseId => this.getConfigFor(baseId),
@@ -1168,6 +1171,23 @@ export class KnowledgeService extends Service {
     }
     await store.putBase(next)
     return next
+  }
+
+  /** Record chunks the model marked irrelevant; future searches skip them. */
+  omitChunks(agentId: string | undefined, chunkIds: readonly string[]): number {
+    const key = agentId ?? 'anonymous'
+    const set = this.omittedChunks.get(key) ?? new Set<string>()
+    let added = 0
+    for (const id of chunkIds) {
+      if (typeof id === 'string' && id.length > 0 && !set.has(id)) { set.add(id); added += 1 }
+    }
+    this.omittedChunks.set(key, set)
+    return added
+  }
+
+  /** Chunk ids already dropped for this agent. */
+  omittedFor(agentId: string | undefined): ReadonlySet<string> {
+    return this.omittedChunks.get(agentId ?? 'anonymous') ?? new Set<string>()
   }
 
   listBases(baseIds?: readonly string[]): BaseSummary[] {
