@@ -62,8 +62,10 @@ remove it for a deliberate npm release.
 - Real OvisOCR3 pipeline: scanned PDF → Markdown with page anchors, 34.6 s
   first-document latency (model startup), warm worker after.
 - OCR: mupdf render + tesseract.js smoke test on a rendered page.
+- Automated AD end-to-end (`scripts/ad-e2e.mjs`): sign-in, group resolution,
+  allowed/denied searches, shared-base toggle — all pass against the lab.
 - ACL strategy benchmark (`scripts/benchmark-acl.mjs`): prefilter vs
-  postfilter, identical results, postfilter ~42% lower p50 at 60% visibility
+  postfilter, identical results, postfilter ~45% lower p50 at 60% visibility
   (see `docs/benchmarks.md`).
 
 ## Not verified here

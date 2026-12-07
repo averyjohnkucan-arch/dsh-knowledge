@@ -68,9 +68,9 @@ checks; without them the base is readable by anyone who can reach the reader.
 
 ## ACL modes
 
-`aclMode: prefilter` (default) checks the whole candidate pool before ranking;
-`aclMode: postfilter` ranks first and checks only until enough visible hits are
-collected. See [docs/benchmarks.md](docs/benchmarks.md).
+`aclMode: postfilter` (default) ranks first and checks only until enough
+visible hits are collected; `aclMode: prefilter` checks the whole candidate pool
+before ranking. See [docs/benchmarks.md](docs/benchmarks.md). See [docs/benchmarks.md](docs/benchmarks.md).
 
 ## Limitations (v2.0)
 

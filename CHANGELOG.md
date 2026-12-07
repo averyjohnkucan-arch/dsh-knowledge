@@ -30,8 +30,10 @@ Ground-up rebuild of the knowledge plugin on the upstream baseline.
 - **Retrieval** — FTS5 BM25 + vector cosine fused by weighted RRF, optional
   remote reranker, token/threshold controls, exact citation links.
 - **ACL strategies** — prefilter and postfilter permission checks, selectable
-  per search; benchmarked with identical results (postfilter ~42% lower p50
-  when most documents are visible).
+  per search (default postfilter); benchmarked with identical results
+  (postfilter ~45% lower p50 when most documents are visible).
+- **Performance** — per-search chunk→document cache; fewer repeated SQLite
+  lookups during access filtering.
 - **Panel** — bases, documents, import, sync, search, source viewer with
   verified highlight and pulse, sign-in, settings.
 - **Tools** — `knowledge_search`, `knowledge_read_document`,

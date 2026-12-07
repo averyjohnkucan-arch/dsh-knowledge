@@ -76,7 +76,12 @@ export class Retriever {
     // Access control runs in one of two orders (see SearchOptions.aclMode).
     const aclStarted = Date.now()
     const aclMode = options.aclMode ?? 'prefilter'
-    const docOf = (chunkId: string): string | undefined => this.store.getChunk(chunkId)?.documentId
+    const chunkCache = new Map<string, ReturnType<Store['getChunk']>>()
+    const chunkOf = (chunkId: string): ReturnType<Store['getChunk']> => {
+      if (!chunkCache.has(chunkId)) chunkCache.set(chunkId, this.store.getChunk(chunkId))
+      return chunkCache.get(chunkId)
+    }
+    const docOf = (chunkId: string): string | undefined => chunkOf(chunkId)?.documentId
     const uniqueDocs = (candidates: readonly { chunkId: string }[]): string[] =>
       [...new Set(candidates.map(candidate => docOf(candidate.chunkId)).filter((id): id is string => !!id))]
     let checked = 0
@@ -127,12 +132,12 @@ export class Retriever {
     // Final access re-check after ranking/reranking.
     if (access && ordered.length) {
       const docs = ordered
-        .map(candidate => this.store.getChunk(candidate.chunkId)?.documentId)
+        .map(candidate => chunkOf(candidate.chunkId)?.documentId)
         .filter((id): id is string => !!id)
       if (docs.length) {
         const finalAllowed = await access([...new Set(docs)])
         ordered = ordered.filter(candidate => {
-          const chunk = this.store.getChunk(candidate.chunkId)
+          const chunk = chunkOf(candidate.chunkId)
           return chunk !== undefined && finalAllowed.has(chunk.documentId)
         })
       }
@@ -140,7 +145,7 @@ export class Retriever {
 
     const hits: SearchHit[] = []
     for (const candidate of ordered) {
-      const chunk = this.store.getChunk(candidate.chunkId)
+      const chunk = chunkOf(candidate.chunkId)
       if (!chunk) continue
       const vectorScore = candidate.vectorScore ?? null
       if (config.similarityThreshold > 0 && vectorScore !== null && vectorScore < config.similarityThreshold && candidate.lexicalScore === null) {

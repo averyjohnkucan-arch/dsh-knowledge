@@ -74,7 +74,7 @@ export const DEFAULT_CONFIG: Config = {
   chunkOverlap: 100,
   topK: 4,
   searchMode: 'auto',
-  aclMode: 'prefilter',
+  aclMode: 'postfilter',
   similarityThreshold: 0,
   rrfVectorWeight: 1,
   keepInternalMarkdown: true,
