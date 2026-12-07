@@ -18,6 +18,8 @@ export interface Config {
   embeddingModel: string
   embeddingApiKey: string
   rerankModel: string
+  /** Cap on candidates sent to the cross-encoder; 0 = all. */
+  rerankCandidates?: number
   rerankBaseUrl: string
   rerankApiKey: string
   /** Total local rerank budget, including queue wait (10–300 seconds). */
@@ -144,6 +146,7 @@ export const Config: Schema<Config> = Schema.object({
   embeddingModel: Schema.string().default('onnx-community/Qwen3-Embedding-0.6B-ONNX'),
   embeddingApiKey: Schema.string().default(''),
   rerankModel: Schema.string().default('local:Xenova/bge-reranker-base'),
+  rerankCandidates: Schema.number().default(12),
   rerankBaseUrl: Schema.string().default(''),
   rerankApiKey: Schema.string().default(''),
   localRerankTimeoutMs: Schema.number().default(60000),
@@ -218,6 +221,7 @@ export function resolveConfig(config: Config, overrides: ConfigOverrides): Knowl
     embeddingModel: overrides.embeddingModel ?? config.embeddingModel,
     embeddingApiKey: apiKey,
     rerankModel: overrides.rerankModel ?? config.rerankModel,
+    rerankCandidates: overrides.rerankCandidates ?? config.rerankCandidates,
     rerankBaseUrl: overrides.rerankBaseUrl ?? config.rerankBaseUrl,
     rerankApiKey,
     localRerankTimeoutMs: clampInt(overrides.localRerankTimeoutMs ?? config.localRerankTimeoutMs, 10_000, 300_000, 60_000),
@@ -284,6 +288,7 @@ export function resolveConfigFor(config: Config, overrides: ConfigOverrides, bas
     embeddingModel: baseConfig.embeddingModel ?? resolved.embeddingModel,
     embeddingApiKey: baseConfig.embeddingApiKey ?? resolved.embeddingApiKey,
     rerankModel: baseConfig.rerankModel ?? resolved.rerankModel,
+    rerankCandidates: baseConfig.rerankCandidates ?? resolved.rerankCandidates,
     rerankBaseUrl: baseConfig.rerankBaseUrl ?? resolved.rerankBaseUrl,
     rerankApiKey: baseConfig.rerankApiKey ?? resolved.rerankApiKey,
     localRerankTimeoutMs: clampInt(baseConfig.localRerankTimeoutMs ?? resolved.localRerankTimeoutMs, 10_000, 300_000, 60_000),

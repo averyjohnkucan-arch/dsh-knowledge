@@ -149,6 +149,7 @@ export interface BaseConfig {
   readonly embeddingModel?: string
   readonly embeddingApiKey?: string
   readonly rerankModel?: string
+  readonly rerankCandidates?: number
   readonly rerankBaseUrl?: string
   readonly rerankApiKey?: string
   /** Total local rerank budget, including queue wait (10–300 seconds). */
@@ -444,6 +445,8 @@ export interface KnowledgeConfig {
   readonly embeddingApiKey: string
   /** Optional rerank model (empty = disabled), Cherry Studio style. */
   readonly rerankModel: string
+  /** Cap on candidates sent to the reranker; 0/undefined = all. */
+  readonly rerankCandidates?: number
   readonly rerankBaseUrl: string
   readonly rerankApiKey: string
   /** Total local rerank budget, including queue wait (10–300 seconds). */

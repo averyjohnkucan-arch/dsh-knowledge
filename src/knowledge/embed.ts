@@ -480,6 +480,84 @@ function postToWorker(message: unknown): void {
   }
 }
 
+// Interactive queries get their own worker so document-indexing batches can
+// never queue ahead of a search's embedding request.
+let queryWorker: ChildProcess | null = null
+let queryWorkerModel: string | null = null
+const queryPending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>()
+let querySeq = 0
+
+function ensureQueryWorker(): ChildProcess {
+  if (queryWorker !== null) return queryWorker
+  const child = fork(localWorkerPath(), [], {
+    stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+    execArgv: process.execArgv.filter(arg => !arg.startsWith('--input-type') && !arg.startsWith('--inspect')),
+  })
+  child.unref()
+  child.on('message', (message: unknown): void => {
+    if (queryWorker !== child || typeof message !== 'object' || message === null) return
+    const record = message as { id?: number; operation?: string }
+    if (record.operation === 'progress' || typeof record.id !== 'number') return
+    const pending = queryPending.get(record.id)
+    if (pending === undefined) return
+    queryPending.delete(record.id)
+    const failure = (message as { error?: { message?: string }; ok?: boolean }).error
+    if ((message as { ok?: boolean }).ok === false || failure !== undefined) {
+      pending.reject(new Error(failure?.message ?? 'query embedding failed'))
+    } else {
+      pending.resolve((message as { result?: unknown }).result)
+    }
+  })
+  const fail = (): void => {
+    for (const entry of queryPending.values()) entry.reject(new Error('query embedding process exited'))
+    queryPending.clear()
+    queryWorker = null
+    queryWorkerModel = null
+  }
+  child.on('exit', fail)
+  child.on('error', fail)
+  queryWorker = child
+  return child
+}
+
+function callQueryWorker(operation: 'load' | 'embed', payload: { modelId: string; texts?: string[]; cacheDir?: string; pooling?: Pooling }): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const child = ensureQueryWorker()
+    const id = ++querySeq
+    queryPending.set(id, { resolve, reject })
+    const timer = setTimeout(() => {
+      queryPending.delete(id)
+      child.kill('SIGKILL')
+      reject(new Error('query embedding timed out'))
+    }, 180_000)
+    timer.unref()
+    const settle = (fn: (value: unknown) => void, value: unknown): void => { clearTimeout(timer); fn(value) }
+    queryPending.set(id, {
+      resolve: value => settle(resolve, value),
+      reject: error => settle(reject, error),
+    })
+    child.send({
+      protocolVersion: LOCAL_EMBED_PROTOCOL_VERSION,
+      id,
+      operation,
+      modelId: payload.modelId,
+      cacheDir: payload.cacheDir ?? localModelCacheDir(),
+      hfEndpoint: hfEndpointOverride ?? process.env.HF_ENDPOINT,
+      texts: payload.texts,
+      pooling: payload.pooling,
+    })
+  })
+}
+
+/** Embed a search query on a dedicated worker (never queued behind indexing). */
+export async function embedQueryTexts(modelId: string, texts: readonly string[]): Promise<number[][]> {
+  if (queryWorkerModel !== modelId) {
+    await callQueryWorker('load', { modelId })
+    queryWorkerModel = modelId
+  }
+  return await callQueryWorker('embed', { modelId, texts: [...texts], pooling: poolingFor(modelId) }) as number[][]
+}
+
 function callWorker(
   operation: LocalEmbedOperation,
   payload: { modelId: string; texts?: string[]; pooling?: Pooling; cacheDir?: string },

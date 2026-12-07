@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.4
+
+- **Hybrid search ≈1 s**: queries embed on a dedicated worker (never queued behind indexing) and reranking is capped by `rerankCandidates` (default 12).
+- Measured: 1.3–1.5 s warm on the 443-doc corpus even under indexing load; 0.13 s on a small base; ~3.5 s cold.
+- Performance docs updated with the latency budget.
+
 ## 0.7.3
 
 - **Performance notes** (`docs/performance.md`): measured OCR, embedding, ACL and upload limits; guidance for local-vs-remote embeddings.

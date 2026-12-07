@@ -33,7 +33,9 @@ export class SearchReranker {
     signal?: AbortSignal,
   ): Promise<{ hits: SearchHit[]; reranked: boolean; rerank?: RerankStatus }> {
     throwIfAborted(signal)
-    const original = [...input]
+    const cap = config.rerankCandidates ?? 0
+    const limit = cap > 0 ? Math.max(topK, cap) : input.length
+    const original = input.slice(0, limit)
     const rerankModel = allowRerank ? config.rerankModel.trim() : ''
     if (rerankModel === '') return { hits: original, reranked: false }
     if (original.length <= 1) {

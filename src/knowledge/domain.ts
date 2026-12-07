@@ -40,6 +40,7 @@ export const baseConfigSchema = z.object({
   embeddingModel: z.string().optional(),
   embeddingApiKey: z.string().optional(),
   rerankModel: z.string().optional(),
+  rerankCandidates: z.number().int().min(0).optional(),
   rerankBaseUrl: z.string().optional(),
   rerankApiKey: z.string().optional(),
   localRerankTimeoutMs: z.number().int().gte(10_000).lte(300_000).optional(),
@@ -231,6 +232,7 @@ export interface ConfigOverrides {
   embeddingModel?: string
   embeddingApiKey?: string
   rerankModel?: string
+  rerankCandidates?: number
   rerankBaseUrl?: string
   rerankApiKey?: string
   localRerankTimeoutMs?: number
