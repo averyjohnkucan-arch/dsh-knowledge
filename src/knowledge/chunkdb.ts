@@ -272,6 +272,15 @@ export function validateDocumentGeneration(doc: KnowledgeDocument, chunks: reado
   }
 }
 
+/** One UTC day of metered search usage (admin timeseries). */
+export interface UsageTimeseriesPoint {
+  /** UTC calendar day, `YYYY-MM-DD`. */
+  date: string
+  searches: number
+  tokens: number
+  totalMs: number
+}
+
 /** The chunk store: bounded SQL reads, single-transaction writes. */
 export class ChunkDatabase implements RetrievalLane {
   private readonly db: DatabaseSync
@@ -464,6 +473,30 @@ export class ChunkDatabase implements RetrievalLane {
   usageSummary(): Array<{ userId: string; kind: string; count: number; tokens: number; totalMs: number; lastAt: number }> {
     return this.db.prepare(`SELECT user_id AS userId, kind, COUNT(*) AS count, SUM(tokens) AS tokens,
       SUM(ms) AS totalMs, MAX(at) AS lastAt FROM usage_event GROUP BY user_id, kind ORDER BY lastAt DESC`).all() as Array<{ userId: string; kind: string; count: number; tokens: number; totalMs: number; lastAt: number }>
+  }
+
+  /**
+   * Daily search totals for the last `days` UTC calendar days (admin only).
+   * Buckets are zero-filled so a chart never skips a day with no traffic; the
+   * cutoff is the start of the oldest included UTC day, not a rolling 24h
+   * window. Only `search` events count (the metered kind used by the overview).
+   */
+  usageTimeseries(days = 30): UsageTimeseriesPoint[] {
+    const span = Math.max(1, Math.min(366, Math.trunc(days)))
+    const dayMs = 24 * 60 * 60 * 1000
+    const todayStart = Math.floor(Date.now() / dayMs) * dayMs
+    const start = todayStart - (span - 1) * dayMs
+    const rows = this.db.prepare(`SELECT date(at / 1000, 'unixepoch') AS date,
+      COUNT(*) AS searches, COALESCE(SUM(tokens), 0) AS tokens, COALESCE(SUM(ms), 0) AS totalMs
+      FROM usage_event WHERE kind = 'search' AND at >= ?
+      GROUP BY date(at / 1000, 'unixepoch') ORDER BY date ASC`).all(start) as unknown as UsageTimeseriesPoint[]
+    const byDate = new Map(rows.map(row => [row.date, row]))
+    const buckets: UsageTimeseriesPoint[] = []
+    for (let index = 0; index < span; index += 1) {
+      const date = new Date(start + index * dayMs).toISOString().slice(0, 10)
+      buckets.push(byDate.get(date) ?? { date, searches: 0, tokens: 0, totalMs: 0 })
+    }
+    return buckets
   }
 
   private readMeta(key: string): string | undefined {

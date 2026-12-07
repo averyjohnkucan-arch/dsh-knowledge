@@ -8,7 +8,7 @@
 
 import { useEffect, useMemo, useState } from 'react'
 import { KnowledgeApi } from './api.js'
-import type { BaseConfig, BaseSummary, EmbeddingProvider, KnowledgeConfig, LocalModelStatus, ModelSuggestions, SearchMode } from './api.js'
+import type { BaseConfig, BaseSummary, EmbeddingProvider, KnowledgeConfig, LocalModelStatus, ModelSuggestions, SearchMode, UsageOverview, UsageOverviewUser, UsageTimeseriesPoint } from './api.js'
 import { accentSoft, C, style } from './theme.js'
 import { IconRefresh } from './icons.js'
 import { ModelRuntimeStatus } from './ModelRuntimeStatus.js'
@@ -73,6 +73,11 @@ export function RagConfigPanel(props: PanelProps): JSX.Element {
   const [processorChecking, setProcessorChecking] = useState(false)
   const [processorCheckResult, setProcessorCheckResult] = useState<string | null>(null)
   const [processorCheckError, setProcessorCheckError] = useState(false)
+  // Admin usage dashboard. Loaded only for managers (the host route requires
+  // `settings`), so ordinary readers never call the admin endpoint.
+  const [usageOverview, setUsageOverview] = useState<UsageOverview | null>(null)
+  const [usageSeries, setUsageSeries] = useState<UsageTimeseriesPoint[]>([])
+  const [usageState, setUsageState] = useState<'loading' | 'ready' | 'error'>('loading')
 
   useEffect(() => {
     let cancelled = false
@@ -144,6 +149,28 @@ export function RagConfigPanel(props: PanelProps): JSX.Element {
     })
     return () => { cancelled = true }
   }, [api, values.imageCaptionBaseUrl])
+
+  useEffect(() => {
+    if (!canManageShared) return
+    // Older/partial embedders may not expose the admin usage surface yet.
+    if (typeof api.usage !== 'function' || typeof api.usageTimeseries !== 'function') {
+      setUsageState('error')
+      return
+    }
+    let cancelled = false
+    setUsageState('loading')
+    void Promise.all([api.usage(), api.usageTimeseries(30)])
+      .then(([overview, series]) => {
+        if (cancelled) return
+        setUsageOverview(overview)
+        setUsageSeries(series)
+        setUsageState('ready')
+      })
+      .catch(() => {
+        if (!cancelled) setUsageState('error')
+      })
+    return () => { cancelled = true }
+  }, [api, canManageShared])
 
   const listId = (kind: 'embedding' | 'local' | 'rerank'): string => `kb-${kind}-models-${scope === 'base' ? base.id : 'global'}`
 
@@ -773,6 +800,15 @@ export function RagConfigPanel(props: PanelProps): JSX.Element {
           </Section>
         </section>
 
+        {/* 用量（管理员） */}
+        {canManageShared && (
+          <Section title={t('usage')} hint={t('usageHint')}>
+            {usageState === 'loading' && <div style={style.empty}>{t('usageLoading')}</div>}
+            {usageState === 'error' && <div style={style.error}>{t('usageLoadFailed')}</div>}
+            {usageState === 'ready' && usageOverview !== null && usageBody(usageOverview, usageSeries, t)}
+          </Section>
+        )}
+
         {/* 高级设置 */}
         <div style={{ borderTop: `1px solid ${C.border}`, paddingTop: 8 }}>
           <button style={style.accordionHeader} onClick={() => setAdvancedOpen(v => !v)}>
@@ -1030,5 +1066,258 @@ function Slider(props: {
         <span>{props.maxLabel}</span>
       </div>
     </div>
+  )
+}
+
+// ── Admin usage dashboard ────────────────────────────────────────────────────
+// Hand-rolled SVG/CSS charts: no chart dependency, and the panel keeps the
+// same theme tokens/rounded-card vocabulary as the settings sections above.
+
+const USAGE_COLORS = ['#3b6ef6', '#8b5cf6', '#ec4899', '#f59e0b', '#10b981', '#06b6d4', '#ef4444', '#6366f1'] as const
+const USAGE_TOKEN_COLOR = '#8b5cf6'
+const USAGE_OTHER_COLOR = '#94a3b8'
+
+const usageChartCard: React.CSSProperties = {
+  border: `1px solid ${C.border}`, borderRadius: 10, background: C.surface2, padding: 12, minWidth: 0,
+}
+const usageChartTitle: React.CSSProperties = { fontSize: 12, fontWeight: 600, marginBottom: 10, lineHeight: 1.4 }
+const usageTableHead: React.CSSProperties = {
+  padding: '6px 8px', borderBottom: `1px solid ${C.border}`, color: C.muted, fontWeight: 600,
+  textAlign: 'left', whiteSpace: 'nowrap',
+}
+const usageTableHeadRight: React.CSSProperties = { ...usageTableHead, textAlign: 'right' }
+const usageTableCell: React.CSSProperties = {
+  padding: '7px 8px', borderBottom: `1px solid ${C.border}`, verticalAlign: 'middle', maxWidth: 200,
+}
+const usageTableCellRight: React.CSSProperties = {
+  ...usageTableCell, textAlign: 'right', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap',
+}
+const usageChartEmpty: React.CSSProperties = { fontSize: 12, color: C.muted, padding: '12px 0' }
+
+function formatUsageCount(value: number): string {
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`
+  if (value >= 1_000) return `${(value / 1_000).toFixed(1)}k`
+  return String(value)
+}
+
+/** GB with enough precision to distinguish small private libraries. */
+function formatStorageGb(bytes: number): string {
+  const gb = Math.max(0, bytes) / (1024 ** 3)
+  if (gb >= 100) return gb.toFixed(0)
+  if (gb >= 1) return gb.toFixed(2)
+  if (gb >= 0.01) return gb.toFixed(3)
+  return gb === 0 ? '0' : '<0.001'
+}
+
+function usagePercent(value: number, total: number): string {
+  if (total <= 0) return '0%'
+  const percent = (value / total) * 100
+  return percent > 0 && percent < 0.1 ? '<0.1%' : `${percent.toFixed(1)}%`
+}
+
+/** Pie wedge path from `start` to `end` radians (0 = 3 o'clock). */
+function usageWedge(cx: number, cy: number, radius: number, start: number, end: number): string {
+  const x1 = cx + radius * Math.cos(start)
+  const y1 = cy + radius * Math.sin(start)
+  const x2 = cx + radius * Math.cos(end)
+  const y2 = cy + radius * Math.sin(end)
+  const large = end - start > Math.PI ? 1 : 0
+  return `M ${cx} ${cy} L ${x1.toFixed(2)} ${y1.toFixed(2)} A ${radius} ${radius} 0 ${large} 1 ${x2.toFixed(2)} ${y2.toFixed(2)} Z`
+}
+
+function usagePie(users: UsageOverviewUser[], t: Translate): JSX.Element {
+  const entries = users.filter(user => user.storageBytes > 0).sort((a, b) => b.storageBytes - a.storageBytes)
+  if (entries.length === 0) return <div style={usageChartEmpty}>{t('usageNoStorage')}</div>
+  const total = entries.reduce((sum, user) => sum + user.storageBytes, 0)
+  const top = entries.slice(0, 7)
+  const other = entries.slice(7).reduce((sum, user) => sum + user.storageBytes, 0)
+  const slices: Array<{ label: string; value: number; color: string }> = top.map((user, index) => ({
+    label: user.userId,
+    value: user.storageBytes,
+    color: USAGE_COLORS[index % USAGE_COLORS.length],
+  }))
+  if (other > 0) slices.push({ label: t('usageOther'), value: other, color: USAGE_OTHER_COLOR })
+  let angle = -Math.PI / 2
+  const wedges = slices.map(slice => {
+    const start = angle
+    angle += (slice.value / total) * Math.PI * 2
+    return { ...slice, path: usageWedge(64, 64, 54, start, angle) }
+  })
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
+      <svg width={128} height={128} viewBox="0 0 128 128" role="img" aria-label={t('usageStorageShare')}>
+        {wedges.length === 1
+          ? <circle cx={64} cy={64} r={54} fill={wedges[0].color} />
+          : wedges.map(wedge => <path key={wedge.label} d={wedge.path} fill={wedge.color} stroke={C.surface2} strokeWidth={1} />)}
+      </svg>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 5, flex: '1 1 150px', minWidth: 120 }}>
+        {slices.map(slice => (
+          <div key={slice.label} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, minWidth: 0 }}>
+            <span style={{ width: 8, height: 8, borderRadius: 2, background: slice.color, flexShrink: 0 }} />
+            <span title={slice.label} style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{slice.label}</span>
+            <span style={{ color: C.muted, fontVariantNumeric: 'tabular-nums' }}>{usagePercent(slice.value, total)}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+function usageBarRow(color: string, value: number, max: number): JSX.Element {
+  const width = value <= 0 ? 0 : Math.max(2, Math.min(100, (value / max) * 100))
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+      <div style={{ flex: 1, height: 6, borderRadius: 999, background: C.surface, overflow: 'hidden' }}>
+        <div style={{ width: `${width}%`, height: '100%', borderRadius: 999, background: color }} />
+      </div>
+      <span style={{ minWidth: 40, textAlign: 'right', fontSize: 10.5, color: C.muted, fontVariantNumeric: 'tabular-nums' }}>{formatUsageCount(value)}</span>
+    </div>
+  )
+}
+
+function usageBars(users: UsageOverviewUser[], t: Translate): JSX.Element {
+  // Two metrics share the card but are normalised independently: tokens are
+  // routinely orders of magnitude larger than search counts, so one shared
+  // scale would erase every search bar.
+  const top = [...users].sort((a, b) => b.searches - a.searches || b.tokens - a.tokens).slice(0, 8)
+  if (top.length === 0) return <div style={usageChartEmpty}>{t('usageEmpty')}</div>
+  const maxSearches = Math.max(1, ...top.map(user => user.searches))
+  const maxTokens = Math.max(1, ...top.map(user => user.tokens))
+  return (
+    <div>
+      <div style={{ display: 'flex', gap: 14, marginBottom: 8, fontSize: 10.5, color: C.muted }}>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+          <span style={{ width: 8, height: 8, borderRadius: 2, background: C.accent }} />{t('usageSearches')}
+        </span>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+          <span style={{ width: 8, height: 8, borderRadius: 2, background: USAGE_TOKEN_COLOR }} />{t('usageTokens')}
+        </span>
+      </div>
+      {top.map(user => (
+        <div key={user.userId} style={{ display: 'grid', gridTemplateColumns: 'minmax(56px, 96px) minmax(0, 1fr)', gap: 8, alignItems: 'center', marginBottom: 7 }}>
+          <span title={user.userId} style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 11 }}>{user.userId}</span>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+            {usageBarRow(C.accent, user.searches, maxSearches)}
+            {usageBarRow(USAGE_TOKEN_COLOR, user.tokens, maxTokens)}
+          </div>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+function usageSparkline(series: UsageTimeseriesPoint[], t: Translate): JSX.Element {
+  const values = series.map(point => point.searches)
+  const peak = values.reduce((max, value) => Math.max(max, value), 0)
+  if (values.length === 0 || peak === 0) return <div style={usageChartEmpty}>{t('usageNoSearches')}</div>
+  const width = 320
+  const height = 64
+  const padX = 6
+  const padY = 6
+  const points = values.map((value, index) => {
+    const x = values.length === 1 ? width / 2 : padX + (index / (values.length - 1)) * (width - padX * 2)
+    const y = height - padY - (value / Math.max(1, peak)) * (height - padY * 2)
+    return `${x.toFixed(2)},${y.toFixed(2)}`
+  })
+  const baseline = (height - padY).toFixed(2)
+  const area = `M ${points[0].split(',')[0]} ${baseline} L ${points.join(' L ')} L ${points[points.length - 1].split(',')[0]} ${baseline} Z`
+  return (
+    <div>
+      <svg
+        viewBox={`0 0 ${width} ${height}`}
+        preserveAspectRatio="none"
+        role="img"
+        aria-label={t('usageDailySearches')}
+        style={{ display: 'block', width: '100%', height: 64 }}
+      >
+        <path d={area} fill={accentSoft} />
+        <polyline
+          points={points.join(' ')}
+          fill="none"
+          stroke={C.accent}
+          strokeWidth={1.5}
+          strokeLinejoin="round"
+          vectorEffect="non-scaling-stroke"
+        />
+      </svg>
+      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 10, color: C.muted, marginTop: 2 }}>
+        <span>{series[0].date}</span>
+        <span>{`${t('usageSearches')} · max ${peak}`}</span>
+        <span>{series[series.length - 1].date}</span>
+      </div>
+    </div>
+  )
+}
+
+/** Totals, per-user table and the three charts. A plain function (not a
+ *  component) so it stays a pure projection of the two admin responses. */
+function usageBody(overview: UsageOverview, series: UsageTimeseriesPoint[], t: Translate): JSX.Element {
+  if (overview.users.length === 0) return <div style={style.empty}>{t('usageEmpty')}</div>
+  const avgMs = overview.totals.searches === 0 ? 0 : Math.round(overview.totals.totalMs / overview.totals.searches)
+  const stats: Array<{ label: string; value: string }> = [
+    { label: t('usageUsers'), value: String(overview.totals.users) },
+    { label: t('usageSearches'), value: formatUsageCount(overview.totals.searches) },
+    { label: t('usageTokens'), value: formatUsageCount(overview.totals.tokens) },
+    { label: t('usageStorageGb'), value: formatStorageGb(overview.totals.storageBytes) },
+    { label: t('usageAvgLatency'), value: `${avgMs} ms` },
+  ]
+  return (
+    <>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(96px, 1fr))', gap: 8, marginBottom: 14 }}>
+        {stats.map(stat => (
+          <div key={stat.label} style={{ background: C.surface2, borderRadius: 10, padding: '8px 10px', minWidth: 0 }}>
+            <div style={{ fontSize: 10.5, color: C.muted, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{stat.label}</div>
+            <div style={{ fontSize: 17, fontWeight: 700, marginTop: 2, fontVariantNumeric: 'tabular-nums' }}>{stat.value}</div>
+          </div>
+        ))}
+      </div>
+
+      <div style={{ overflowX: 'auto', marginBottom: 14 }}>
+        <table style={{ width: '100%', minWidth: 560, borderCollapse: 'collapse', fontSize: 12 }}>
+          <thead>
+            <tr>
+              <th scope="col" style={usageTableHead}>{t('usageUser')}</th>
+              <th scope="col" style={usageTableHeadRight}>{t('usageStorageGb')}</th>
+              <th scope="col" style={usageTableHeadRight}>{t('usageSearches')}</th>
+              <th scope="col" style={usageTableHeadRight}>{t('usageTokens')}</th>
+              <th scope="col" style={usageTableHeadRight}>{t('usageAvgLatency')}</th>
+              <th scope="col" style={usageTableHeadRight}>{t('usageLastSeen')}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {overview.users.map(user => (
+              <tr key={user.userId}>
+                <td style={usageTableCell}>
+                  <span title={user.userId} style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 600 }}>
+                    {user.userId}
+                  </span>
+                </td>
+                <td style={usageTableCellRight}>{formatStorageGb(user.storageBytes)}</td>
+                <td style={usageTableCellRight}>{user.searches.toLocaleString()}</td>
+                <td style={usageTableCellRight}>{user.tokens.toLocaleString()}</td>
+                <td style={usageTableCellRight}>{user.avgMs} ms</td>
+                <td style={usageTableCellRight}>{user.lastAt > 0 ? new Date(user.lastAt).toLocaleDateString() : '—'}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 12 }}>
+        <div style={usageChartCard}>
+          <div style={usageChartTitle}>{t('usageStorageShare')}</div>
+          {usagePie(overview.users, t)}
+        </div>
+        <div style={usageChartCard}>
+          <div style={usageChartTitle}>{t('usageActivityByUser')}</div>
+          {usageBars(overview.users, t)}
+        </div>
+      </div>
+
+      <div style={{ ...usageChartCard, marginTop: 12 }}>
+        <div style={usageChartTitle}>{t('usageDailySearches')}</div>
+        {usageSparkline(series, t)}
+      </div>
+    </>
   )
 }

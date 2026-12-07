@@ -119,6 +119,9 @@ export type KnowledgeKey =
   | 'searchModeHint'
   | 'threshold'
   | 'settings'
+  | 'usage' | 'usageHint' | 'usageUsers' | 'usageSearches' | 'usageTokens' | 'usageStorageGb' | 'usageAvgLatency'
+  | 'usageUser' | 'usageLastSeen' | 'usageStorageShare' | 'usageActivityByUser' | 'usageDailySearches'
+  | 'usageEmpty' | 'usageLoading' | 'usageLoadFailed' | 'usageNoSearches' | 'usageNoStorage' | 'usageOther'
   | 'advancedSettings'
   | 'embeddingProvider'
   | 'providerOpenAI'
@@ -568,6 +571,11 @@ export const zh: Record<KnowledgeKey, string> = {
   searchModeHint: '自动会按索引和嵌入配置选择可用通道；向量需要嵌入模型和向量索引；关键词只走 BM25。',
   threshold: '相似度阈值',
   settings: '设置',
+  usage: '用量', usageHint: '按用户汇总的搜索计量与存储估算（仅管理员可见）。',
+  usageUsers: '用户', usageSearches: '搜索次数', usageTokens: '令牌数', usageStorageGb: '存储 (GB)', usageAvgLatency: '平均延迟',
+  usageUser: '用户', usageLastSeen: '最近活跃', usageStorageShare: '存储占用', usageActivityByUser: '按用户搜索 / 令牌',
+  usageDailySearches: '每日搜索（近 30 天）', usageEmpty: '暂无用量记录。', usageLoading: '正在加载用量…',
+  usageLoadFailed: '用量数据加载失败。', usageNoSearches: '此时段没有搜索记录。', usageNoStorage: '暂无存储记录。', usageOther: '其他',
   advancedSettings: '高级设置',
   embeddingProvider: '嵌入模型',
   providerOpenAI: 'OpenAI 兼容接口',
@@ -1024,6 +1032,11 @@ export const en: Record<KnowledgeKey, string> = {
   searchModeHint: 'Auto picks the lanes available for this index; Vector needs an embedding model and a vector index; Lexical uses BM25 only.',
   threshold: 'Similarity Threshold',
   settings: 'Settings',
+  usage: 'Usage', usageHint: 'Search metering and estimated storage per user. Visible to administrators only.',
+  usageUsers: 'Users', usageSearches: 'Searches', usageTokens: 'Tokens', usageStorageGb: 'Storage (GB)', usageAvgLatency: 'Avg latency',
+  usageUser: 'User', usageLastSeen: 'Last seen', usageStorageShare: 'Storage share', usageActivityByUser: 'Searches / tokens by user',
+  usageDailySearches: 'Daily searches (last 30 days)', usageEmpty: 'No usage recorded yet.', usageLoading: 'Loading usage…',
+  usageLoadFailed: 'Usage data could not be loaded.', usageNoSearches: 'No searches recorded in this period.', usageNoStorage: 'No storage recorded yet.', usageOther: 'Other',
   advancedSettings: 'Advanced Settings',
   embeddingProvider: 'Embedding Model',
   providerOpenAI: 'OpenAI-compatible',

@@ -16,7 +16,7 @@ import { knowledgeDomainSpec, TABLES } from './domain.js'
 import type { ConfigOverrides } from './domain.js'
 import { isMetadataWriteFailure, MetadataWriter } from './metadata-write.js'
 import { ChunkDatabase, hashEmbeddingText, legacyChunkFilePath, migrateLegacyChunkFile, resolveChunkStorePath, searchTextOf, validateDocumentGeneration } from './chunkdb.js'
-import type { RetrievalLane, StagedDocumentGeneration } from './chunkdb.js'
+import type { RetrievalLane, StagedDocumentGeneration, UsageTimeseriesPoint } from './chunkdb.js'
 import type {
   KnowledgeBase,
   KnowledgeChunk,
@@ -192,6 +192,7 @@ export interface Store {
   chunkCountsByDoc(baseIds: readonly string[]): Map<string, number>
   recordUsage(userId: string, kind: string, tokens: number, ms: number): void
   usageSummary(): Array<{ userId: string; kind: string; count: number; tokens: number; totalMs: number; lastAt: number }>
+  usageTimeseries(days: number): UsageTimeseriesPoint[]
   /** Per-doc chunk presence + embedding coverage in one pass (document lists). */
   docChunkStatus(baseId: string): { withChunks: Set<string>; missingEmbedding: Set<string> }
   /**
@@ -561,6 +562,10 @@ class DomainStore implements Store {
 
   usageSummary(): Array<{ userId: string; kind: string; count: number; tokens: number; totalMs: number; lastAt: number }> {
     return this.chunkDb.usageSummary()
+  }
+
+  usageTimeseries(days: number): UsageTimeseriesPoint[] {
+    return this.chunkDb.usageTimeseries(days)
   }
 
   chunkCountsByDoc(baseIds: readonly string[]): Map<string, number> {
@@ -963,6 +968,11 @@ class MemoryStore implements Store {
   }
 
   usageSummary(): Array<{ userId: string; kind: string; count: number; tokens: number; totalMs: number; lastAt: number }> {
+    return []
+  }
+
+  usageTimeseries(_days: number): UsageTimeseriesPoint[] {
+    // Memory stores do not persist usage.
     return []
   }
 

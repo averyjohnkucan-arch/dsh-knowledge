@@ -453,6 +453,44 @@ export interface BaseStats {
   staleChunkCount?: number
 }
 
+/** One principal's metered searches and estimated storage (admin dashboard). */
+export interface UsageOverviewUser {
+  userId: string
+  searches: number
+  tokens: number
+  totalMs: number
+  avgMs: number
+  lastAt: number
+  storageBytes: number
+  bases: number
+  documents: number
+  chunks: number
+}
+
+export interface UsageOverviewTotals {
+  users: number
+  searches: number
+  tokens: number
+  totalMs: number
+  storageBytes: number
+  bases: number
+  documents: number
+  chunks: number
+}
+
+export interface UsageOverview {
+  users: UsageOverviewUser[]
+  totals: UsageOverviewTotals
+}
+
+/** One UTC day of search metering from `/usage/timeseries`. */
+export interface UsageTimeseriesPoint {
+  date: string
+  searches: number
+  tokens: number
+  totalMs: number
+}
+
 export interface DocumentDetail {
   id: string
   baseId: string
@@ -788,6 +826,16 @@ export class KnowledgeApi {
 
   stats(baseId?: string): Promise<BaseStats> {
     return this.call('GET', baseId !== undefined ? `/bases/${encodeURIComponent(baseId)}/stats` : '/stats')
+  }
+
+  /** Admin metering overview (users, searches, tokens, storage estimate). */
+  usage(): Promise<UsageOverview> {
+    return this.call('GET', '/usage')
+  }
+
+  /** Admin daily search buckets for the last `days` UTC days. */
+  usageTimeseries(days = 30): Promise<UsageTimeseriesPoint[]> {
+    return this.call('GET', `/usage/timeseries?days=${encodeURIComponent(String(days))}`)
   }
 
   startReindexBase(baseId: string): Promise<{ jobId: string; total: number }> {

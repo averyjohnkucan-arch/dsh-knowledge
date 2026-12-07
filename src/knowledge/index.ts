@@ -67,6 +67,7 @@ import {
 } from './sharepoint.js'
 import { searchTextOf } from './retrieval.js'
 import { hashEmbeddingText, resolveChunkStorePath } from './chunkdb.js'
+import type { UsageTimeseriesPoint } from './chunkdb.js'
 import { completedChunkState, hasCompletedEmptyIndex, openStore, StorageUnavailableError } from './store.js'
 import type { StorageDomainFacility, Store } from './store.js'
 import { isMetadataWriteFailure } from './metadata-write.js'
@@ -4183,6 +4184,11 @@ export class KnowledgeService extends Service {
   /** Admin usage summary (per user/kind counts, tokens, total ms). */
   usageSummary(): Array<{ userId: string; kind: string; count: number; tokens: number; totalMs: number; lastAt: number }> {
     return this.requireStore().usageSummary()
+  }
+
+  /** Admin daily search buckets for the last `days` UTC days. */
+  usageTimeseries(days = 30): UsageTimeseriesPoint[] {
+    return this.requireStore().usageTimeseries(days)
   }
 
   /**

@@ -393,7 +393,22 @@ async function route(
   }
 
   if (segments[0] === 'setup-status' && method === 'GET') return service.setupStatus()
-  if (segments[0] === 'usage' && method === 'GET') return service.usageOverview()
+  // /usage and /usage/timeseries — admin metering. The default permission map
+  // already requires `settings`, but keep the guard explicit: this data spans
+  // every user and base, and a future read-only route edit must not expose it.
+  if (segments[0] === 'usage' && method === 'GET') {
+    if (!user.permissions.includes('settings')) throw new AuthError(403, 'forbidden', 'Usage data requires the settings permission')
+    if (segments.length === 1) return service.usageOverview()
+    if (segments.length === 2 && segments[1] === 'timeseries') {
+      const rawDays = query.get('days')
+      const days = rawDays === null ? 30 : Number(rawDays)
+      if (!Number.isInteger(days) || days < 1 || days > 366) {
+        throw new InvalidRequestError('days must be an integer between 1 and 366')
+      }
+      return service.usageTimeseries(days)
+    }
+    return undefined
+  }
 
   // /local-model-status?model=...
   if (segments[0] === 'local-model-status' && method === 'GET') {
