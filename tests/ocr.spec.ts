@@ -191,11 +191,27 @@ describe('local OCR fallback', () => {
   })
 
   it('a scanned PDF without OCR models still fails with the clear error', async () => {
-    await expect(parseDocumentBuffer(makeScannedPdf(8, 20, 20), 'scan.pdf', 'application/pdf'))
-      .rejects.toThrow(/no extractable text|PDF parsing failed/)
+    // Pin discovery to an empty install: on a developer machine with the
+    // managed Ovis pipeline cached, the gate would otherwise pass and this
+    // unit test would run real model inference past the 5 s test budget.
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-ocr-none-'))
+    vi.stubEnv('DSH_HOME', dir)
+    resetOvisInstallCache()
+    try {
+      await expect(parseDocumentBuffer(makeScannedPdf(8, 20, 20), 'scan.pdf', 'application/pdf'))
+        .rejects.toThrow(/no extractable text|PDF parsing failed/)
+    } finally {
+      resetOvisInstallCache()
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 
   it('keeps a failing pdf-parse run from leaking a host-level rejection', async () => {
+    // The pdf-parse leak is what this asserts; keep the machine's Ovis install
+    // out of the OCR fallback so the test stays a fast, deterministic unit.
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-ocr-none-'))
+    vi.stubEnv('DSH_HOME', dir)
+    resetOvisInstallCache()
     // pdf-parse v1 bundles pdf.js v1.10, whose failure path leaves an
     // unhandled rejection behind: getDocument throws before the local doc is
     // assigned, so the library's unawaited doc.destroy() never runs. Node 22
@@ -214,6 +230,8 @@ describe('local OCR fallback', () => {
       await new Promise(resolve => setTimeout(resolve, 1500))
     } finally {
       process.off('unhandledRejection', onUnhandled)
+      resetOvisInstallCache()
+      await rm(dir, { recursive: true, force: true })
     }
     expect(leaked).toEqual([])
   })

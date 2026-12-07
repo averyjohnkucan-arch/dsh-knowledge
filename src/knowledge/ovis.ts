@@ -127,6 +127,11 @@ class OvisWorker {
   }
 
   private request(bytes: Uint8Array): Promise<OvisResult> {
+    // `recognize()` checked before this queued request ran: the child can die
+    // while the previous request was still being prepared, and writing to the
+    // closed stdin would then leave this promise pending until the 15-minute
+    // timeout (the write error event can fire before the id is registered).
+    if (this.failed !== undefined) return Promise.reject(this.failed)
     return new Promise((resolve, reject) => {
       void (async () => {
         const directory = await mkdtemp(join(tmpdir(), 'ovis-ocr-'))
@@ -139,6 +144,12 @@ class OvisWorker {
           return
         }
         const cleanup = (): void => { void rm(directory, { recursive: true, force: true }) }
+        // The child may have exited during the awaits above.
+        if (this.failed !== undefined) {
+          cleanup()
+          reject(this.failed)
+          return
+        }
         const id = `ovis-${this.nextId++}`
         const timer = setTimeout(() => {
           this.pending.delete(id)
@@ -153,7 +164,19 @@ class OvisWorker {
           timer,
         })
         try {
-          this.child.stdin.write(JSON.stringify({ version: 1, id, input, ocr_only: false, dpi: 200 }) + '\n')
+          // The callback (unlike a try/catch around write) surfaces an async
+          // EPIPE/ERR_STREAM_DESTROYED and settles the request immediately.
+          this.child.stdin.write(
+            JSON.stringify({ version: 1, id, input, ocr_only: false, dpi: 200 }) + '\n',
+            (error) => {
+              if (error === null || error === undefined) return
+              this.failed ??= error
+              const pending = this.pending.get(id)
+              if (pending === undefined) return
+              this.pending.delete(id)
+              pending.reject(error)
+            },
+          )
         } catch (error) {
           this.pending.get(id)?.reject(error instanceof Error ? error : new Error(String(error)))
         }

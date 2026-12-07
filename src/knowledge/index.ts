@@ -4877,7 +4877,8 @@ const SUPPORTED_DOCUMENT_EXTENSION_SET = new Set<string>(SUPPORTED_DOCUMENT_EXTE
 /** Dot-prefixed forms for the host-side directory scan (Cherry's directory import has no cap). */
 const DIRECTORY_EXTENSIONS = new Set(SUPPORTED_DOCUMENT_EXTENSIONS.map(ext => `.${ext}`))
 
-const DIRECTORY_MAX_FILES = 500
+/** Safety cap for one directory scan; raised for bulk imports (e.g. Wikipedia). */
+const DIRECTORY_MAX_FILES = 60_000
 const DIRECTORY_MAX_DEPTH = 8
 
 /** Recursively collect supported files under a directory (bounded). */
