@@ -17,9 +17,10 @@
       config:
         # Deployment defaults; the browser panel can override these at runtime
         # (persisted in the knowledge storage domain).
-        embeddingProvider: none
+        embeddingProvider: local
         embeddingBaseUrl: ''
-        embeddingModel: ''
+        rerankModel: local:Xenova/bge-reranker-base
+        embeddingModel: onnx-community/Qwen3-Embedding-0.6B-ONNX
         embeddingApiKey: ''
         chunkSize: 800
         chunkOverlap: 100

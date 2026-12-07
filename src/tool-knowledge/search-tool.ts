@@ -8,7 +8,9 @@ export function registerSearchTool(ctx: Context): void {
   const knowledge = ctx.knowledge
   ctx.tools.register(defineTool({
     name: 'knowledge_search',
-    description: 'Search a knowledge base for chunks relevant to a query. '
+    description: 'Search an extensive, multi-base knowledge library for chunks relevant to a query. '
+      + 'The library can hold many bases, groups, documents and passages covering company policies, manuals, '
+      + 'contracts and notes; assume the answer may be in it and search before answering. '
       + 'Returns ranked excerpts with scores (hybrid BM25+vector when embeddings exist, lexical otherwise) '
       + 'that the caller should quote when answering. By default, searches all enabled bases. '
       + 'USE THIS PROACTIVELY: whenever the user asks about facts, internal documents, specific numbers, '

@@ -110,11 +110,11 @@ export interface Config {
 }
 
 export const Config: Schema<Config> = Schema.object({
-  embeddingProvider: Schema.union(['openai', 'ollama', 'local', 'none']).default('none'),
+  embeddingProvider: Schema.union(['openai', 'ollama', 'local', 'none']).default('local'),
   embeddingBaseUrl: Schema.string().default(''),
-  embeddingModel: Schema.string().default(''),
+  embeddingModel: Schema.string().default('onnx-community/Qwen3-Embedding-0.6B-ONNX'),
   embeddingApiKey: Schema.string().default(''),
-  rerankModel: Schema.string().default(''),
+  rerankModel: Schema.string().default('local:Xenova/bge-reranker-base'),
   rerankBaseUrl: Schema.string().default(''),
   rerankApiKey: Schema.string().default(''),
   localRerankTimeoutMs: Schema.number().default(60000),

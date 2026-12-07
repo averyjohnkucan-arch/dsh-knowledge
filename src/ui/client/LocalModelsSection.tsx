@@ -535,18 +535,7 @@ export function LocalModelsSection(props: LocalModelsSectionProps): JSX.Element 
             </div>
             <p style={{ marginTop: 2, fontSize: 12, color: C.muted, lineHeight: 1.5 }}>{t('ocrDesc')}</p>
           </div>
-          {ocrReady && (
-            <button
-              className="kb-dangerbtn"
-              style={style.iconOnlyButton}
-              title={t('ocrRemove')}
-              aria-label={t('ocrRemove')}
-              disabled={ocrBusy}
-              onClick={() => void removeOcr()}
-            >
-              <IconTrash size={14} />
-            </button>
-          )}
+
         </div>
 
         {ocrStatus.status === 'error' && ocrStatus.message !== '' && (
@@ -566,17 +555,9 @@ export function LocalModelsSection(props: LocalModelsSectionProps): JSX.Element 
         )}
 
         {!ocrReady && ocrStatus.status !== 'downloading' && (
-          <div style={{ marginTop: 12, borderTop: `1px solid ${C.border}`, paddingTop: 12 }}>
-            <button
-              className="kb-btn"
-              style={{ ...style.button, width: '100%', justifyContent: 'center' }}
-              disabled={ocrBusy}
-              onClick={() => void downloadOcr()}
-            >
-              {ocrStatus.status === 'error' ? <IconRefresh size={13} /> : <IconDownload size={13} />}
-              {ocrStatus.status === 'error' ? t('localModelRetry') : t('ocrDownload')}
-            </button>
-          </div>
+          <p style={{ marginTop: 10, fontSize: 12, color: C.muted, lineHeight: 1.5 }}>
+            {ocrStatus.message || 'Install OvisOCR3 first; the plugin detects it automatically.'}
+          </p>
         )}
       </div>
 

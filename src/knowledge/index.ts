@@ -312,6 +312,25 @@ export class KnowledgeService extends Service {
     ctx.effect(() => ctx.webServer.register(knowledgeRoute(this)), 'knowledge: /knowledge route')
   }
 
+  /** Fresh installs should vectorize without a trip to Local Models. */
+  private async autoProvisionLocalModels(): Promise<void> {
+    try {
+      const config = this.baseConfig
+      const wanted: string[] = []
+      if (config.embeddingProvider === 'local' && config.embeddingModel.trim() !== '') wanted.push(config.embeddingModel.trim())
+      if (config.rerankModel.startsWith('local:')) wanted.push(config.rerankModel.slice('local:'.length))
+      const models = await listLocalModels()
+      for (const id of wanted) {
+        const entry = models.find(model => model.id === id)
+        if (entry === undefined || entry.status === 'ready') continue
+        this.ctx.logger.info(`knowledge: provisioning local model ${id}`)
+        await downloadLocalModel(id)
+      }
+    } catch (error) {
+      this.ctx.logger.warn(`knowledge: local model provisioning failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
   protected async [Service.init](): Promise<void> {
     setLocalModelCacheDir(this.baseConfig.localModelCacheDir)
     setHfEndpoint(this.baseConfig.hfEndpoint)
@@ -338,6 +357,7 @@ export class KnowledgeService extends Service {
     // Terminate the local-model inference worker on teardown so a loaded
     // ~600MB model can never outlive the plugin (Cherry: lifecycle-managed worker).
     this.ctx.effect(() => () => disposeLocalModelWorker(), 'knowledge: dispose local model worker')
+    void this.autoProvisionLocalModels()
     this.ctx.effect(() => () => disposeLocalRerankProcess(), 'knowledge: dispose local rerank process')
     this.ctx.effect(() => () => disposeOcrWorker(), 'knowledge: dispose OCR worker')
     this.ctx.effect(() => () => this.mineruDeployment.dispose(), 'knowledge: dispose MinerU deployment')
@@ -3010,7 +3030,7 @@ export class KnowledgeService extends Service {
     // The OCR models come from a Hugging Face endpoint; honor the configured
     // hfEndpoint mirror (default hf-mirror.com) so overseas users can point
     // the download at huggingface.co.
-    return downloadOcrModels(this.baseConfig.hfEndpoint)
+    return downloadOcrModels()
   }
 
   deleteOcr(): Promise<{ deleted: true }> {

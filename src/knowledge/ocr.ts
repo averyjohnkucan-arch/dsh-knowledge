@@ -17,6 +17,7 @@ import { createRequire } from 'node:module'
 import { httpFetch } from './net.js'
 import { localModelCacheDir } from './embed.js'
 import { OcrProcessClient } from './ocr-process-client.js'
+import { isOvisAvailable, ovisOcrPdfText } from './ovis.js'
 import { ocrError } from './ocr-protocol.js'
 
 /** Cap on OCR work per PDF (Cherry refuses >300 pages; images are capped similarly). */
@@ -132,7 +133,7 @@ export function getOcrModelStatus(): OcrModelStatus {
  * dictionary) — the parse fallback gate.
  */
 export function isOcrReady(): boolean {
-  return PPOCR_FILES.every(file => existsSync(ppocrPath(file.fileName)))
+  return isOvisAvailable()
 }
 
 function setOcrStatus(status: OcrModelStatus): void {
@@ -148,41 +149,8 @@ function setOcrStatus(status: OcrModelStatus): void {
  * @param mirror - optional HF endpoint override (the `hfEndpoint` setting);
  *   defaults to the China-friendly hf-mirror.com.
  */
-export async function downloadOcrModels(mirror?: string): Promise<OcrModelStatus> {
-  if (ocrDownloadInFlight !== null) return ocrDownloadInFlight
-  const run = (async () => {
-    await mkdir(ocrCacheDir(), { recursive: true })
-    const missing = PPOCR_FILES.filter(file => !existsSync(ppocrPath(file.fileName)))
-    if (missing.length === 0) {
-      setOcrStatus({ status: 'ready', progress: 100, message: '' })
-      return getOcrModelStatus()
-    }
-    setOcrStatus({ status: 'downloading', progress: 0, message: '' })
-    let done = 0
-    try {
-      for (const file of missing) {
-        await downloadModelFile(file, buildOcrUrl(mirror, file.repoPath), (fraction) => {
-          setOcrStatus({
-            status: 'downloading',
-            progress: Math.round(((done + fraction) / PPOCR_FILES.length) * 100),
-            message: '',
-          })
-        })
-        done += 1
-      }
-      setOcrStatus({ status: 'ready', progress: 100, message: '' })
-    } catch (error) {
-      setOcrStatus({
-        status: 'error',
-        progress: Math.round((done / PPOCR_FILES.length) * 100),
-        message: error instanceof Error ? error.message : String(error),
-      })
-      throw error
-    }
-    return getOcrModelStatus()
-  })()
-  ocrDownloadInFlight = run.finally(() => { ocrDownloadInFlight = null })
-  return ocrDownloadInFlight
+export async function downloadOcrModels(): Promise<OcrModelStatus> {
+  throw ocrError('ocr_managed', 'OCR is the managed OvisOCR3 pipeline; there is nothing to download here')
 }
 
 /**
@@ -191,9 +159,7 @@ export async function downloadOcrModels(mirror?: string): Promise<OcrModelStatus
  * weights for the same reason).
  */
 export async function removeOcrModels(): Promise<void> {
-  await disposeOcrWorker()
-  setOcrStatus({ status: 'idle', progress: 0, message: '' })
-  await rm(ocrCacheDir(), { recursive: true, force: true })
+  throw ocrError('ocr_managed', 'OCR is the managed OvisOCR3 pipeline; remove it from its own install')
 }
 
 /**
@@ -591,6 +557,10 @@ function crc32(buffer: Buffer): number {
  * text is never returned as a successful import (issues #17 and #37).
  */
 export async function ocrPdfText(bytes: Uint8Array): Promise<string> {
+  return ovisOcrPdfText(bytes)
+}
+
+async function ocrPdfTextPaddle(bytes: Uint8Array): Promise<string> {
   if (!isOcrReady()) return ''
   const deadline = Date.now() + MAX_OCR_TOTAL_MS
   const pageTexts = new Map<number, string[]>()
