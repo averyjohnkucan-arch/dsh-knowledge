@@ -601,7 +601,7 @@ async function route(
             throw new InvalidRequestError('SharePoint/OneDrive is not configured: set the tenant id, client id and client secret in the knowledge settings')
           }
         }
-        return service.createBase(body as unknown as CreateBaseRequest)
+        return service.createBaseFor(user, body as unknown as CreateBaseRequest)
       }
       return undefined
     }

@@ -204,6 +204,8 @@ export interface BaseConfig {
    * public knowledge). Only users with the `settings` permission may change it.
    */
   readonly shared?: boolean
+  /** Owner of a private base; absent means visible to everyone with read. */
+  readonly ownerId?: string
   /**
    * SMB coordinates used to verify per-user read access for folder/directory
    * bases. Absent = internal base (readable by every authenticated user).

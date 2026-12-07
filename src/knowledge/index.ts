@@ -1209,6 +1209,23 @@ export class KnowledgeService extends Service {
     return this.omittedChunks.get(agentId ?? 'anonymous') ?? new Set<string>()
   }
 
+  /** Base ids a caller may see: unowned/shared bases plus their own private bases. */
+  private visibleBaseIds(user: SessionUser | undefined): Set<string> {
+    const store = this.requireStore()
+    const all = store.listBases()
+    if (this.authMode === 'none') return new Set(all.map(base => base.id))
+    return new Set(all.filter(base => {
+      const owner = base.config?.ownerId
+      return owner === undefined || owner === '' || (user !== undefined && owner === user.id)
+    }).map(base => base.id))
+  }
+
+  /** Create a base owned by the signed-in user (private unless later shared). */
+  async createBaseFor(user: SessionUser | undefined, request: CreateBaseRequest): Promise<KnowledgeBase> {
+    const ownerId = this.authMode !== 'none' && user !== undefined ? user.id : undefined
+    return this.createBase(ownerId === undefined ? request : { ...request, config: { ...(request.config ?? {}), ownerId } })
+  }
+
   listBases(baseIds?: readonly string[]): BaseSummary[] {
     const store = this.requireStore()
     const allowed = baseIds === undefined ? undefined : new Set(baseIds)
@@ -4037,12 +4054,25 @@ export class KnowledgeService extends Service {
     return this.searchAuthorized(undefined, request, execution)
   }
 
+  /** Restrict a search to bases the caller may see (private bases of others hidden). */
+  private scopedToVisibleBases(user: SessionUser | undefined, request: SearchRequest): SearchRequest {
+    const all = this.requireStore().listBases()
+    if (!all.some(base => base.config?.ownerId !== undefined && base.config.ownerId !== '')) return request
+    const allowed = this.visibleBaseIds(user)
+    if (request.baseId !== undefined) {
+      return allowed.has(request.baseId) ? request : { ...request, baseId: undefined, baseIds: [] }
+    }
+    if (request.baseIds !== undefined) return { ...request, baseIds: request.baseIds.filter(id => allowed.has(id)) }
+    return { ...request, baseIds: [...allowed] }
+  }
+
   /** Search with per-user ACL filtering (no-op outside `authMode: ad`). */
   async searchAuthorized(
     user: SessionUser | undefined,
     request: SearchRequest,
     execution: SearchExecutionOptions = {},
   ): Promise<SearchResult> {
+    request = this.scopedToVisibleBases(user, request)
     if (this.authMode !== 'ad') return this.searchEngine.search(request, execution)
     const startedAt = Date.now()
     if (this.aclMode === 'prefilter') {
@@ -4130,7 +4160,8 @@ export class KnowledgeService extends Service {
 
   /** Base list visible to one principal (AD hides unreachable SMB bases). */
   async listBasesFor(user: SessionUser | undefined): Promise<BaseSummary[]> {
-    const bases = this.listBases()
+    const visibleIds = this.visibleBaseIds(user)
+    const bases = this.listBases().filter(base => visibleIds.has(base.id))
     if (this.authMode !== 'ad') return bases
     const visible: BaseSummary[] = []
     for (const base of bases) {

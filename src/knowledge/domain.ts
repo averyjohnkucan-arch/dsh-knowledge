@@ -85,6 +85,7 @@ export const baseConfigSchema = z.object({
   injectUsagePrompt: z.boolean().optional(),
   /** Every authenticated reader may search this base (admin-managed). */
   shared: z.boolean().optional(),
+  ownerId: z.string().min(1).max(320).optional(),
   /** SMB coordinates for per-user access checks on folder/directory bases. */
   smb: z.object({
     server: z.string().min(1),
