@@ -229,6 +229,8 @@ export type KnowledgeKey =
   | 'autoRetrieveEvery'
   | 'autoRetrieveFirst'
   | 'autoRetrieveManual'
+  | 'acknowledgeFirst'
+  | 'acknowledgeFirstHint'
   | 'autoRetrieveCitation'
   | 'autoRetrieveCitationHint'
   | 'injectUsagePrompt'
@@ -680,6 +682,8 @@ export const zh: Record<KnowledgeKey, string> = {
   autoRetrieveEvery: '每条消息',
   autoRetrieveFirst: '仅首条消息',
   autoRetrieveManual: '手动（模型请求时）',
+  acknowledgeFirst: '检索前先回应',
+  acknowledgeFirstHint: '让模型先说明理解了什么、将去查找，然后开始检索。',
   autoRetrieveCitation: '自动检索时要求引用来源标签',
   autoRetrieveCitationHint: '关闭后仍会注入参考资料和“不可信内容”边界，只是不再要求模型输出 [source: …] 标签；引用信息仍保留在注入内容里',
   autoRetrieveWeight: '自动检索权重（每库可注入的分块数，0 = 不参与）',
@@ -1134,6 +1138,8 @@ export const en: Record<KnowledgeKey, string> = {
   autoRetrieveEvery: 'Every message',
   autoRetrieveFirst: 'First message only',
   autoRetrieveManual: 'Manual (model-requested)',
+  acknowledgeFirst: 'Acknowledge before searching',
+  acknowledgeFirstHint: 'Ask the model to say what it understood and that it will look into it before searching.',
   autoRetrieveCitation: 'Ask the model to cite auto-retrieve source labels',
   autoRetrieveCitationHint: 'Off keeps the injected evidence and the untrusted-content boundary, but drops the instruction to print [source: …] labels; the labels remain in the injected text',
   autoRetrieveWeight: 'Auto-retrieve weight (chunks this base may contribute, 0 = excluded)',

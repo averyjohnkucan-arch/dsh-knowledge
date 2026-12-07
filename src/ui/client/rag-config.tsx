@@ -855,6 +855,13 @@ export function RagConfigPanel(props: PanelProps): JSX.Element {
                   <option value="manual">{t('autoRetrieveManual')}</option>
                 </select>
               </FieldRow>
+              <FieldRow label={t('acknowledgeFirst')} hint={t('acknowledgeFirstHint')}>
+                <input
+                  type="checkbox"
+                  checked={values.acknowledgeFirst !== false}
+                  onChange={(e) => patch({ acknowledgeFirst: e.target.checked })}
+                />
+              </FieldRow>
               {scope === 'global' && (
                 <FieldRow label={t('autoRetrieveCitation')} hint={t('autoRetrieveCitationHint')}>
                   <input

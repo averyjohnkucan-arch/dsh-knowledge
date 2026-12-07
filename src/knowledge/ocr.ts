@@ -125,6 +125,12 @@ let ocrStatus: OcrModelStatus = { status: 'idle', progress: 0, message: '' }
 let ocrDownloadInFlight: Promise<OcrModelStatus> | null = null
 
 export function getOcrModelStatus(): OcrModelStatus {
+  // The managed OvisOCR3 pipeline is discovered on disk, not downloaded by
+  // this module: `ocrStatus` is only written by the retired PaddleOCR
+  // downloader, so returning it verbatim reported "idle" forever even when a
+  // working Ovis install was present (and made /local-ocr and the onboarding
+  // banner disagree with the parser's actual OCR readiness gate).
+  if (isOcrReady()) return { status: 'ready', progress: 100, message: 'OvisOCR3 detected' }
   return ocrStatus
 }
 
@@ -551,10 +557,11 @@ function crc32(buffer: Buffer): number {
  * Without a renderer it falls back to extracting embedded rasters via pdfjs
  * operator lists.
  *
- * Returns '' when the OCR models are not downloaded (the caller keeps its
- * "download the models" hint) or when the pages simply contained no text.
- * THROWS on a missing page, an engine failure, or a work-budget limit. Partial
- * text is never returned as a successful import (issues #17 and #37).
+ * THROWS `ocr_unavailable` when the managed Ovis pipeline is not installed
+ * (callers gate on `isOcrReady()` first when "no OCR configured" is not an
+ * error), and throws on a missing page, an engine failure, or a work-budget
+ * limit. Partial text is never returned as a successful import (issues #17
+ * and #37).
  */
 export async function ocrPdfText(bytes: Uint8Array): Promise<string> {
   return ovisOcrPdfText(bytes)

@@ -34,7 +34,12 @@ async function mount() {
   const ctx = new Context()
   ctx.provide('webServer', { routes: [], register: () => () => {} })
   ctx.provide('storageDomain', { open: async () => fakeDomain() })
-  const fiber = await ctx.plugin(KnowledgeService, { ...Config({} as Config), chunkStorePath: join(dir, 'chunks.sqlite') })
+  // Lexical baseline: 0.8 defaults to a local embedding model, which would
+  // auto-provision/download in the background and make these config tests
+  // depend on the network and a large cache.
+  const fiber = await ctx.plugin(KnowledgeService, {
+    ...Config({} as Config), embeddingProvider: 'none', embeddingModel: '', chunkStorePath: join(dir, 'chunks.sqlite'),
+  })
   onTestFinished(async () => { await fiber.dispose(); await rm(dir, { recursive: true, force: true }) })
   const service = ctx.get('knowledge') as KnowledgeService
   const store = (service as unknown as { store: Store }).store

@@ -55,7 +55,12 @@ async function mount(store: Store, resumeInterruptedOnStartup = true) {
     if (message.type === 'warn') warnings.push(message.args.map(String).join(' '))
   } })
   ctx.provide('webServer', { register: () => () => {} })
-  const fiber = await ctx.plugin(KnowledgeService, { ...Config(), resumeInterruptedOnStartup, urlRefreshHours: 0 })
+  // Recovery itself is lexical here; the deployment default is now a local
+  // embedding model, and loading/downloading it would make these tests depend
+  // on network + a 600 MB cache instead of metadata recovery.
+  const fiber = await ctx.plugin(KnowledgeService, {
+    ...Config(), embeddingProvider: 'none', embeddingModel: '', resumeInterruptedOnStartup, urlRefreshHours: 0,
+  })
   disposers.push(() => fiber.dispose())
   const service = ctx.get('knowledge') as KnowledgeService
   await service.whenReady()

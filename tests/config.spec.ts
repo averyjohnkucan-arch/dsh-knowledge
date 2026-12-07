@@ -60,6 +60,7 @@ describe('resolveConfig', () => {
       structuredChunking: true,
       injectUsagePrompt: true,
       autoRetrieveCitation: true,
+      acknowledgeFirst: true,
       sharepointTenantId: '',
       sharepointClientId: '',
       sharepointClientSecret: '',
@@ -83,8 +84,19 @@ describe('resolveConfig', () => {
     expect(resolveConfigFor(base, { injectUsagePrompt: false }, { injectUsagePrompt: true }).injectUsagePrompt).toBe(true)
     expect(() => configOverridesSchema.parse({ injectUsagePrompt: 'false' })).toThrow()
   })
+  it('persists the acknowledge-first prompt switch and defaults it on', () => {
+    expect(configOverridesSchema.parse({ acknowledgeFirst: false })).toEqual({ acknowledgeFirst: false })
+    expect(baseConfigSchema.parse({ acknowledgeFirst: false })).toEqual({ acknowledgeFirst: false })
+    expect(resolveConfig(base, {}).acknowledgeFirst).toBe(true)
+    expect(resolveConfig(base, { acknowledgeFirst: false }).acknowledgeFirst).toBe(false)
+    expect(resolveConfigFor(base, { acknowledgeFirst: false }, { acknowledgeFirst: true }).acknowledgeFirst).toBe(true)
+    expect(() => configOverridesSchema.parse({ acknowledgeFirst: 'false' })).toThrow()
+  })
   it('persists and resolves the citation switch independently of auto-retrieval', () => {
     expect(configOverridesSchema.parse({ autoRetrieveCitation: false })).toEqual({ autoRetrieveCitation: false })
+    // Global overrides must persist every field resolveConfig reads: a field
+    // missing from this schema is silently stripped at the durable boundary.
+    expect(configOverridesSchema.parse({ rerankCandidates: 7 })).toEqual({ rerankCandidates: 7 })
     expect(resolveConfig(base, {}).autoRetrieveCitation).toBe(true)
     const global = resolveConfig(base, { autoRetrieveCitation: false })
     expect(global.autoRetrieveCitation).toBe(false)

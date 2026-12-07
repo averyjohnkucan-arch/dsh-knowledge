@@ -65,6 +65,11 @@ export function findOvisInstall(): OvisInstall | undefined {
   return install
 }
 
+/** Drop the 30 s discovery cache (tests that install a fixture mid-run). */
+export function resetOvisInstallCache(): void {
+  cached = undefined
+}
+
 export function isOvisAvailable(): boolean {
   return findOvisInstall() !== undefined
 }
@@ -86,6 +91,9 @@ class OvisWorker {
   private nextId = 1
   private stderr = ''
   private queue: Promise<unknown> = Promise.resolve()
+  /** Set once the child dies: a later write to its stdin would otherwise emit
+   *  an unhandled 'error' event and could take down the host process. */
+  private failed: Error | undefined
 
   constructor(private readonly install: OvisInstall) {
     this.child = spawn(install.python, ['-m', 'ovisocr3_pipeline', 'worker', '--model-dir', install.modelDir], {
@@ -96,11 +104,23 @@ class OvisWorker {
     this.child.stdout.on('data', (chunk: string) => this.onData(chunk))
     this.child.stderr.setEncoding('utf8')
     this.child.stderr.on('data', (chunk: string) => { this.stderr = (this.stderr + chunk).slice(-4000) })
-    this.child.on('exit', () => this.failAll(new Error('OvisOCR3 worker exited')))
-    this.child.on('error', (error) => this.failAll(error))
+    this.child.stdin.on('error', (error: Error) => {
+      this.failed ??= error
+      this.failAll(error)
+    })
+    this.child.on('exit', () => {
+      const error = new Error('OvisOCR3 worker exited')
+      this.failed ??= error
+      this.failAll(error)
+    })
+    this.child.on('error', (error) => {
+      this.failed ??= error
+      this.failAll(error)
+    })
   }
 
   recognize(bytes: Uint8Array): Promise<OvisResult> {
+    if (this.failed !== undefined) return Promise.reject(this.failed)
     const run = this.queue.then(() => this.request(bytes), () => this.request(bytes))
     this.queue = run.catch(() => undefined)
     return run
@@ -132,7 +152,11 @@ class OvisWorker {
           reject: (error) => { clearTimeout(timer); cleanup(); reject(error) },
           timer,
         })
-        this.child.stdin.write(JSON.stringify({ version: 1, id, input, ocr_only: false, dpi: 200 }) + '\n')
+        try {
+          this.child.stdin.write(JSON.stringify({ version: 1, id, input, ocr_only: false, dpi: 200 }) + '\n')
+        } catch (error) {
+          this.pending.get(id)?.reject(error instanceof Error ? error : new Error(String(error)))
+        }
       })().catch(reject)
     })
   }

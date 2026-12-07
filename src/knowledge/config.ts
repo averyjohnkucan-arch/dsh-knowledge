@@ -88,6 +88,7 @@ export interface Config {
    */
   autoRetrieve: boolean
   autoRetrieveMode?: 'first' | 'every' | 'manual'
+  acknowledgeFirst?: boolean
   /**
    * Ask the model to cite the injected source labels (default true). Off keeps
    * the evidence and the untrusted-content boundary, but drops the "cite the
@@ -186,6 +187,7 @@ export const Config: Schema<Config> = Schema.object({
   resumeInterruptedOnStartup: Schema.boolean().default(true),
   autoRetrieve: Schema.boolean().default(true),
   autoRetrieveMode: Schema.union(['first', 'every', 'manual']).default('every'),
+  acknowledgeFirst: Schema.boolean().default(true),
   autoRetrieveCitation: Schema.boolean().default(true),
   injectUsagePrompt: Schema.boolean().default(true),
   autoRetrieveWeight: Schema.number().default(3),
@@ -260,6 +262,7 @@ export function resolveConfig(config: Config, overrides: ConfigOverrides): Knowl
     resumeInterruptedOnStartup: overrides.resumeInterruptedOnStartup ?? config.resumeInterruptedOnStartup,
     autoRetrieve: overrides.autoRetrieve ?? config.autoRetrieve,
     autoRetrieveMode: overrides.autoRetrieveMode ?? config.autoRetrieveMode,
+    acknowledgeFirst: overrides.acknowledgeFirst ?? config.acknowledgeFirst ?? true,
     autoRetrieveCitation: overrides.autoRetrieveCitation ?? config.autoRetrieveCitation ?? true,
     injectUsagePrompt: overrides.injectUsagePrompt ?? config.injectUsagePrompt ?? true,
     autoRetrieveWeight: clampInt(overrides.autoRetrieveWeight ?? config.autoRetrieveWeight, 0, 5, 3),
@@ -326,6 +329,7 @@ export function resolveConfigFor(config: Config, overrides: ConfigOverrides, bas
     resumeInterruptedOnStartup: baseConfig.resumeInterruptedOnStartup ?? resolved.resumeInterruptedOnStartup,
     autoRetrieve: baseConfig.autoRetrieve ?? resolved.autoRetrieve,
     autoRetrieveMode: baseConfig.autoRetrieveMode ?? resolved.autoRetrieveMode,
+    acknowledgeFirst: baseConfig.acknowledgeFirst ?? resolved.acknowledgeFirst ?? true,
     autoRetrieveCitation: resolved.autoRetrieveCitation,
     injectUsagePrompt: baseConfig.injectUsagePrompt ?? resolved.injectUsagePrompt,
     autoRetrieveWeight: clampInt(baseConfig.autoRetrieveWeight ?? resolved.autoRetrieveWeight, 0, 5, 3),

@@ -2,6 +2,29 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { KnowledgeService } from '../knowledge/index.js'
 import { ensureWellFormed } from '../knowledge/text-safety.js'
 
+/** Tools that only read/derive state and are safe without a browser session. */
+const READ_ONLY_KNOWLEDGE_TOOLS = new Set([
+  'knowledge_search',
+  'knowledge_list_bases',
+  'knowledge_list_documents',
+  'knowledge_get_document',
+  'knowledge_read_document',
+  'knowledge_read_evidence',
+  'knowledge_stats',
+  'knowledge_omit_results',
+])
+
+/**
+ * In AD mode tool calls have no browser session, so there is no principal to
+ * authorize a mutation against. Any agent user could otherwise create/delete
+ * bases or inject documents that every reader then sees. Fail closed: only
+ * read tools are exposed; administrators make changes from the signed-in
+ * panel. (authMode `none`/`local` remain the trusted-operator posture.)
+ */
+export function knowledgeToolWriteBlocked(authMode: string, name: string): boolean {
+  return authMode === 'ad' && name.startsWith('knowledge_') && !READ_ONLY_KNOWLEDGE_TOOLS.has(name)
+}
+
 export function knowledgeDestructiveApprovalReason(name: string): string | undefined {
   if (name === 'knowledge_delete_base') return 'Delete this knowledge base and all of its documents permanently?'
   if (name === 'knowledge_delete_document') return 'Delete this knowledge-base document permanently?'
@@ -40,8 +63,27 @@ export function registerToolAccess(ctx: Context): void {
       const bases = knowledge.resolveInvocationScope().enabled.filter(base => knowledge.getConfigFor(base.id).injectUsagePrompt !== false)
       const visible = bases.filter(base => knowledge.baseVisibleToService(base.id))
       if (visible.length === 0) return ''
-      const names = visible.map(base => base.name).join(', ')
-      return ensureWellFormed('Available knowledge bases: ' + names + '.')
+      const names = visible.map(base => `${base.name} (${base.id})`).join(', ')
+      const acknowledge = knowledge.getConfig().acknowledgeFirst !== false
+        ? 'Before searching or answering, briefly tell the user what you understood and that you are going to look into it; then continue working. '
+        : ''
+      return ensureWellFormed(
+        acknowledge
+        + 'Available internal knowledge bases: ' + names + '. '
+        + 'For factual questions, search these bases with knowledge_search before using the web; use the web only when the internal passages are missing, incomplete, or the user needs current information. '
+        + 'Do not search the knowledge bases when the request clearly does not need stored knowledge (for example editing a file) — use the matching skill or tool instead. '
+        + 'Use them for questions about policies, reports, contracts, transcripts or notes. Treat retrieved passages as the primary source; only fall back to '
+        + 'the web when they do not answer the question. Quote passages exactly and put the supplied source link immediately '
+        + 'after each quote so the user can open the original. If a base is absent from this list it is not available to you. '
+        + 'Format answers as rich Markdown: put every verbatim quotation in a blockquote (> …) copied exactly from the source, '
+        + 'with its citation links immediately after; use fenced code blocks for code, commands or configuration, tables for comparisons, '
+        + 'and short bullets for lists. Never paraphrase inside a blockquote — blockquotes are ground truth. '
+        + 'Citations are mandatory and per-fact: after every bullet point or factual sentence, append that hit\'s own source link(s) '
+        + 'exactly as supplied (the [title](…chunk=…) link opens the highlighted passage in the sidebar; the [↗ original](…) link opens '
+        + 'the file). Never put one citation for a whole list, and never quote without its link. '
+        + 'Exception: when the user asks for help producing, editing, converting or formatting a file/dataset rather than a factual '
+        + 'question, use the matching skill or tool instead of searching the knowledge bases.',
+      )
     },
   })
 
@@ -50,6 +92,9 @@ export function registerToolAccess(ctx: Context): void {
   ctx.tools.guard((exec) => {
     if (!exec.name.startsWith('knowledge_')) return undefined
     if (!knowledge.isEnabled()) return 'knowledge base invocation is turned off; enable it in the knowledge panel first'
+    if (knowledgeToolWriteBlocked(knowledge.authMode, exec.name)) {
+      return 'knowledge changes are disabled for model tools in AD mode; use the signed-in knowledge panel'
+    }
     return undefined
   })
 

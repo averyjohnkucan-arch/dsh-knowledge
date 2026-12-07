@@ -1841,4 +1841,65 @@ describe('KnowledgeService', () => {
       await rm(tmp, { recursive: true, force: true })
     }
   })
+
+  it('reports setup ready when only the optional Ovis OCR pipeline is missing', async () => {
+    const service = await mountService()
+    const setup = await service.setupStatus()
+    expect(setup.ready).toBe(true)
+    const ocr = setup.steps.find(step => step.id === 'ocr')
+    expect(ocr).toMatchObject({ optional: true })
+    expect(['ready', 'pending']).toContain(ocr?.state)
+    // A missing optional step must not keep the browser banner polling forever.
+    expect(setup.steps.every(step => step.optional === true || step.state === 'ready')).toBe(true)
+  })
+
+  it('keeps setup not-ready while a configured local embedding model is not downloaded', async () => {
+    const service = await mountService()
+    vi.spyOn(service, 'getConfig').mockReturnValue({
+      ...service.getConfig(),
+      embeddingProvider: 'local',
+      embeddingModel: 'onnx-community/Qwen3-Embedding-0.6B-ONNX',
+    })
+    vi.spyOn(service, 'listLocalModels').mockResolvedValue([{
+      id: 'onnx-community/Qwen3-Embedding-0.6B-ONNX',
+      name: 'Qwen3 Embedding',
+      kind: 'embedding',
+      status: 'downloading',
+      health: 'unchecked',
+      progress: 42,
+      message: '',
+    }] as never)
+    const setup = await service.setupStatus()
+    expect(setup.ready).toBe(false)
+    expect(setup.steps.find(step => step.id === 'embedding')).toMatchObject({
+      state: 'downloading',
+      progress: 42,
+    })
+  })
+
+  it('rejects malformed search bodies with 400 instead of a 500', async () => {
+    const service = await mountService()
+    const route = knowledgeRoute(service)
+    if (route.kind !== 'prefix') throw new Error('expected prefix route')
+    const server = createServer((req, res) => { void route.handler(req, res) })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const address = server.address()
+    if (address === null || typeof address === 'string') throw new Error('missing server address')
+    const post = (body: unknown) => fetch(`http://127.0.0.1:${address.port}/knowledge/search`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    })
+    try {
+      expect((await post({ query: 'x'.repeat(2001) })).status).toBe(400)
+      expect((await post({ query: 'ok', queries: Array.from({ length: 17 }, () => 'q') })).status).toBe(400)
+      expect((await post({ query: 'ok', queries: ['q', 42] })).status).toBe(400)
+      expect((await post({ query: 'ok', queries: ['x'.repeat(2001)] })).status).toBe(400)
+      // The same shape inside the service still clamps/thresholds normally.
+      expect((await post({ query: 'ok', queries: ['variant'] })).status).toBe(200)
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close(error => error ? reject(error) : resolve())
+        server.closeAllConnections()
+      })
+    }
+  })
 })

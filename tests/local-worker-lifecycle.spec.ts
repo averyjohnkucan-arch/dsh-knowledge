@@ -124,6 +124,7 @@ vi.mock('node:child_process', async () => {
 import {
   disposeLocalModelWorker,
   cancelLocalModel,
+  embedQueryTexts,
   embedTexts,
   getLocalModelStatus,
   hasActiveLocalModelDownload,
@@ -238,6 +239,13 @@ describe('local embedding process lifecycle', () => {
     // that failed to register stays failed for the life of that process — so the
     // runtime must replace it for the single retry to mean anything (issue #17c).
     expect(processState.instances).toHaveLength(2)
+    expect(processState.instances[0]?.killed).toBe(true)
+  })
+
+  it('disposes the dedicated interactive-query process with the model worker', async () => {
+    await embedQueryTexts('test/model', ['query'])
+    expect(processState.instances).toHaveLength(1)
+    await disposeLocalModelWorker()
     expect(processState.instances[0]?.killed).toBe(true)
   })
 

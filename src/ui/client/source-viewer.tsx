@@ -19,6 +19,11 @@ export const SOURCE_CSS = `@keyframes kb-cite-pulse{0%,45%{background:#f5cb5588}
 a[href*="/knowledge/documents/"][href*="chunk="] svg{display:none}
 a[href*="/knowledge/documents/"][href*="chunk="]{display:inline-block;padding:.08em .45em;margin:0 .18em;border:1px solid #8884;border-radius:.4em;background:#8882;color:inherit;font-size:.78em;line-height:1.5;text-decoration:none}
 a[href*="/knowledge/documents/"][href*="chunk="]:hover{text-decoration:underline}
+a[href*="/knowledge/documents/"][href*="raw?"]:not([href*="chunk="]){display:inline-block;padding:.08em .4em;margin:0 .18em;border:1px solid #2563eb44;border-radius:.4em;color:#1d4ed8;background:#2563eb12;font-size:.78em;line-height:1.5;text-decoration:none}
+a[href*="/knowledge/documents/"][href*="raw?"]:not([href*="chunk="]):hover{text-decoration:underline}
+a.kb-original-link{display:inline-block;padding:.08em .4em;margin:0 .18em;border:1px solid #2563eb44;border-radius:.4em;color:#1d4ed8;background:#2563eb12;font-size:.78em;line-height:1.5;text-decoration:none}
+a.kb-original-link:hover{text-decoration:underline}
+.kb-setup-banner{position:fixed;right:16px;bottom:16px;z-index:9999;max-width:340px;padding:10px 12px;border:1px solid #2563eb44;border-radius:10px;background:#ffffffee;box-shadow:0 8px 24px #0002;color:#111;font:12px/1.6 system-ui,sans-serif}
 `
 
 interface TabInfo { tab: { navigation: { params?: { href?: string; title?: string } } } }
@@ -184,13 +189,116 @@ export function installKnowledgeSource(ctx: Context): void {
         const destination = anchor.getAttribute('href') ?? ''
         const target = parseTarget(destination)
         if (target === undefined) return
-        if (sidebar.mounted.getSnapshot() === undefined || sidebar.mounted.getSnapshot() === null) return
-        sidebar.openTab(TAB_ID, { params: { href: target.href, title: anchor.textContent ?? 'Knowledge source' } })
+        if (target.chunkId === undefined) {
+          // Plain original-file link: keep the conversation and open the file
+          // in a new tab instead of navigating away.
+          window.open(target.href, '_blank', 'noopener,noreferrer')
+          event.preventDefault()
+          event.stopPropagation()
+          return
+        }
+        try {
+          sidebar.openTab(TAB_ID, { params: { href: target.href, title: anchor.textContent ?? 'Knowledge source' } })
+        } catch {
+          window.open(target.href, '_blank', 'noopener,noreferrer')
+        }
         event.preventDefault()
         event.stopPropagation()
       }
       document.addEventListener('click', onClick, true)
-      return () => { style.remove(); document.removeEventListener('click', onClick, true) }
+      // Guarantee the little original-file link beside every citation, even
+      // when the model only copied the first link from the tool output. Chat
+      // streams mutate the DOM per token, so coalesce full-document scans into
+      // one frame instead of running a query on every mutation record.
+      let linksScheduled = false
+      const ensureOriginalLinks = (): void => {
+        for (const anchor of document.querySelectorAll('a[href*="/knowledge/documents/"][href*="chunk="]')) {
+          if (anchor.nextElementSibling?.classList.contains('kb-original-link') === true) continue
+          try {
+            const url = new URL((anchor as HTMLAnchorElement).href)
+            url.searchParams.delete('chunk')
+            const link = document.createElement('a')
+            link.className = 'kb-original-link'
+            link.href = url.toString()
+            link.target = '_blank'
+            link.rel = 'noreferrer'
+            link.textContent = '↗ original'
+            anchor.after(link)
+          } catch {
+            // ignore malformed anchors
+          }
+        }
+      }
+      const scheduleOriginalLinks = (): void => {
+        if (linksScheduled) return
+        linksScheduled = true
+        const run = (): void => { linksScheduled = false; ensureOriginalLinks() }
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run)
+        else setTimeout(run, 50)
+      }
+      ensureOriginalLinks()
+      const observer = new MutationObserver(scheduleOriginalLinks)
+      observer.observe(document.body, { childList: true, subtree: true })
+
+      // First-run onboarding: show download/loading progress until every
+      // required model reports ready. Optional steps (the managed OCR
+      // pipeline) never keep the banner — or its 3-second poll — alive.
+      let banner: HTMLDivElement | undefined
+      let timer: ReturnType<typeof setInterval> | undefined
+      let disposed = false
+      const stopPolling = (): void => {
+        if (timer !== undefined) { clearInterval(timer); timer = undefined }
+      }
+      const renderSetup = (value: { ready: boolean; steps: Array<{ label: string; state: string; progress: number; optional?: boolean }> }): void => {
+        if (disposed) return
+        const required = value.steps.filter(step => step.optional !== true)
+        if (value.ready || required.length === 0) {
+          banner?.remove(); banner = undefined
+          stopPolling()
+          return
+        }
+        if (banner === undefined) {
+          banner = document.createElement('div')
+          banner.className = 'kb-setup-banner'
+          document.body.append(banner)
+        }
+        banner.replaceChildren()
+        const title = document.createElement('strong')
+        title.textContent = 'Setting up the knowledge base…'
+        banner.append(title)
+        for (const step of required) {
+          banner.append(document.createElement('br'))
+          banner.append(document.createTextNode(
+            `${step.state === 'ready' ? '✓' : step.state === 'downloading' ? `${step.progress}%` : step.state === 'error' ? '!' : '…'} ${step.label}`,
+          ))
+        }
+      }
+      const pollSetup = async (): Promise<void> => {
+        if (disposed) return
+        try {
+          const response = await fetch('/knowledge/setup-status', { credentials: 'same-origin' })
+          if (!response.ok) {
+            // 401/403 means no session for this page (e.g. the sign-in screen);
+            // retrying every 3s forever only adds noise. A later sign-in
+            // reloads the page and starts a fresh poll.
+            stopPolling()
+            return
+          }
+          const body = await response.json() as { ok?: boolean; value?: { ready: boolean; steps: Array<{ label: string; state: string; progress: number; optional?: boolean }> } }
+          if (body.ok === true && body.value !== undefined) renderSetup(body.value)
+        } catch {
+          // Plugin restarting or offline: keep the existing cadence.
+        }
+      }
+      timer = setInterval(() => { void pollSetup() }, 3000)
+      void pollSetup()
+      return () => {
+        disposed = true
+        stopPolling()
+        observer.disconnect(); style.remove(); document.removeEventListener('click', onClick, true)
+        banner?.remove()
+        banner = undefined
+      }
     })
   })
 }

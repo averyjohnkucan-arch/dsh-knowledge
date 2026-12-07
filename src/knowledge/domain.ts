@@ -81,6 +81,7 @@ export const baseConfigSchema = z.object({
   /** Proactive auto-retrieval on every user message. */
   autoRetrieve: z.boolean().optional(),
   autoRetrieveMode: z.enum(['first', 'every', 'manual']).optional(),
+  acknowledgeFirst: z.boolean().optional(),
   injectUsagePrompt: z.boolean().optional(),
   /** Every authenticated reader may search this base (admin-managed). */
   shared: z.boolean().optional(),
@@ -179,6 +180,8 @@ export const configOverridesSchema = z.object({
   embeddingModel: z.string().optional(),
   embeddingApiKey: z.string().optional(),
   rerankModel: z.string().optional(),
+  /** Candidate-pool cap for the configured reranker (0 = every candidate). */
+  rerankCandidates: z.number().int().gte(0).optional(),
   rerankBaseUrl: z.string().optional(),
   rerankApiKey: z.string().optional(),
   localRerankTimeoutMs: z.number().int().gte(10_000).lte(300_000).optional(),
@@ -215,6 +218,7 @@ export const configOverridesSchema = z.object({
   resumeInterruptedOnStartup: z.boolean().optional(),
   autoRetrieve: z.boolean().optional(),
   autoRetrieveMode: z.enum(['first', 'every', 'manual']).optional(),
+  acknowledgeFirst: z.boolean().optional(),
   autoRetrieveCitation: z.boolean().optional(),
   injectUsagePrompt: z.boolean().optional(),
   autoRetrieveWeight: z.number().int().gte(0).lte(5).optional(),
@@ -271,6 +275,7 @@ export interface ConfigOverrides {
   resumeInterruptedOnStartup?: boolean
   autoRetrieve?: boolean
   autoRetrieveMode?: 'first' | 'every' | 'manual'
+  acknowledgeFirst?: boolean
   autoRetrieveCitation?: boolean
   injectUsagePrompt?: boolean
   autoRetrieveWeight?: number

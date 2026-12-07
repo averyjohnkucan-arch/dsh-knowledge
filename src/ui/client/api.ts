@@ -345,6 +345,7 @@ export interface KnowledgeConfig {
   resumeInterruptedOnStartup: boolean
   autoRetrieve: boolean
   autoRetrieveMode?: 'first' | 'every' | 'manual'
+  acknowledgeFirst?: boolean
   /** Ask the model to cite auto-retrieve source labels (default true). */
   autoRetrieveCitation?: boolean
   injectUsagePrompt?: boolean

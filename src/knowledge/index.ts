@@ -55,7 +55,8 @@ import { AuthService } from './auth/service.js'
 import type { AuthStatus, Permission, SessionUser } from './auth/session.js'
 import * as authSession from './auth/session.js'
 import { originalCitationFor, type OriginalSourceCitation } from './citations.js'
-import { SUPPORTED_DOCUMENT_EXTENSIONS, extensionOf, mimeTypeForFileName } from './parse.js'
+import { SUPPORTED_DOCUMENT_EXTENSIONS, disposePdfParseWorker, extensionOf, mimeTypeForFileName } from './parse.js'
+import { disposeOvis } from './ovis.js'
 import {
   GraphClient,
   sharePointItemDigest,
@@ -294,6 +295,18 @@ interface IndexingFailure {
   readonly expireAt: number
 }
 
+/** One row of the first-run setup checklist returned by `setupStatus()`. */
+export interface SetupStep {
+  readonly id: string
+  readonly label: string
+  readonly state: 'ready' | 'downloading' | 'error' | 'pending'
+  /** 0–100 download/validation progress. */
+  readonly progress: number
+  readonly detail: string
+  /** Optional steps are reported but never keep `ready` false. */
+  readonly optional?: boolean
+}
+
 /** Raised by same-name conflict detection (`conflict: 'detect'`); the HTTP
  *  layer maps it to 409 Conflict so callers can re-submit with a strategy. */
 export class ConflictError extends Error {
@@ -490,6 +503,12 @@ export class KnowledgeService extends Service {
     void this.autoProvisionLocalModels()
     this.ctx.effect(() => () => disposeLocalRerankProcess(), 'knowledge: dispose local rerank process')
     this.ctx.effect(() => () => disposeOcrWorker(), 'knowledge: dispose OCR worker')
+    // OvisOCR3 runs as a managed Python worker and pdf-parse as a Worker
+    // thread; both are lazy, so they only exist after the first scanned/PDF
+    // import. Release them explicitly or a plugin reload leaks the process and
+    // its model memory.
+    this.ctx.effect(() => () => disposeOvis(), 'knowledge: dispose Ovis OCR worker')
+    this.ctx.effect(() => () => disposePdfParseWorker(), 'knowledge: dispose PDF parse worker')
     this.ctx.effect(() => () => this.mineruDeployment.dispose(), 'knowledge: dispose MinerU deployment')
     // Sessions/tickets are process-local; disposing them removes every
     // Kerberos ticket cache this process created.
@@ -3534,6 +3553,44 @@ export class KnowledgeService extends Service {
 
   listLocalModels(): Promise<LocalModelSummary[]> {
     return listLocalModels()
+  }
+
+  /** One-click onboarding state: what still needs downloading/loading. */
+  async setupStatus(): Promise<{
+    ready: boolean
+    steps: SetupStep[]
+  }> {
+    // Use the resolved config (global overrides included) so a model selected
+    // in the panel is reported, but keep onboarding usable when the durable
+    // store itself failed to open — the HTTP route is how the panel explains
+    // that failure.
+    const config = this.store === undefined ? this.baseConfig : this.getConfig()
+    const models = await this.listLocalModels()
+    const steps: SetupStep[] = []
+    const add = (id: string, label: string, modelId: string) => {
+      if (modelId === '') return
+      const model = models.find(entry => entry.id === modelId)
+      const state = model?.status === 'ready'
+        ? 'ready'
+        : model?.status === 'downloading' ? 'downloading'
+          : model?.status === 'error' || model?.status === 'unhealthy' ? 'error' : 'pending'
+      steps.push({ id, label, state, progress: Math.round(model?.progress ?? 0), detail: model?.message ?? modelId })
+    }
+    if (config.embeddingProvider === 'local') add('embedding', 'Embedding model (Qwen3 0.6B)', config.embeddingModel.trim())
+    if (config.rerankModel.startsWith('local:')) add('rerank', 'Reranker (bge-base)', config.rerankModel.slice('local:'.length).trim())
+    // OCR is optional: a library of text documents never needs the managed
+    // Ovis pipeline, so a missing install must not keep onboarding "not ready"
+    // (and the browser banner polling) forever.
+    const ocr = this.getOcrStatus()
+    steps.push({
+      id: 'ocr',
+      label: 'OCR pipeline (OvisOCR3)',
+      state: ocr.status === 'ready' ? 'ready' : 'pending',
+      progress: ocr.status === 'ready' ? 100 : 0,
+      detail: ocr.status === 'ready' ? 'detected' : (ocr.message || 'install the managed OvisOCR3 pipeline'),
+      optional: true,
+    })
+    return { ready: steps.every(step => step.optional === true || step.state === 'ready'), steps }
   }
 
   downloadLocalModel(id: string): Promise<LocalModelSummary> {

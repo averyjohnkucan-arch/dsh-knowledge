@@ -147,7 +147,7 @@ describe('model-facing knowledge tool contracts', () => {
   beforeEach(async () => {
     await harness.knowledge.setEnabled(true)
     await harness.knowledge.setEnabledBaseIds([])
-    await harness.knowledge.setConfig({ injectUsagePrompt: true })
+    await harness.knowledge.setConfig({ injectUsagePrompt: true, acknowledgeFirst: true })
   })
 
   it('lets an agent discover a bound directory and observes partial sync failures', async () => {
@@ -173,9 +173,23 @@ describe('model-facing knowledge tool contracts', () => {
   it('lists base names once and leaves behavioral guidance in the search tool (#36)', async () => {
     const assembly = await harness.ctx.systemPrompt.assemble()
     const usage = assembly.sections.find(section => section.name === 'knowledge:usage')
-    expect(usage?.text).toBe('Available knowledge bases: primary, foreign.')
-    expect(usage?.text).not.toContain('extraQueries')
-    expect(usage?.text).not.toContain('proactively')
+    const text = usage?.text ?? ''
+    // Names are paired with their ids so the model can target a base, and the
+    // guidance lives here rather than being duplicated by every tool schema.
+    expect(text).toContain(`Available internal knowledge bases: primary (${harness.primaryBase.id}), foreign (${harness.foreignBase.id}).`)
+    expect(text).toContain('Before searching or answering')
+    expect(text).toContain('Use them for questions about policies, reports, contracts')
+    expect(text).not.toContain('extraQueries')
+    expect(text).not.toContain('proactively')
+  })
+
+  it('omits the acknowledgement instruction when the operator turns it off', async () => {
+    await harness.knowledge.setConfig({ acknowledgeFirst: false })
+    const text = (await harness.ctx.systemPrompt.assemble()).sections
+      .find(section => section.name === 'knowledge:usage')?.text ?? ''
+    expect(text).toContain('Available internal knowledge bases:')
+    expect(text).not.toContain('Before searching or answering')
+    await harness.knowledge.setConfig({ acknowledgeFirst: true })
   })
 
   it('repairs malformed metadata in registered tool text and usage prompts (#51)', async () => {
@@ -222,7 +236,9 @@ describe('model-facing knowledge tool contracts', () => {
   it('honors per-base prompt preferences independently of search scope (#36)', async () => {
     await harness.knowledge.renameBase(harness.foreignBase.id, { config: { ...harness.foreignBase.config, injectUsagePrompt: false } })
     const assembly = await harness.ctx.systemPrompt.assemble()
-    expect(assembly.sections.find(section => section.name === 'knowledge:usage')?.text).toBe('Available knowledge bases: primary.')
+    const text = assembly.sections.find(section => section.name === 'knowledge:usage')?.text ?? ''
+    expect(text).toContain(`primary (${harness.primaryBase.id})`)
+    expect(text).not.toContain('foreign')
     expect(harness.knowledge.enabledBases().map(base => base.id)).toContain(harness.foreignBase.id)
     await harness.knowledge.renameBase(harness.foreignBase.id, { config: harness.foreignBase.config })
   })

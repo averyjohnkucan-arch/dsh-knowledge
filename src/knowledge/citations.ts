@@ -110,6 +110,8 @@ export function originalSourceUrl(
 
 export interface ParsedOriginalSourceUrl {
   readonly documentId: string
+  /** Chunk id carried by `?chunk=` (the sidebar's highlighted passage). */
+  readonly chunkId?: string
   /** Zero-based page index recovered from the one-based `#page` fragment. */
   readonly pageIndex?: number
 }
@@ -139,7 +141,15 @@ export function parseOriginalSourceUrl(href: string, expectedOrigin?: string): P
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined
   if (url.username !== '' || url.password !== '') return undefined
-  if (url.searchParams.size !== 1 || url.searchParams.get('inline') !== '1') return undefined
+  // `originalSourcePath` emits `inline=1` plus an optional `chunk=`; reject
+  // every other parameter so the parser and builder stay exact inverses.
+  if (url.searchParams.get('inline') !== '1') return undefined
+  for (const key of url.searchParams.keys()) {
+    if (key !== 'inline' && key !== 'chunk') return undefined
+  }
+  const chunkParam = url.searchParams.get('chunk')
+  if (chunkParam !== null && !/^[A-Za-z0-9_-]{1,160}$/.test(chunkParam)) return undefined
+  if (url.searchParams.getAll('chunk').length > 1) return undefined
 
   const segments = url.pathname.split('/')
   if (segments.length !== 5 || segments[0] !== '' || segments[1] !== 'knowledge'
@@ -155,12 +165,13 @@ export function parseOriginalSourceUrl(href: string, expectedOrigin?: string): P
   if (documentId.includes('/') || documentId.includes('\\') || documentId.includes('\0')) return undefined
   if (!isValidDocumentId(documentId)) return undefined
 
-  if (url.hash === '') return { documentId }
+  const chunkId = chunkParam ?? undefined
+  if (url.hash === '') return { documentId, ...(chunkId !== undefined ? { chunkId } : {}) }
   const match = /^#page=([1-9][0-9]{0,6})$/.exec(url.hash)
   if (match === null) return undefined
   const page = Number(match[1])
   if (!Number.isSafeInteger(page) || page < 1) return undefined
-  return { documentId, pageIndex: page - 1 }
+  return { documentId, ...(chunkId !== undefined ? { chunkId } : {}), pageIndex: page - 1 }
 }
 
 /** Every source span the model can see for a hit, in reading order. */

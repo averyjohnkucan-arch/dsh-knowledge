@@ -357,9 +357,23 @@ function safeLabelValue(value: string): string {
  *  clickable original-file link when the document still has its raw bytes. */
 export function citationOf(hit: SearchHit, original?: OriginalSourceCitation): string {
   const quote = hit.text.split('\n').map(line => `> ${line}`).join('\n')
-  const source = hit.heading !== undefined && hit.heading.length > 0
-    ? `${hit.documentTitle} / ${hit.heading}`
-    : hit.documentTitle
-  const link = original === undefined ? '' : ` [${original.label}](${original.href})`
-  return `${quote}\n>\n> — ${source}（baseId=${hit.baseId}; docId=${hit.docId}; chunkId=${hit.chunkId}）${link}`
+  // Titles/headings are attacker-controlled file metadata: a newline would
+  // break out of the blockquote and brackets could forge a Markdown link, so
+  // run them through the same bounded one-line sanitizer as the source labels.
+  const title = safeLabelValue(hit.documentTitle)
+  const heading = hit.heading !== undefined && hit.heading.length > 0 ? safeLabelValue(hit.heading) : ''
+  const source = heading.length > 0 ? `${title} / ${heading}` : title
+  let link = ''
+  if (original !== undefined) {
+    let originalHref = original.href
+    try {
+      const url = new URL(original.href)
+      url.searchParams.delete('chunk')
+      originalHref = url.toString()
+    } catch {
+      // keep the original href when it is not an absolute URL
+    }
+    link = ` [${original.label}](${original.href}) [↗ original](${originalHref})`
+  }
+  return ensureWellFormed(`${quote}\n>\n> — ${source}（baseId=${hit.baseId}; docId=${hit.docId}; chunkId=${hit.chunkId}）${link}`)
 }

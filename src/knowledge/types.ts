@@ -187,6 +187,7 @@ export interface BaseConfig {
   /** Whether this base participates in proactive retrieval. */
   readonly autoRetrieve?: boolean
   readonly autoRetrieveMode?: 'first' | 'every' | 'manual'
+  readonly acknowledgeFirst?: boolean
   /** Include this base in the optional system-prompt base list. */
   readonly injectUsagePrompt?: boolean
   /**
@@ -506,6 +507,7 @@ export interface KnowledgeConfig {
   /** Proactive auto-retrieval on every user message. */
   readonly autoRetrieve: boolean
   readonly autoRetrieveMode?: 'first' | 'every' | 'manual'
+  readonly acknowledgeFirst?: boolean
   /** Ask the model to cite the auto-retrieve source labels (default true). */
   readonly autoRetrieveCitation?: boolean
   /** Include the available-base list in the system prompt (default true). */

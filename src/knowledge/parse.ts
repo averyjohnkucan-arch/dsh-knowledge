@@ -533,6 +533,16 @@ function failAllPdfParsePending(error: Error): void {
   pdfParsePending.clear()
 }
 
+/** Terminate the lazy pdf-parse thread on plugin teardown. The thread is
+ *  unref'd, but an idle worker still owns its WASM heap for the life of the
+ *  host process (and survives a plugin reload). */
+export function disposePdfParseWorker(): void {
+  const worker = pdfParseWorker
+  pdfParseWorker = null
+  failAllPdfParsePending(new Error('pdf-parse worker disposed'))
+  if (worker !== null) void worker.terminate().catch(() => undefined)
+}
+
 function ensurePdfParseWorker(): Worker {
   if (pdfParseWorker !== null) return pdfParseWorker
   const worker = new Worker(fileURLToPath(new URL('./pdf-parse-worker.mjs', import.meta.url)))

@@ -350,6 +350,22 @@ describe('SharePoint Graph vocabulary', () => {
     expect(await client.resolveDrive('b!drive')).toMatchObject({ siteId: 'site-drive', driveId: 'b!drive' })
   })
 
+  it('refuses absolute pagination links outside the configured Graph origin', async () => {
+    const { server } = startFakeGraph()
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const address = server.address()
+    if (address === null || typeof address === 'string') throw new Error('missing fixture address')
+    cleanups.push(async () => { await new Promise<void>(resolve => server.close(() => resolve())) })
+    const client = new GraphClient({
+      tenantId: 'tenant', clientId: 'client', clientSecret: 'secret',
+      baseUrl: `http://127.0.0.1:${address.port}/v1.0`, tokenUrl: `http://127.0.0.1:${address.port}/token`,
+    })
+    // The app-only bearer token must never follow a server-supplied link to
+    // another origin (token exfiltration via a spoofed nextLink).
+    await expect(client.get('https://evil.example/v1.0/drives/x/root/delta')).rejects.toThrow(/configured origin/)
+    await expect(client.get(`http://127.0.0.1:${address.port}@evil.example/v1.0/x`)).rejects.toThrow(/configured origin/)
+  })
+
   it('caches app-only tokens between calls', async () => {
     const { server, seen } = startFakeGraph()
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))

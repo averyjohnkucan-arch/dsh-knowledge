@@ -89,8 +89,10 @@ async function handleRequest(service: KnowledgeService, req: IncomingMessage, re
     }
     if (isRawDownload(value)) {
       const { bytes, fileName, mimeType, inline } = value
+      const mime = mimeTypeForFileName(fileName, mimeType) ?? 'application/octet-stream'
+      const contentType = /^text\//i.test(mime) && !/charset=/i.test(mime) ? `${mime}; charset=utf-8` : mime
       res.writeHead(200, {
-        'content-type': mimeTypeForFileName(fileName, mimeType) ?? 'application/octet-stream',
+        'content-type': contentType,
         'content-disposition': inline === true
           ? `inline; filename*=UTF-8''${encodeURIComponent(fileName)}`
           : `attachment; filename*=UTF-8''${encodeURIComponent(fileName)}`,
@@ -286,7 +288,7 @@ async function filterDocuments<T extends { id: string }>(service: KnowledgeServi
 function requiredPermission(method: string, segments: string[]): Permission | undefined {
   const first = segments[0] ?? ''
   const isReadOnlyGet = method === 'GET' && [
-    'config', 'groups', 'stats', 'indexing-status', 'knowledge-toggle', 'default-base',
+    'config', 'groups', 'stats', 'indexing-status', 'knowledge-toggle', 'default-base', 'setup-status',
     'bases', 'documents', 'import-directory', 'reindex', 'local-model-status',
   ].includes(first)
   if (isReadOnlyGet) return 'read'
@@ -389,6 +391,8 @@ async function route(
     }
     return service.stats()
   }
+
+  if (segments[0] === 'setup-status' && method === 'GET') return service.setupStatus()
 
   // /local-model-status?model=...
   if (segments[0] === 'local-model-status' && method === 'GET') {
@@ -813,6 +817,14 @@ async function route(
     // used to surface as an internal TypeError reported as a 500.
     if (typeof body.query !== 'string' || body.query.trim() === '') {
       throw new InvalidRequestError('search requires a non-empty "query"')
+    }
+    // The service treats an over-long query as a programming error (500); it
+    // is a client mistake and belongs in the 400 bucket.
+    if (body.query.length > 2000) throw new InvalidRequestError('search query must not exceed 2000 characters')
+    const queries = optionalStringList(body.queries, 'queries')
+    if (queries !== undefined) {
+      if (queries.length > 16) throw new InvalidRequestError('queries must contain at most 16 entries')
+      if (queries.some(entry => entry.length > 2000)) throw new InvalidRequestError('each extra query must not exceed 2000 characters')
     }
     optionalStringList(body.baseIds, 'baseIds')
     if (body.baseId !== undefined && typeof body.baseId !== 'string') throw new InvalidRequestError('baseId must be a string')

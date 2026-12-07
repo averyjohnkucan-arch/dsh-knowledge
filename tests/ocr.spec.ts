@@ -1,10 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
 import { deflateSync } from 'node:zlib'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parseDocumentBuffer } from '../src/knowledge/parse.js'
 import { setLocalModelCacheDir } from '../src/knowledge/embed.js'
+import { resetOvisInstallCache } from '../src/knowledge/ovis.js'
 import {
   buildOcrUrl,
   DEFAULT_OCR_MIRROR,
@@ -145,27 +146,34 @@ describe('local OCR fallback', () => {
     const dir = await mkdtemp(join(tmpdir(), 'dsh-ocr-gate-'))
     vi.stubEnv('DSH_HOME', dir)
     setLocalModelCacheDir(dir)
+    resetOvisInstallCache()
     try {
-      const text = await ocrPdfText(makeScannedPdf(8, 4, 4))
-      expect(text).toBe('')
+      // No Ovis install: the engine is unavailable, not silently "no text".
+      // parsePdf() gates on isOcrReady() and keeps its own clear error.
+      await expect(ocrPdfText(makeScannedPdf(8, 4, 4))).rejects.toMatchObject({ code: 'ocr_unavailable' })
     } finally {
       setLocalModelCacheDir(undefined)
+      resetOvisInstallCache()
       await rm(dir, { recursive: true, force: true })
     }
   })
 
   it('reports an engine failure instead of claiming the document has no text', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'dsh-ocr-engine-'))
-    const ocrDir = join(dir, 'ocr')
-    await mkdir(ocrDir, { recursive: true })
-    // PaddleOCR's files exist, so the readiness gate passes and the OCR path is
-    // really taken. The worker, however, exists only as a build artifact — never
-    // beside src/ — so every page fails.
-    for (const name of ['ppocrv5_det.onnx', 'ppocrv5_rec.onnx', 'ppocrv5_dict.txt']) {
-      await writeFile(join(ocrDir, name), 'x')
-    }
+    // A managed Ovis installation whose worker exits immediately: discovery
+    // and readiness pass, so the OCR path is really taken and fails at runtime.
+    const root = join(dir, 'storages', 'knowledge-markdown-v1', 'ocr', 'ocr3')
+    const release = join(root, 'releases', 'r1')
+    await mkdir(join(release, 'venv', 'bin'), { recursive: true })
+    await mkdir(join(release, 'package', 'ovisocr3_pipeline'), { recursive: true })
+    await mkdir(join(root, 'models', 'm1'), { recursive: true })
+    const python = join(release, 'venv', 'bin', 'python')
+    await writeFile(python, '#!/bin/sh\nexit 1\n')
+    await chmod(python, 0o755)
+    await writeFile(join(root, 'models', 'm1', 'ovisocr3-installed.json'), '{}')
     vi.stubEnv('DSH_HOME', dir)
     setLocalModelCacheDir(dir)
+    resetOvisInstallCache()
     try {
       // The setup itself must hold, or this test would silently assert the gate.
       expect(isOcrReady()).toBe(true)
@@ -174,9 +182,10 @@ describe('local OCR fallback', () => {
       // models they already had (issue #17). The page must be big enough to be
       // rendered (a degenerate 4x4 page falls back to raster extraction, which
       // finds nothing and therefore attempts no recognition at all).
-      await expect(ocrPdfText(makeScannedPdf(8, 20, 20))).rejects.toThrow(/OCR could not process this document/)
+      await expect(ocrPdfText(makeScannedPdf(8, 20, 20))).rejects.toThrow(/OvisOCR3 worker exited|OCR could not process/)
     } finally {
       setLocalModelCacheDir(undefined)
+      resetOvisInstallCache()
       await rm(dir, { recursive: true, force: true })
     }
   })

@@ -92,13 +92,4 @@ describe('complete and bounded OCR rasters (#37)', () => {
     expect(mock.documentDestroyed).toHaveBeenCalledOnce()
   })
 
-  it('does not publish recognized text when a later page crashes the OCR child', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'dsh-ocr-complete-')); dirs.push(dir)
-    await mkdir(join(dir, 'ocr'))
-    for (const name of ['ppocrv5_det.onnx', 'ppocrv5_rec.onnx', 'ppocrv5_dict.txt']) await writeFile(join(dir, 'ocr', name), 'test')
-    setLocalModelCacheDir(dir)
-    mock.recognize.mockResolvedValueOnce('page one').mockRejectedValueOnce(Object.assign(new Error('child exited'), { code: 'ocr_process_crash' }))
-    await expect(ocrPdfText(new Uint8Array([1]))).rejects.toMatchObject({ code: 'ocr_process_crash' })
-    expect(mock.recognize).toHaveBeenCalledTimes(2)
-  })
 })

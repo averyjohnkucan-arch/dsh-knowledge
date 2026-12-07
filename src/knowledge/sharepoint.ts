@@ -174,6 +174,22 @@ export class GraphClient {
 
   /** GET a Graph path (relative) or an absolute next/delta link. */
   async get<T>(path: string, signal?: AbortSignal): Promise<T> {
+    const root = new URL(this.graphRoot())
+    // Absolute pagination links are followed with the app-only bearer token.
+    // A response (or a compromised/typo'd graph proxy) must never be able to
+    // redirect that credential to a different origin, so only the configured
+    // Graph origin may appear in an absolute link.
+    if (/^https?:\/\//i.test(path)) {
+      let absolute: URL
+      try {
+        absolute = new URL(path)
+      } catch {
+        throw new Error('Graph pagination link is not a valid URL')
+      }
+      if (absolute.origin !== root.origin || absolute.username !== '' || absolute.password !== '') {
+        throw new Error(`Graph pagination link points outside the configured origin (${root.origin})`)
+      }
+    }
     const token = await this.token()
     const url = /^https?:\/\//i.test(path)
       ? path

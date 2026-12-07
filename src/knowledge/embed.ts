@@ -837,12 +837,27 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
   })
 }
 
+/** Terminate the dedicated interactive-query process, if one was started. */
+function disposeQueryWorker(): void {
+  const worker = queryWorker
+  queryWorker = null
+  queryWorkerModel = null
+  for (const entry of queryPending.values()) entry.reject(new Error('query embedding process disposed'))
+  queryPending.clear()
+  if (worker !== null) {
+    try { worker.kill('SIGKILL') } catch { /* already gone */ }
+  }
+}
+
 /** Gracefully terminate the isolated embedding process during plugin teardown. */
 export async function disposeLocalModelWorker(): Promise<void> {
   clearIdleTimer()
   const reason = new Error('local embedding process disposed')
   const loads = [...localEmbeddingLoads.values()]
   for (const load of loads) load.controller.abort(reason)
+  // The query worker is a separate child that never idles out; without this it
+  // survives plugin teardown (and cache migration) holding a loaded model.
+  disposeQueryWorker()
   const worker = localWorker
   if (worker !== null) {
     await withTimeout(callWorker('shutdown', { modelId: localActiveModelId ?? '' }), LOCAL_RELEASE_ACK_TIMEOUT_MS).catch(() => {})
