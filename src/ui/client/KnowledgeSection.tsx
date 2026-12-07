@@ -16,6 +16,7 @@ import { KnowledgeApi } from './api.js'
 import { getTitlebarInset, subscribeTitlebarInset } from './titlebar-safe-area.js'
 import { EvidenceInspector, ProcessingSummary, SourceReferences, processingStageLabel } from './processing-evidence.js'
 import type {
+  AuthStatus,
   BaseSourceInfo,
   BaseStats,
   BaseSummary,
@@ -170,9 +171,142 @@ interface RecallEntry {
   time: number
 }
 
+/** Authentication gate: the deployment auth status decides whether the
+ *  sign-in screen or the workspace renders. `authMode: none` (the default)
+ *  goes straight to the workspace, exactly as before. */
 function PanelBody(props: { api: KnowledgeApi; t: Translate; onClose: () => void }): JSX.Element {
-  const titlebarInset = useSyncExternalStore(subscribeTitlebarInset, getTitlebarInset, () => 0)
   const { api, t, onClose } = props
+  const [auth, setAuth] = useState<AuthStatus | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  useEffect(() => {
+    let cancelled = false
+    // Older/partial embedders may expose only the retrieval API; treat them
+    // as a trusted local panel instead of blocking the whole workspace.
+    if (typeof api.authStatus !== 'function') {
+      setAuth({ mode: 'none', signedIn: true, canConfigure: true, bootstrap: false })
+      return () => { cancelled = true }
+    }
+    void api.authStatus().then(status => { if (!cancelled) setAuth(status) }).catch((failure: unknown) => {
+      if (!cancelled) setError(failure instanceof Error ? failure.message : String(failure))
+    })
+    return () => { cancelled = true }
+  }, [api])
+  if (auth === null) {
+    return (
+      <div style={style.panel} className="kb-panel-in" role="dialog" aria-modal="true" aria-label={t('nav')}>
+        <div className="kb-titlebar-band" style={style.titlebarBand} aria-hidden="true" />
+        <div style={style.header}>
+          <span style={style.headerLeft}><IconBook size={20} color={C.accent} /><span style={style.headerTitle}>{t('nav')}</span></span>
+          <button style={style.closeButton} onClick={onClose} title={t('close')} aria-label={t('close')}>✕</button>
+        </div>
+        <div style={{ ...style.empty, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8 }}>
+          {error ?? <><span className="kb-spinner" style={style.spinner} />{t('authLoading')}</>}
+        </div>
+      </div>
+    )
+  }
+  if (auth.mode !== 'none' && !auth.signedIn) {
+    return <SignInScreen api={api} t={t} status={auth} onClose={onClose} onSignedIn={setAuth} />
+  }
+  const signOut = async (): Promise<void> => {
+    await api.logout().catch(() => undefined)
+    const next = await api.authStatus().catch(() => null)
+    if (next !== null) setAuth(next)
+  }
+  return <KnowledgeWorkspace api={api} t={t} onClose={onClose} auth={auth} onSignOut={() => void signOut()} />
+}
+
+/** Local-password / domain sign-in (and first-run password setup). */
+function SignInScreen(props: {
+  api: KnowledgeApi
+  t: Translate
+  status: AuthStatus
+  onClose: () => void
+  onSignedIn: (status: AuthStatus) => void
+}): JSX.Element {
+  const { api, t, status, onClose, onSignedIn } = props
+  const bootstrap = status.mode === 'local' && status.bootstrap
+  const [username, setUsername] = useState('')
+  const [password, setPassword] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const submit = async (): Promise<void> => {
+    if (password.length === 0 || busy) return
+    setBusy(true)
+    setError('')
+    try {
+      const next = bootstrap
+        ? await api.setAdminPassword(password)
+        : await api.login(status.mode === 'ad' ? { username, password } : { password })
+      if (!next.signedIn) throw new Error(t('signInFailed'))
+      setPassword('')
+      onSignedIn(next)
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : String(failure))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <div style={style.panel} className="kb-panel-in" role="dialog" aria-modal="true" aria-label={t('signIn')}>
+      <div className="kb-titlebar-band" style={style.titlebarBand} aria-hidden="true" />
+      <div style={style.header}>
+        <span style={style.headerLeft}><IconBook size={20} color={C.accent} /><span style={style.headerTitle}>{t('nav')}</span></span>
+        <button style={style.closeButton} onClick={onClose} title={t('close')} aria-label={t('close')}>✕</button>
+      </div>
+      <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24, overflowY: 'auto' }}>
+        <form
+          style={{ width: 'min(360px, 100%)', display: 'flex', flexDirection: 'column', gap: 10 }}
+          onSubmit={event => { event.preventDefault(); void submit() }}
+        >
+          <div style={{ fontSize: 20, fontWeight: 700 }}>{t('signIn')}</div>
+          <div style={{ fontSize: 12.5, color: C.muted, lineHeight: 1.5 }}>
+            {bootstrap ? t('signInHintSetup') : status.mode === 'ad' ? t('signInHintAd') : t('signInHintLocal')}
+          </div>
+          {status.mode === 'ad' && (
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12, color: C.muted }}>
+              {t('username')}
+              <input
+                style={style.input}
+                value={username}
+                autoComplete="username"
+                autoFocus
+                onChange={event => setUsername(event.target.value)}
+              />
+            </label>
+          )}
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12, color: C.muted }}>
+            {bootstrap ? t('setAdminPassword') : t('password')}
+            <input
+              style={style.input}
+              type="password"
+              value={password}
+              autoComplete={bootstrap ? 'new-password' : 'current-password'}
+              autoFocus={status.mode !== 'ad'}
+              onChange={event => setPassword(event.target.value)}
+            />
+          </label>
+          {bootstrap && <div style={{ fontSize: 11.5, color: C.muted }}>{t('adminPasswordHint')}</div>}
+          {error !== '' && <div style={{ fontSize: 12, color: C.danger, lineHeight: 1.45 }}>{error}</div>}
+          <button type="submit" style={{ ...style.primary, justifyContent: 'center', padding: '8px 14px' }} disabled={busy || password.length === 0}>
+            {busy ? t('authLoading') : bootstrap ? t('setAdminPassword') : t('signIn')}
+          </button>
+          {status.mode === 'ad' && <div style={{ fontSize: 11, color: C.muted }}>{t('adSignInHint')}</div>}
+        </form>
+      </div>
+    </div>
+  )
+}
+
+function KnowledgeWorkspace(props: {
+  api: KnowledgeApi
+  t: Translate
+  onClose: () => void
+  auth: AuthStatus
+  onSignOut: () => void
+}): JSX.Element {
+  const titlebarInset = useSyncExternalStore(subscribeTitlebarInset, getTitlebarInset, () => 0)
+  const { api, t, onClose, auth, onSignOut } = props
   const panelRef = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
     const panel = panelRef.current!
@@ -1510,6 +1644,20 @@ function PanelBody(props: { api: KnowledgeApi; t: Translate; onClose: () => void
           )}
         </div>
         <span style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+          {auth.mode !== 'none' && auth.user !== undefined && (
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: C.muted, minWidth: 0 }} title={auth.user.name}>
+              <span style={{ maxWidth: 150, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {auth.user.name}
+              </span>
+              <button
+                type="button"
+                style={{ ...style.iconButton, padding: '3px 8px', fontSize: 11.5 }}
+                onClick={onSignOut}
+              >
+                {t('signOut')}
+              </button>
+            </span>
+          )}
           {toggle !== null && (
             <KnowledgeToggle
               enabled={toggle.enabled}
@@ -1623,6 +1771,14 @@ function PanelBody(props: { api: KnowledgeApi; t: Translate; onClose: () => void
                   <span style={{ fontSize: 15, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                     {selectedBase.name}
                   </span>
+                  {selectedBase.config?.shared === true && (
+                    <span style={{
+                      fontSize: 10.5, fontWeight: 600, color: C.accent, background: accentSoftText(),
+                      border: `1px solid ${C.accent}33`, borderRadius: 999, padding: '1px 8px', flexShrink: 0,
+                    }}>
+                      {t('shared')}
+                    </span>
+                  )}
                 </span>
                 <span style={style.actionsRow}>
                   {stats?.staleEmbeddings === true ? (
@@ -2053,6 +2209,7 @@ function PanelBody(props: { api: KnowledgeApi; t: Translate; onClose: () => void
               api={api}
               t={t}
               busy={busy}
+              canManageShared={auth.canConfigure}
               onSaved={() => void saveBaseConfig()}
             />
           </SidePanel>

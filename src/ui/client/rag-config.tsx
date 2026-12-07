@@ -34,11 +34,13 @@ interface PanelProps {
   api: KnowledgeApi
   t: Translate
   busy: boolean
+  /** True when the signed-in user may mark a base available to everyone. */
+  canManageShared?: boolean
   onSaved: () => void
 }
 
 export function RagConfigPanel(props: PanelProps): JSX.Element {
-  const { base, globalConfig, api, t, busy, onSaved } = props
+  const { base, globalConfig, api, t, busy, canManageShared = false, onSaved } = props
   // The panel edits one of two rows: this base's overrides or the global
   // defaults. The switch lives inside the panel so an existing base stays
   // selected while filling in defaults for base-less conversation searches.
@@ -47,6 +49,10 @@ export function RagConfigPanel(props: PanelProps): JSX.Element {
     ...globalConfig,
     ...(base.config ?? {}),
   }))
+  // `shared` is not a retrieval setting, so it lives outside the
+  // KnowledgeConfig form values and is saved as a per-base flag.
+  const [shared, setShared] = useState(base.config?.shared === true)
+  useEffect(() => { setShared(base.config?.shared === true) }, [base.id, base.config?.shared])
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [localStatus, setLocalStatus] = useState<LocalModelStatus | null>(null)
   const [suggestions, setSuggestions] = useState<ModelSuggestions>({ embedding: [], local: [], rerank: [], ollamaEmbedding: [], ollamaVision: [] })
@@ -179,6 +185,7 @@ export function RagConfigPanel(props: PanelProps): JSX.Element {
   }
 
   const dirty = JSON.stringify(values) !== JSON.stringify(initial)
+    || (scope === 'base' && canManageShared && shared !== (base.config?.shared === true))
   const processorDirty = (['documentProcessorProvider', 'mineruLocalUrl', 'mineruLocalApiKey', 'mineruTier'] as const)
     .some(key => values[key] !== initial[key])
   const checkProcessor = async (): Promise<void> => {
@@ -299,6 +306,7 @@ export function RagConfigPanel(props: PanelProps): JSX.Element {
         ;(overrides as Record<string, unknown>)[key] = value === globalConfig[key] && typeof value === 'string' ? '' : value
       }
     }
+    if (canManageShared) overrides.shared = shared
     try {
       await api.updateBase(base.id, { config: overrides })
       onSaved()
@@ -338,6 +346,23 @@ export function RagConfigPanel(props: PanelProps): JSX.Element {
             {' · '}{t('searchMode')}: {t(SEARCH_MODE_LABEL[baseInitial.searchMode])}
             {' · '}{t('threshold')}: {baseInitial.similarityThreshold.toFixed(2)}
           </div>
+        )}
+        {scope === 'base' && canManageShared && (
+          <label style={{
+            display: 'flex', alignItems: 'flex-start', gap: 8, padding: '10px 0 14px',
+            borderBottom: `1px solid ${C.border}`, marginBottom: 14, cursor: 'pointer',
+          }}>
+            <input
+              type="checkbox"
+              checked={shared}
+              style={{ marginTop: 2 }}
+              onChange={event => setShared(event.target.checked)}
+            />
+            <span>
+              <span style={{ fontSize: 13, fontWeight: 600, color: C.text }}>{t('availableToEveryone')}</span>
+              <span style={{ display: 'block', fontSize: 11.5, color: C.muted, lineHeight: 1.5 }}>{t('sharedHint')}</span>
+            </span>
+          </label>
         )}
         {/* 文档处理 */}
         <Section title={t('docProcessing')} hint={t('docProcessingHint')}>
@@ -894,7 +919,7 @@ export function RagConfigPanel(props: PanelProps): JSX.Element {
         <button
           style={{ ...style.ghostButton, opacity: dirty ? 1 : 0.45 }}
           disabled={!dirty || busy}
-          onClick={() => setValues(initial)}
+          onClick={() => { setValues(initial); setShared(base.config?.shared === true); setSaveError(null) }}
         >
           <IconRefresh size={13} />{t('reset')}
         </button>

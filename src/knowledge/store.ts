@@ -236,6 +236,10 @@ export interface Store {
   getDefaultBaseId(): string | undefined
   setDefaultBaseId(baseId: string | undefined): Promise<void>
 
+  /** scrypt hash of the local admin password; absent until first-run setup. */
+  getAdminPasswordHash(): string | undefined
+  setAdminPasswordHash(hash: string | undefined): Promise<void>
+
   close(): Promise<void>
 }
 
@@ -716,12 +720,21 @@ class DomainStore implements Store {
     return this.writeGlobal({ defaultBaseId: baseId })
   }
 
+  getAdminPasswordHash(): string | undefined {
+    return this.readGlobal().adminPasswordHash
+  }
+
+  setAdminPasswordHash(hash: string | undefined): Promise<void> {
+    return this.writeGlobal({ adminPasswordHash: hash })
+  }
+
   private readGlobal(): {
     overrides: ConfigOverrides
     groups: string[]
     enabled: boolean
     enabledBaseIds: string[]
     defaultBaseId: string | undefined
+    adminPasswordHash: string | undefined
   } {
     const global = this.domain.global.get() as {
       overrides?: ConfigOverrides
@@ -729,6 +742,7 @@ class DomainStore implements Store {
       enabled?: boolean
       enabledBaseIds?: string[]
       defaultBaseId?: string
+      adminPasswordHash?: string
     }
     return {
       overrides: global.overrides ?? {},
@@ -736,6 +750,7 @@ class DomainStore implements Store {
       enabled: global.enabled ?? true,
       enabledBaseIds: global.enabledBaseIds ?? [],
       defaultBaseId: global.defaultBaseId,
+      adminPasswordHash: global.adminPasswordHash,
     }
   }
 
@@ -752,6 +767,7 @@ class DomainStore implements Store {
     enabled?: boolean
     enabledBaseIds?: string[]
     defaultBaseId?: string
+    adminPasswordHash?: string
   }): Promise<void> {
     const next = this.globalWriteChain.then(async () => {
       const current = this.readGlobal()
@@ -783,6 +799,7 @@ class MemoryStore implements Store {
   private enabled = true
   private enabledBaseIds: string[] = []
   private defaultBaseId: string | undefined
+  private adminPasswordHash: string | undefined
 
   listBases(): KnowledgeBase[] {
     return [...this.bases.values()]
@@ -1055,6 +1072,14 @@ class MemoryStore implements Store {
 
   async setDefaultBaseId(baseId: string | undefined): Promise<void> {
     this.defaultBaseId = baseId
+  }
+
+  getAdminPasswordHash(): string | undefined {
+    return this.adminPasswordHash
+  }
+
+  async setAdminPasswordHash(hash: string | undefined): Promise<void> {
+    this.adminPasswordHash = hash
   }
 
   async close(): Promise<void> {}

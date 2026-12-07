@@ -1,0 +1,378 @@
+/**
+ * Authentication service: mode selection, first-run/local-admin setup, AD
+ * sign-in, in-memory sessions and permission checks.
+ *
+ * Sessions and Kerberos ticket caches are process-local by design. Restarting
+ * the Harness invalidates every AD session (its ticket cache dies with the
+ * process); the local admin password hash is the only durable credential.
+ * @module dsh-knowledge/knowledge/auth/service
+ */
+
+import { readFile } from 'node:fs/promises'
+import type { Config } from '../config.js'
+import type { Store } from '../store.js'
+import type { AuthMode } from '../types.js'
+import {
+  ALL_PERMISSIONS,
+  canConfigure,
+  publicUser,
+  SessionRegistry,
+  tokenFromCookie,
+  type AuthStatus,
+  type Permission,
+  type SessionUser,
+} from './session.js'
+import { MockAdBackend, SambaAdBackend, type AdBackend } from './ad.js'
+import { hashPassword, verifyPassword } from './local.js'
+import { EMPTY_POLICY, loadPolicy, permissionsFor, policyGroups, type GroupPolicy } from './policy.js'
+
+/** Local-admin sessions: long enough for a workday, refreshed by signing in. */
+const LOCAL_SESSION_MS = 8 * 60 * 60_000
+const LOGIN_WINDOW_MS = 60_000
+const MAX_LOGIN_FAILURES = 10
+
+export interface AuthLogger {
+  warn(message: string): void
+  error(message: string): void
+}
+
+export interface AuthDeps {
+  store: () => Store | undefined
+  config: () => Config
+  logger: AuthLogger
+}
+
+export interface LoginResult {
+  readonly token: string
+  readonly expiresAt: number
+  readonly user: SessionUser
+  /** Session lifetime for the cookie's Max-Age. */
+  readonly maxAgeSeconds: number
+}
+
+/** Operator-supplied AD settings file (`adConfigPath`). */
+export interface AdFileConfig {
+  realm: string
+  domainController: string
+  groupPolicyFile?: string
+  sessionMinutes?: number
+  kinitPath?: string
+  pythonPath?: string
+  workerPath?: string
+  timeoutMs?: number
+}
+
+/** An HTTP-level authentication failure mapped to a status + stable code. */
+export class AuthError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+  ) {
+    super(message)
+    this.name = 'AuthError'
+  }
+}
+
+export class AuthService {
+  private readonly sessions = new SessionRegistry()
+  private ad: AdBackend | undefined
+  private policy: GroupPolicy = EMPTY_POLICY
+  private adSessionMinutes = 10
+  private ready = false
+  private initError: string | undefined
+  private timer: NodeJS.Timeout | undefined
+  private readonly failures = new Map<string, { count: number; until: number }>()
+
+  constructor(private readonly deps: AuthDeps) {}
+
+  /** Resolve the deployment auth mode; the schema fills `none`, but tests
+   *  construct partial config literals. */
+  mode(): AuthMode {
+    return this.deps.config().authMode ?? 'none'
+  }
+
+  get backend(): AdBackend | undefined {
+    return this.ad
+  }
+
+  get groupPolicy(): GroupPolicy {
+    return this.policy
+  }
+
+  get unavailableReason(): string | undefined {
+    return this.initError
+  }
+
+  /** Load the AD backend and group policy. Failure leaves the service alive
+   *  (so the panel can explain the problem) but every AD sign-in fails closed. */
+  async initialize(): Promise<void> {
+    if (this.ready) return
+    this.ready = true
+    if (this.mode() !== 'ad') return
+    const config = this.deps.config()
+    let adFile: AdFileConfig | undefined
+    try {
+      if ((config.adBackend ?? 'samba') === 'mock') {
+        const file = (config.adMockFile ?? '').trim()
+        if (file === '') throw new Error('adBackend is "mock" but adMockFile is empty')
+        this.ad = await MockAdBackend.load(file)
+        this.policy = await this.loadPolicyFile(config.adGroupPolicyFile)
+        return
+      }
+      const path = (config.adConfigPath ?? '').trim()
+      if (path === '') throw new Error('authMode is "ad" but adConfigPath is empty')
+      adFile = JSON.parse(await readFile(path, 'utf8')) as AdFileConfig
+      if (typeof adFile.realm !== 'string' || adFile.realm.trim() === '') throw new Error('AD config requires a realm')
+      if (typeof adFile.domainController !== 'string' || adFile.domainController.trim() === '') {
+        throw new Error('AD config requires a domainController')
+      }
+      this.policy = await this.loadPolicyFile(config.adGroupPolicyFile || adFile.groupPolicyFile)
+      this.adSessionMinutes = clampMinutes(adFile.sessionMinutes)
+      this.ad = new SambaAdBackend({
+        realm: adFile.realm.trim(),
+        domainController: adFile.domainController.trim(),
+        policyGroups: policyGroups(this.policy),
+        ...(adFile.kinitPath !== undefined ? { kinitPath: adFile.kinitPath } : {}),
+        ...(adFile.pythonPath !== undefined ? { pythonPath: adFile.pythonPath } : {}),
+        ...(adFile.workerPath !== undefined ? { workerPath: adFile.workerPath } : {}),
+        ...(adFile.timeoutMs !== undefined ? { timeoutMs: adFile.timeoutMs } : {}),
+        ticketLifetimeMinutes: this.adSessionMinutes,
+      })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      this.initError = message
+      this.deps.logger.error(`knowledge: AD authentication is unavailable: ${message}`)
+    }
+    this.timer = setInterval(() => this.sweep(), 30_000)
+    this.timer.unref()
+  }
+
+  private async loadPolicyFile(path: string | undefined): Promise<GroupPolicy> {
+    const file = (path ?? '').trim()
+    if (file === '') return EMPTY_POLICY
+    return await loadPolicy(file)
+  }
+
+  /** Resolve the caller from the session cookie (or the trusted local admin). */
+  authenticate(req: { headers: { cookie?: string } }): SessionUser | undefined {
+    if (this.mode() === 'none') return this.localAdminUser()
+    return this.sessions.get(tokenFromCookie(req.headers.cookie))?.user
+  }
+
+  /** Resolve a raw session token (internal callers/tests). */
+  userForToken(token: string | undefined): SessionUser | undefined {
+    return this.sessions.get(token)?.user
+  }
+
+  authStatus(req: { headers: { cookie?: string } }): AuthStatus {
+    if (this.mode() === 'none') {
+      const user = this.localAdminUser()
+      return { mode: 'none', signedIn: true, user: publicUser(user), canConfigure: true, bootstrap: false }
+    }
+    const user = this.authenticate(req)
+    const bootstrap = this.mode() === 'local' && this.adminHash() === undefined
+    return {
+      mode: this.mode(),
+      signedIn: user !== undefined,
+      ...(user !== undefined ? { user: publicUser(user) } : {}),
+      canConfigure: user !== undefined && canConfigure(user),
+      bootstrap,
+    }
+  }
+
+  requireUser(req: { headers: { cookie?: string } }): SessionUser {
+    const user = this.authenticate(req)
+    if (user === undefined) throw new AuthError(401, 'unauthorized', 'Sign in to continue')
+    return user
+  }
+
+  requirePermission(req: { headers: { cookie?: string } }, permission: Permission): SessionUser {
+    const user = this.requireUser(req)
+    if (this.mode() === 'none') return user
+    if (!user.permissions.includes(permission)) {
+      throw new AuthError(403, 'forbidden', `Your account lacks the "${permission}" permission`)
+    }
+    return user
+  }
+
+  /** Sign a user in. Returns a cookie token; the caller sets the header. */
+  async login(username: string, password: string, peer = ''): Promise<LoginResult> {
+    const mode = this.mode()
+    if (mode === 'none') throw new AuthError(400, 'auth_disabled', 'Authentication is disabled on this reader')
+    this.assertNotRateLimited(username, peer)
+    let user: SessionUser
+    let maxAgeSeconds: number
+    if (mode === 'local') {
+      const stored = this.adminHash()
+      if (stored === undefined) {
+        throw new AuthError(409, 'password_required', 'Set the admin password before signing in')
+      }
+      if (!verifyPassword(String(password ?? ''), stored)) {
+        this.recordFailure(username, peer)
+        throw new AuthError(401, 'invalid_credentials', 'Incorrect password')
+      }
+      user = this.localAdminUser()
+      maxAgeSeconds = Math.floor(LOCAL_SESSION_MS / 1_000)
+    } else {
+      if (this.ad === undefined) {
+        throw new AuthError(503, 'auth_unavailable', 'Active Directory is not available on this reader')
+      }
+      let result: { principal: string; ticket: string }
+      try {
+        result = await this.ad.login(username, password)
+      } catch {
+        this.recordFailure(username, peer)
+        throw new AuthError(401, 'invalid_credentials', 'Domain sign-in failed')
+      }
+      const ticket = result.ticket
+      let groups: string[]
+      try {
+        groups = await this.ad.groups(ticket)
+      } catch {
+        // A reachable KDC but an unavailable LDAP/group service is an outage,
+        // not a wrong password. Fail closed either way.
+        await this.ad.dispose(ticket).catch(() => undefined)
+        throw new AuthError(503, 'auth_unavailable', 'AD group membership could not be resolved')
+      }
+      const permissions = permissionsFor(groups, this.policy)
+      if (permissions.length === 0) {
+        await this.ad.dispose(ticket).catch(() => undefined)
+        this.recordFailure(username, peer)
+        throw new AuthError(403, 'no_permissions', 'Your account is not in a Knowledge group')
+      }
+      user = {
+        id: result.principal.toLowerCase(),
+        name: result.principal,
+        kind: 'ad',
+        groups,
+        permissions,
+        ticket,
+      }
+      maxAgeSeconds = this.adSessionMinutes * 60
+    }
+    const ttlMs = maxAgeSeconds * 1_000
+    const record = this.sessions.create(user, ttlMs)
+    this.failures.delete(attemptKey(username, peer))
+    return { token: record.token, expiresAt: record.expiresAt, user, maxAgeSeconds }
+  }
+
+  /** Invalidate one session and its Kerberos ticket cache. */
+  async logout(token: string | undefined): Promise<boolean> {
+    const record = this.sessions.delete(token)
+    if (record === undefined) return false
+    if (record.user.ticket !== undefined && this.ad !== undefined) {
+      await this.ad.dispose(record.user.ticket).catch(() => undefined)
+    }
+    return true
+  }
+
+  /**
+   * Set/replace the local admin password. First-run setup is allowed without a
+   * session; later changes need an existing session with `settings`.
+   */
+  async setAdminPassword(password: string, actor?: SessionUser): Promise<SessionUser> {
+    if (this.mode() !== 'local') throw new AuthError(400, 'auth_disabled', 'The admin password is only used in local mode')
+    const store = this.deps.store()
+    if (store === undefined) throw new AuthError(503, 'storage_unavailable', 'Knowledge storage is unavailable')
+    const existing = store.getAdminPasswordHash()
+    if (existing !== undefined && (actor === undefined || !actor.permissions.includes('settings'))) {
+      throw new AuthError(403, 'forbidden', 'Sign in as the administrator to change the password')
+    }
+    let hash: string
+    try {
+      hash = hashPassword(String(password ?? ''))
+    } catch (error) {
+      throw new AuthError(400, 'invalid_request', error instanceof Error ? error.message : String(error))
+    }
+    await store.setAdminPasswordHash(hash)
+    if (existing === undefined) {
+      // First-run setup signs the operator in immediately.
+      return this.localAdminUser()
+    }
+    return actor ?? this.localAdminUser()
+  }
+
+  /** Current group policy, for a `policy`-permission admin view. */
+  policySnapshot(): { groups: GroupPolicy } {
+    return { groups: this.policy }
+  }
+
+  /** Start a session for a user after a successful non-login action. */
+  createSession(user: SessionUser, maxAgeSeconds: number): LoginResult {
+    const record = this.sessions.create(user, maxAgeSeconds * 1_000)
+    return { token: record.token, expiresAt: record.expiresAt, user, maxAgeSeconds }
+  }
+
+  async dispose(): Promise<void> {
+    if (this.timer !== undefined) clearInterval(this.timer)
+    this.timer = undefined
+    const records = this.sessions.clear()
+    await Promise.all(records.map(record => record.user.ticket !== undefined && this.ad !== undefined
+      ? this.ad.dispose(record.user.ticket).catch(() => undefined)
+      : Promise.resolve()))
+  }
+
+  private sweep(): void {
+    for (const record of this.sessions.sweep()) {
+      if (record.user.ticket !== undefined && this.ad !== undefined) {
+        void this.ad.dispose(record.user.ticket).catch(() => undefined)
+      }
+    }
+    const now = Date.now()
+    for (const [key, entry] of this.failures) if (entry.until <= now) this.failures.delete(key)
+  }
+
+  private localAdminUser(): SessionUser {
+    return {
+      id: 'local-admin',
+      name: 'Local admin',
+      kind: 'local',
+      groups: [],
+      permissions: [...ALL_PERMISSIONS],
+    }
+  }
+
+  private adminHash(): string | undefined {
+    return this.deps.store()?.getAdminPasswordHash()
+  }
+
+  private assertNotRateLimited(username: string, peer: string): void {
+    const now = Date.now()
+    for (const key of attemptKeys(username, peer)) {
+      const entry = this.failures.get(key)
+      if (entry !== undefined && entry.until > now && entry.count >= MAX_LOGIN_FAILURES) {
+        throw new AuthError(429, 'rate_limited', 'Too many sign-in attempts; wait a minute and try again')
+      }
+    }
+  }
+
+  private recordFailure(username: string, peer: string): void {
+    const now = Date.now()
+    for (const key of attemptKeys(username, peer)) {
+      const entry = this.failures.get(key)
+      this.failures.set(key, entry !== undefined && entry.until > now
+        ? { count: entry.count + 1, until: entry.until }
+        : { count: 1, until: now + LOGIN_WINDOW_MS })
+    }
+    // Nothing sweeps this map in local/mock mode (no ticket timer), so keep
+    // it bounded under a spray of distinct usernames/peers.
+    if (this.failures.size > 10_000) {
+      for (const [key, entry] of this.failures) if (entry.until <= now) this.failures.delete(key)
+    }
+  }
+}
+
+function attemptKey(username: string, peer: string): string {
+  return `${username.trim().toLowerCase()}\u0000${peer}`
+}
+
+function attemptKeys(username: string, peer: string): string[] {
+  const account = username.trim().toLowerCase()
+  return peer === '' ? [`${account}\u0000`] : [`${account}\u0000${peer}`, `${account}\u0000`]
+}
+
+function clampMinutes(value: number | undefined): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 10
+  return Math.min(60, Math.max(1, Math.trunc(value)))
+}

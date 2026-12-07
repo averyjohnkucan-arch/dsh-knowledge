@@ -13,6 +13,13 @@ export function requireBaseEnabled(knowledge: KnowledgeService, baseId: string):
   if (scope !== undefined && !scope.includes(baseId)) {
     throw new Error(`knowledge base "${baseId}" is not enabled`)
   }
+  // Tool calls carry no browser session, so in AD mode they cannot present a
+  // Kerberos ticket. SMB-backed bases that are not shared therefore stay
+  // invisible to models; the panel (where a user is signed in) is the only
+  // place those documents can be read.
+  if (!knowledge.baseVisibleToService(baseId)) {
+    throw new Error(`knowledge base "${baseId}" requires a signed-in user with file-server access; search it in the Knowledge panel`)
+  }
 }
 
 export function requireDocumentEnabled(knowledge: KnowledgeService, documentId: string) {
@@ -31,8 +38,9 @@ export function registerToolAccess(ctx: Context): void {
     text: () => {
       if (!knowledge.isEnabled()) return ''
       const bases = knowledge.resolveInvocationScope().enabled.filter(base => knowledge.getConfigFor(base.id).injectUsagePrompt !== false)
-      if (bases.length === 0) return ''
-      const names = bases.map(base => base.name).join(', ')
+      const visible = bases.filter(base => knowledge.baseVisibleToService(base.id))
+      if (visible.length === 0) return ''
+      const names = visible.map(base => base.name).join(', ')
       return ensureWellFormed('Available knowledge bases: ' + names + '.')
     },
   })

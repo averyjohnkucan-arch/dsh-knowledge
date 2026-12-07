@@ -9,7 +9,7 @@
 import Schema from '@deepseek-ai/schemastery'
 import { clampInt } from './bounds.js'
 import type { ConfigOverrides } from './domain.js'
-import type { BaseConfig, EmbeddingProvider, KnowledgeConfig, SearchMode } from './types.js'
+import type { AclMode, AuthMode, BaseConfig, EmbeddingProvider, KnowledgeConfig, SearchMode } from './types.js'
 import type { DocumentProcessor, MineruTier } from './processing-types.js'
 
 export interface Config {
@@ -107,6 +107,23 @@ export interface Config {
    * 0 keeps the models hot forever (fastest, at the cost of resident memory).
    */
   localWorkerIdleTimeoutMs: number
+  /**
+   * Authentication for the panel and `/knowledge/*` HTTP surface:
+   * `none` (trusted local, default), `local` (scrypt admin password), or
+   * `ad` (Kerberos sign-in + Samba LDAP groups + SMB document ACLs).
+   * Deployment-level: not editable from the browser panel.
+   */
+  authMode?: AuthMode
+  /** Per-user ACL strategy for AD retrieval (`postfilter` default). */
+  aclMode?: AclMode
+  /** JSON file with realm/domain controller/policy path for `authMode: ad`. */
+  adConfigPath?: string
+  /** `samba` (production) or `mock` (JSON-backed development/test backend). */
+  adBackend?: 'samba' | 'mock'
+  /** JSON principal map for `adBackend: mock`. */
+  adMockFile?: string
+  /** Group policy file override; defaults to the AD config's groupPolicyFile. */
+  adGroupPolicyFile?: string
 }
 
 export const Config: Schema<Config> = Schema.object({
@@ -156,6 +173,12 @@ export const Config: Schema<Config> = Schema.object({
   injectUsagePrompt: Schema.boolean().default(true),
   autoRetrieveWeight: Schema.number().default(3),
   localWorkerIdleTimeoutMs: Schema.number().default(60000),
+  authMode: Schema.union(['none', 'local', 'ad']).default('none'),
+  aclMode: Schema.union(['prefilter', 'postfilter']).default('postfilter'),
+  adConfigPath: Schema.string().default(''),
+  adBackend: Schema.union(['samba', 'mock']).default('samba'),
+  adMockFile: Schema.string().default(''),
+  adGroupPolicyFile: Schema.string().default(''),
 })
 
 /** Resolve a full config from deployment defaults plus runtime overrides. */

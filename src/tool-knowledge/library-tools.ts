@@ -77,6 +77,7 @@ export function registerLibraryTools(ctx: Context): void {
       }
       return {
         bases: knowledge.enabledBases()
+          .filter(base => knowledge.baseVisibleToService(base.id))
           .map(base => ({
             id: base.id,
             name: base.name,
@@ -315,7 +316,9 @@ export function registerLibraryTools(ctx: Context): void {
       if (args.baseId !== undefined) requireBaseEnabled(knowledge, args.baseId)
       const stats = args.baseId !== undefined
         ? knowledge.stats(args.baseId)
-        : aggregateStats(knowledge.resolveInvocationScope().enabled.map(base => knowledge.stats(base.id)))
+        : aggregateStats(knowledge.resolveInvocationScope().enabled
+          .filter(base => knowledge.baseVisibleToService(base.id))
+          .map(base => knowledge.stats(base.id)))
       return {
         documentCount: stats.documentCount,
         chunkCount: stats.chunkCount,

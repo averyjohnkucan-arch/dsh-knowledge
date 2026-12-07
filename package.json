@@ -67,6 +67,7 @@
     "LICENSE",
     "docs/releases",
     "docs/mineru-self-hosted.md",
+    "docs/authentication.md",
     "benchmarks",
     "scripts",
     "pnpm-workspace.yaml"

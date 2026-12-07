@@ -50,6 +50,10 @@ import { disposeLocalRerankProcess, setLocalRerankIdleTimeoutMs } from './local-
 import { downloadOcrModels, disposeOcrWorker, getOcrModelStatus, removeOcrModels, type OcrModelStatus } from './ocr.js'
 import { fetchUrlDocument } from './url-document.js'
 import { knowledgeRoute } from './http.js'
+import { AccessController } from './acl.js'
+import { AuthService } from './auth/service.js'
+import type { AuthStatus, Permission, SessionUser } from './auth/session.js'
+import * as authSession from './auth/session.js'
 import { originalCitationFor, type OriginalSourceCitation } from './citations.js'
 import { SUPPORTED_DOCUMENT_EXTENSIONS, extensionOf, mimeTypeForFileName } from './parse.js'
 import { searchTextOf } from './retrieval.js'
@@ -67,10 +71,12 @@ import {
   type OllamaPullStatus,
 } from './ollama.js'
 import type {
+  AclMode,
   AddFileDocumentRequest,
   AddFilesRequest,
   AddFilesResult,
   AddTextDocumentRequest,
+  AuthMode,
   BaseConfig,
   BaseSourceInfo,
   BaseStats,
@@ -98,6 +104,7 @@ import type {
   KnowledgeConfig,
   KnowledgeDocument,
   SearchHit,
+  SearchFilter,
   SearchRequest,
   SearchResult,
   PathImportResult,
@@ -346,12 +353,75 @@ export class KnowledgeService extends Service {
   private readonly processingQueue = new ProcessingQueue()
   private readonly processingProgress = new Map<string, ProcessingProgress>()
   private readonly processingControllers = new Map<string, AbortController>()
+  /** Authentication/session authority for the HTTP panel. */
+  private readonly authService: AuthService
+  /** Per-user document permission decisions for AD retrieval. */
+  private readonly access: AccessController
 
   constructor(ctx: Context, config: Config) {
     super(ctx, 'knowledge')
     this.baseConfig = config
+    this.authService = new AuthService({
+      store: () => this.store,
+      config: () => this.baseConfig,
+      logger: ctx.logger,
+    })
+    this.access = new AccessController({
+      store: () => this.requireStore(),
+      authMode: () => this.authMode,
+      ad: () => this.authService.backend,
+    })
     this.storeReady = new Promise<void>(resolve => { this.resolveStore = resolve })
     ctx.effect(() => ctx.webServer.register(knowledgeRoute(this)), 'knowledge: /knowledge route')
+  }
+
+  get auth(): AuthService { return this.authService }
+
+  /** Deployment authentication mode; never changed by browser settings. */
+  get authMode(): AuthMode { return this.baseConfig.authMode ?? 'none' }
+
+  /** Per-user ACL ordering (`postfilter` by default). */
+  get aclMode(): AclMode { return this.baseConfig.aclMode ?? 'postfilter' }
+
+  /** Run the AD backend/policy bootstrap once the store is available. */
+  private async initializeAuth(): Promise<void> {
+    try {
+      await this.authService.initialize()
+    } catch (error) {
+      this.ctx.logger.error(`knowledge: authentication initialization failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  authStatus(req: { headers: { cookie?: string } }): AuthStatus {
+    return this.authService.authStatus(req)
+  }
+
+  requirePermission(req: { headers: { cookie?: string } }, permission: Permission): SessionUser {
+    return this.authService.requirePermission(req, permission)
+  }
+
+  login(username: string, password: string, peer?: string) {
+    return this.authService.login(username, password, peer)
+  }
+
+  logout(token: string | undefined) {
+    return this.authService.logout(token)
+  }
+
+  setAdminPassword(password: string, actor?: SessionUser) {
+    return this.authService.setAdminPassword(password, actor)
+  }
+
+  createSessionFor(user: SessionUser, maxAgeSeconds: number) {
+    return this.authService.createSession(user, maxAgeSeconds)
+  }
+
+  userForToken(token: string | undefined): SessionUser | undefined {
+    return this.authService.userForToken(token)
+  }
+
+  sessionTokenFromRequest(req: { headers: { cookie?: string } }): string | undefined {
+    return authSession.tokenFromCookie(req.headers.cookie)
   }
 
   /** Fresh installs should vectorize without a trip to Local Models. */
@@ -403,6 +473,10 @@ export class KnowledgeService extends Service {
     this.ctx.effect(() => () => disposeLocalRerankProcess(), 'knowledge: dispose local rerank process')
     this.ctx.effect(() => () => disposeOcrWorker(), 'knowledge: dispose OCR worker')
     this.ctx.effect(() => () => this.mineruDeployment.dispose(), 'knowledge: dispose MinerU deployment')
+    // Sessions/tickets are process-local; disposing them removes every
+    // Kerberos ticket cache this process created.
+    await this.initializeAuth()
+    this.ctx.effect(() => () => { void this.authService.dispose() }, 'knowledge: dispose auth sessions')
     if (store === undefined) { this.resolveStore(); return }
     this.artifacts = new ArtifactRepository(store.raw !== undefined
       ? join(dirname(resolveChunkStorePath(this.baseConfig.chunkStorePath)), 'knowledge-artifacts')
@@ -1006,6 +1080,7 @@ export class KnowledgeService extends Service {
     await store.raw?.deleteBase(id)
     await store.deleteBase(id)
     await this.artifacts.deleteBase(id)
+    this.access.clear()
     // A whole-base delete frees a large chunk of pages; hand them back to the
     // OS (threshold-gated, so a small base never pays for a VACUUM).
     await this.reconcileAfterDelete()
@@ -1043,6 +1118,8 @@ export class KnowledgeService extends Service {
     // change with that guidance instead of silently breaking retrieval.
     const patch = request.config
     if (patch !== undefined) {
+      // Shared flags and SMB coordinates change who may see this base.
+      this.access.clear()
       const oldConfig = this.getConfigFor(id)
       const newConfig = resolveConfigFor(this.baseConfig, store.getConfigOverrides(), next.config)
       if (this.checkEmbeddingModelChange(existing, oldConfig, newConfig)) {
@@ -3604,8 +3681,130 @@ export class KnowledgeService extends Service {
 
   // ── retrieval ─────────────────────────────────────────────────────────────
 
+  /**
+   * Search as the trusted service principal. In AD mode this principal has no
+   * Kerberos ticket, so SMB-backed bases are hidden (shared/internal bases
+   * remain searchable). Browser requests use {@link searchAuthorized} with the
+   * signed-in user's ticket instead.
+   */
   async search(request: SearchRequest, execution: SearchExecutionOptions = {}): Promise<SearchResult> {
-    return this.searchEngine.search(request, execution)
+    return this.searchAuthorized(undefined, request, execution)
+  }
+
+  /** Search with per-user ACL filtering (no-op outside `authMode: ad`). */
+  async searchAuthorized(
+    user: SessionUser | undefined,
+    request: SearchRequest,
+    execution: SearchExecutionOptions = {},
+  ): Promise<SearchResult> {
+    if (this.authMode !== 'ad') return this.searchEngine.search(request, execution)
+    const startedAt = Date.now()
+    if (this.aclMode === 'prefilter') {
+      // Resolve the whole candidate scope before ranking so an invisible hit
+      // can never consume a retrieval seat.
+      const documents = this.scopeDocuments(request)
+      const allowed = await this.access.allowed(user, documents.map(doc => doc.id))
+      const checked = new Set(documents.map(doc => doc.id)).size
+      const filter = intersectFilter(request.filter, allowed)
+      const result = await this.searchEngine.search({ ...request, filter }, execution)
+      return {
+        ...result,
+        acl: { mode: 'prefilter', checked, hidden: Math.max(0, checked - allowed.size), elapsedMs: Date.now() - startedAt },
+      }
+    }
+    // Postfilter: rank first, then check only the ranked documents, expanding
+    // the result window once when too few visible hits survive.
+    const config = this.getConfigFor(request.baseId)
+    const topK = Math.min(50, Math.max(1, request.topK ?? config.topK))
+    const wideTopK = Math.min(50, Math.max(topK * 4, topK + 10))
+    let result = await this.searchEngine.search({ ...request, topK: wideTopK }, execution)
+    let allowed = await this.access.allowed(user, result.hits.map(hit => hit.docId))
+    let hits = result.hits.filter(hit => allowed.has(hit.docId)).slice(0, topK)
+    let checked = new Set(result.hits.map(hit => hit.docId)).size
+    if (hits.length < topK && wideTopK < 50) {
+      const expanded = await this.searchEngine.search({ ...request, topK: 50 }, execution)
+      const moreAllowed = await this.access.allowed(user, expanded.hits.map(hit => hit.docId))
+      const expandedHits = expanded.hits.filter(hit => moreAllowed.has(hit.docId)).slice(0, topK)
+      if (expandedHits.length > hits.length) {
+        result = expanded
+        allowed = moreAllowed
+        hits = expandedHits
+        checked = new Set(expanded.hits.map(hit => hit.docId)).size
+      }
+    }
+    // Final re-check after threshold/top-K (and any rerank) so a permission
+    // change racing the search cannot surface a stale hit.
+    if (hits.length > 0) {
+      const fresh = await this.access.allowed(user, hits.map(hit => hit.docId))
+      hits = hits.filter(hit => fresh.has(hit.docId))
+    }
+    return {
+      ...result,
+      total: hits.length,
+      hits,
+      acl: { mode: 'postfilter', checked, hidden: Math.max(0, checked - allowed.size), elapsedMs: Date.now() - startedAt },
+    }
+  }
+
+  /** Documents in the requested retrieval scope, for prefilter ACL checks. */
+  private scopeDocuments(request: SearchRequest): KnowledgeDocument[] {
+    const store = this.requireStore()
+    if (request.baseId !== undefined) return store.listDocuments(request.baseId)
+    if (request.baseIds !== undefined) {
+      if (request.baseIds.length === 0) return []
+      return request.baseIds.flatMap(baseId => store.listDocuments(baseId))
+    }
+    return store.listDocuments()
+  }
+
+  /** Filter any id-bearing rows (document summaries, hits) through the ACL. */
+  async filterDocuments<T extends { id: string }>(user: SessionUser | undefined, documents: readonly T[]): Promise<T[]> {
+    if (this.authMode !== 'ad') return [...documents]
+    const allowed = await this.filterDocumentIds(user, documents.map(document => document.id))
+    return documents.filter(document => allowed.has(document.id))
+  }
+
+  async filterDocumentIds(user: SessionUser | undefined, documentIds: readonly string[]): Promise<Set<string>> {
+    if (this.authMode !== 'ad') return new Set(documentIds)
+    return this.access.allowed(user, documentIds)
+  }
+
+  async canAccessDocument(user: SessionUser | undefined, documentId: string): Promise<boolean> {
+    if (this.requireStore().getDocument(documentId) === undefined) return false
+    if (this.authMode !== 'ad') return true
+    return (await this.access.allowed(user, [documentId])).has(documentId)
+  }
+
+  async canAccessBase(user: SessionUser | undefined, baseId: string): Promise<boolean> {
+    const base = this.requireStore().getBase(baseId)
+    if (base === undefined) return false
+    if (this.authMode !== 'ad') return true
+    return this.access.baseVisible(user, base)
+  }
+
+  /** Base list visible to one principal (AD hides unreachable SMB bases). */
+  async listBasesFor(user: SessionUser | undefined): Promise<BaseSummary[]> {
+    const bases = this.listBases()
+    if (this.authMode !== 'ad') return bases
+    const visible: BaseSummary[] = []
+    for (const base of bases) {
+      const stored = this.store?.getBase(base.id)
+      if (stored !== undefined && await this.access.baseVisible(user, stored)) visible.push(base)
+    }
+    return visible
+  }
+
+  /** Synchronous visibility for model-facing tools (no browser session). */
+  baseVisibleToService(baseId: string): boolean {
+    if (this.authMode !== 'ad') return true
+    const base = this.store?.getBase(baseId)
+    if (base === undefined) return false
+    return base.config?.shared === true || base.config?.smb === undefined
+  }
+
+  /** Drop cached per-user decisions (base shared flag/SMB coordinates changed). */
+  invalidateAccessCache(): void {
+    this.access.clear()
   }
 
   // ── internal ──────────────────────────────────────────────────────────────
@@ -4237,11 +4436,18 @@ function compactBaseConfig(config: BaseConfig): BaseConfig {
       if (value.trim().length > 0) next[key] = value
     } else if (typeof value === 'boolean') {
       next[key] = value
-    } else if (value !== undefined && Number.isFinite(value)) {
+    } else if (value !== undefined && (Number.isFinite(value) || typeof value === 'object')) {
       next[key] = value
     }
   }
   return next as BaseConfig
+}
+
+/** Intersect a caller's metadata filter with the ACL allow-list. */
+function intersectFilter(filter: SearchFilter | undefined, allowed: ReadonlySet<string>): SearchFilter {
+  const requested = filter?.docIds
+  const docIds = requested === undefined ? [...allowed] : requested.filter(id => allowed.has(id))
+  return { ...(filter ?? {}), docIds }
 }
 
 /** Merge a per-base config patch; an empty string clears the override (inherit global). */

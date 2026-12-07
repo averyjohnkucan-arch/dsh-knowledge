@@ -62,6 +62,15 @@ export const baseConfigSchema = z.object({
   /** Proactive auto-retrieval on every user message. */
   autoRetrieve: z.boolean().optional(),
   injectUsagePrompt: z.boolean().optional(),
+  /** Every authenticated reader may search this base (admin-managed). */
+  shared: z.boolean().optional(),
+  /** SMB coordinates for per-user access checks on folder/directory bases. */
+  smb: z.object({
+    server: z.string().min(1),
+    share: z.string().min(1),
+    prefix: z.string().optional(),
+    localRoot: z.string().optional(),
+  }).optional(),
 })
 
 const baseSchema = z.object({
@@ -237,6 +246,8 @@ export const knowledgeDomainSpec = defineDomain({
       enabledBaseIds: z.array(z.string()).optional(),
       /** Base that receives imports made without an explicit base selection. */
       defaultBaseId: z.string().optional(),
+      /** scrypt hash of the local admin password (`authMode: local`). */
+      adminPasswordHash: z.string().optional(),
     }),
     initial: { overrides: {} as ConfigOverrides, enabled: true, enabledBaseIds: [] as string[] },
   },

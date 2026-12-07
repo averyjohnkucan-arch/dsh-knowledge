@@ -13,7 +13,7 @@
  * packages) stay external; everything else is inlined.
  */
 import { build } from 'esbuild'
-import { mkdirSync } from 'node:fs'
+import { copyFileSync, mkdirSync } from 'node:fs'
 import { readFile, rm, writeFile } from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
@@ -122,6 +122,12 @@ for (const [entry, outfile] of hostEntries) {
   })
   await scrubMachinePaths(outfile)
 }
+
+// Non-TypeScript runtime assets: the SMB/LDAP worker is spawned as a Python
+// script, so it must exist next to the bundles in a packed install. Source
+// checkouts resolve the `src/runtime/` copy instead.
+mkdirSync('lib/runtime/ad', { recursive: true })
+copyFileSync('src/runtime/ad/check_access.py', 'lib/runtime/ad/check_access.py')
 
 // Client: the platform modules the shell shares into the frozen module table.
 const clientExternal = [

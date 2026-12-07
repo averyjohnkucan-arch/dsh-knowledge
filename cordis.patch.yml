@@ -28,6 +28,19 @@
         # Local-model cache root; empty = <DSH_HOME>/cache/dsh-knowledge/local-models
         # (e.g. set to D:\models\dsh-knowledge to put weights on another drive).
         localModelCacheDir: ''
+        # Authentication for the panel/API: none (trusted local, default),
+        # local (scrypt admin password), or ad (Kerberos + Samba LDAP groups).
+        # See docs/authentication.md.
+        authMode: none
+        # Per-user ACL strategy in AD mode: postfilter (default) or prefilter.
+        aclMode: postfilter
+        # AD settings file (realm/domainController/groupPolicyFile/sessionMinutes).
+        adConfigPath: ''
+        # samba (production) or mock (JSON test backend).
+        adBackend: samba
+        adMockFile: ''
+        # Optional group-policy override for AD mode.
+        adGroupPolicyFile: ''
 
     - id: tool-knowledge
       name: dsh-knowledge/tool-knowledge

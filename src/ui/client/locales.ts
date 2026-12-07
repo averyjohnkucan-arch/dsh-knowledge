@@ -18,6 +18,9 @@ export type KnowledgeKey =
   | 'stageQueued' | 'stageChecking' | 'stageUploading' | 'stageParsing' | 'stageDownloading'
   | 'stageNormalizing' | 'stageIndexing' | 'stageCompleted' | 'stageFailed' | 'stageCanceled'
   | 'nav'
+  | 'authLoading' | 'signIn' | 'signOut' | 'username' | 'password' | 'setAdminPassword'
+  | 'adminPasswordHint' | 'signInHintSetup' | 'signInHintLocal' | 'signInHintAd' | 'adSignInHint'
+  | 'signInFailed' | 'shared' | 'availableToEveryone' | 'sharedHint'
   | 'newBase'
   | 'baseName'
   | 'baseDescription'
@@ -431,6 +434,21 @@ export const zh: Record<KnowledgeKey, string> = {
   stageQueued: '排队中', stageChecking: '检查服务', stageUploading: '上传至配置服务', stageParsing: '解析中',
   stageDownloading: '下载解析结果', stageNormalizing: '整理结构证据', stageIndexing: '建立索引', stageCompleted: '处理完成', stageFailed: '处理失败', stageCanceled: '已取消',
   nav: '知识库',
+  authLoading: '正在验证登录状态…',
+  signIn: '登录',
+  signOut: '退出登录',
+  username: '域账号',
+  password: '密码',
+  setAdminPassword: '设置管理员密码',
+  adminPasswordHint: '至少 10 个字符。密码以 scrypt 哈希保存在本机，不会发送给模型。',
+  signInHintSetup: '首次使用：为这个知识库设置管理员密码。',
+  signInHintLocal: '输入管理员密码以继续。',
+  signInHintAd: '使用域账号登录；每个文档的读取权限会用你自己的 Kerberos 票据校验。',
+  adSignInHint: '需要 Samba/Kerberos 环境；登录会话在服务重启后失效。',
+  signInFailed: '登录失败',
+  shared: '共享',
+  availableToEveryone: '所有登录用户可见',
+  sharedHint: '开启后，任何已登录用户都可以检索这个知识库，不再逐个文件检查 SMB 权限。',
   newBase: '新建知识库',
   baseName: '名称',
   baseDescription: '描述',
@@ -842,6 +860,21 @@ export const en: Record<KnowledgeKey, string> = {
   stageQueued: 'Queued', stageChecking: 'Checking service', stageUploading: 'Uploading to configured service', stageParsing: 'Parsing',
   stageDownloading: 'Downloading results', stageNormalizing: 'Normalizing evidence', stageIndexing: 'Indexing', stageCompleted: 'Completed', stageFailed: 'Failed', stageCanceled: 'Canceled',
   nav: 'Knowledge',
+  authLoading: 'Checking sign-in status…',
+  signIn: 'Sign in',
+  signOut: 'Sign out',
+  username: 'Domain account',
+  password: 'Password',
+  setAdminPassword: 'Set admin password',
+  adminPasswordHint: 'At least 10 characters. The password is stored locally as a scrypt hash and is never sent to a model.',
+  signInHintSetup: 'First run: set the administrator password for this knowledge library.',
+  signInHintLocal: 'Enter the administrator password to continue.',
+  signInHintAd: 'Sign in with your domain account. Each document is checked with your own Kerberos ticket.',
+  adSignInHint: 'Requires Samba/Kerberos. Sessions are cleared when the server restarts.',
+  signInFailed: 'Sign-in failed',
+  shared: 'Shared',
+  availableToEveryone: 'Available to everyone',
+  sharedHint: 'Any signed-in reader can search this base without a per-file SMB check.',
   newBase: 'New base',
   baseName: 'Name',
   baseDescription: 'Description',

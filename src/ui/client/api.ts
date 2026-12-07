@@ -14,6 +14,32 @@ export type { DocumentProcessingInfo, DocumentSourceSpan, MineruTier, ParsedAsse
 
 export type EmbeddingProvider = 'openai' | 'ollama' | 'local' | 'none'
 export type SearchMode = 'auto' | 'hybrid' | 'vector' | 'lexical'
+export type AuthMode = 'none' | 'local' | 'ad'
+export type Permission = 'read' | 'settings' | 'sync' | 'models' | 'policy'
+
+/** Browser-visible principal and deployment auth mode. */
+export interface AuthStatus {
+  mode: AuthMode
+  signedIn: boolean
+  user?: {
+    id: string
+    name: string
+    kind: 'local' | 'ad'
+    groups: string[]
+    permissions: Permission[]
+  }
+  canConfigure: boolean
+  /** Local mode before the first admin password is set. */
+  bootstrap: boolean
+}
+
+/** SMB coordinates attached to a folder/directory base for per-user ACLs. */
+export interface SmbCoordinates {
+  server: string
+  share: string
+  prefix?: string
+  localRoot?: string
+}
 
 export interface BaseConfig {
   embeddingProvider?: EmbeddingProvider
@@ -56,6 +82,10 @@ export interface BaseConfig {
   injectUsagePrompt?: boolean
   autoRetrieveWeight?: number
   resumeInterruptedOnStartup?: boolean
+  /** Every authenticated reader may search this base (admin-managed). */
+  shared?: boolean
+  /** SMB coordinates used for per-user access checks. */
+  smb?: SmbCoordinates
 }
 
 /** One origin line for a base: where its content came from (shown under the
@@ -408,6 +438,13 @@ interface Envelope<T> {
 // URL imports, refreshes and file rebuilds wait for indexing on the server.
 const DOCUMENT_INDEX_TIMEOUT_MS = 2 * 60 * 60_000 + 30_000
 
+export class KnowledgeApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message)
+    this.name = 'KnowledgeApiError'
+  }
+}
+
 export class KnowledgeApi {
   private async call<T>(method: string, path: string, body?: unknown, timeoutMs = 60_000): Promise<T> {
     const response = await fetch(`/knowledge${path}`, {
@@ -425,12 +462,29 @@ export class KnowledgeApi {
       envelope = (await response.json()) as Envelope<T>
     } catch {
       // A gateway/proxy may answer with a non-JSON error page.
-      throw new Error(`knowledge request failed (HTTP ${response.status})`)
+      throw new KnowledgeApiError(`knowledge request failed (HTTP ${response.status})`, response.status)
     }
     if (!response.ok || envelope.ok !== true || envelope.value === undefined) {
-      throw new Error(envelope.error?.message ?? `knowledge request failed (HTTP ${response.status})`)
+      throw new KnowledgeApiError(envelope.error?.message ?? `knowledge request failed (HTTP ${response.status})`, response.status)
     }
     return envelope.value
+  }
+
+  authStatus(): Promise<AuthStatus> {
+    return this.call('GET', '/auth/status')
+  }
+
+  login(credentials: { username?: string; password: string }): Promise<AuthStatus> {
+    return this.call('POST', '/auth/login', credentials)
+  }
+
+  logout(): Promise<{ signedOut: boolean }> {
+    return this.call('POST', '/auth/logout', {})
+  }
+
+  /** First-run local password setup (also used to replace it when signed in). */
+  setAdminPassword(password: string): Promise<AuthStatus> {
+    return this.call('POST', '/auth/password', { password })
   }
 
   getConfig(): Promise<KnowledgeConfig> {

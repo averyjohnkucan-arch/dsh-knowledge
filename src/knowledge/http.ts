@@ -15,6 +15,16 @@ import { EvidenceRequestError } from './evidence.js'
 import { DeploymentError } from './mineru-deployment-plan.js'
 import { requireLocalManagement } from './mineru-management-security.js'
 import { isValidDocumentId } from './citations.js'
+import { AuthError } from './auth/service.js'
+import {
+  canConfigure,
+  publicUser,
+  sessionCookie,
+  tokenFromCookie,
+  type AuthStatus,
+  type Permission,
+  type SessionUser,
+} from './auth/session.js'
 import type {
   AddFileDocumentRequest,
   AddFilesItem,
@@ -61,7 +71,17 @@ async function handleRequest(service: KnowledgeService, req: IncomingMessage, re
     if (segments[0] === 'processors' && segments[1] === 'managed') requireLocalManagement(req, service.managementBindHost)
 
     const body = method === 'GET' ? undefined : await readJson(req)
-    const value = await route(service, method, segments, body ?? {}, url.searchParams)
+    if (segments[0] === 'auth') {
+      await handleAuth(service, req, res, method, segments, body ?? {})
+      return
+    }
+    const user = authenticate(service, req)
+    if (user === undefined) throw new AuthError(401, 'unauthorized', 'Sign in to continue')
+    const permission = requiredPermission(method, segments)
+    if (permission !== undefined && !user.permissions.includes(permission)) {
+      throw new AuthError(403, 'forbidden', `Your account lacks the "${permission}" permission`)
+    }
+    const value = await route(service, method, segments, body ?? {}, url.searchParams, user)
     if (value === undefined) {
       writeJson(res, 404, { ok: false, error: { code: 'not-found', message: `no route for ${method} ${pathname}` } })
       return
@@ -83,6 +103,10 @@ async function handleRequest(service: KnowledgeService, req: IncomingMessage, re
     }
     writeJson(res, 200, { ok: true, value })
   } catch (error) {
+    if (error instanceof AuthError) {
+      writeJson(res, error.status, { ok: false, error: { code: error.code, message: error.message } })
+      return
+    }
     if (error instanceof SourceUnavailableError) {
       writeSourceUnavailable(req, res)
       return
@@ -148,12 +172,142 @@ function isRawDownload(value: unknown): value is RawDownload {
   return typeof value === 'object' && value !== null && (value as RawDownload).rawDownload === true
 }
 
+/** Public authentication endpoints; every other route requires a principal. */
+async function handleAuth(
+  service: KnowledgeService,
+  req: IncomingMessage,
+  res: ServerResponse,
+  method: string,
+  segments: string[],
+  body: Record<string, unknown>,
+): Promise<void> {
+  const action = segments[1]
+  if (action === 'status' && method === 'GET' && segments.length === 2) {
+    writeJson(res, 200, { ok: true, value: service.authStatus(req) })
+    return
+  }
+  if (action === 'login' && method === 'POST' && segments.length === 2) {
+    const password = body.password
+    if (typeof password !== 'string' || password.length === 0) throw new InvalidRequestError('password is required')
+    if (body.username !== undefined && typeof body.username !== 'string') throw new InvalidRequestError('username must be a string')
+    const result = await service.login(
+      typeof body.username === 'string' ? body.username : '',
+      password,
+      req.socket.remoteAddress ?? '',
+    )
+    res.setHeader('set-cookie', sessionCookie(result.token, result.maxAgeSeconds))
+    const status: AuthStatus = {
+      mode: service.authMode,
+      signedIn: true,
+      user: publicUser(result.user),
+      canConfigure: canConfigure(result.user),
+      bootstrap: false,
+    }
+    writeJson(res, 200, { ok: true, value: status })
+    return
+  }
+  if (action === 'logout' && method === 'POST' && segments.length === 2) {
+    const token = tokenFromCookie(req.headers.cookie)
+    const signedOut = await service.logout(token)
+    res.setHeader('set-cookie', sessionCookie('', 0))
+    writeJson(res, 200, { ok: true, value: { signedOut } })
+    return
+  }
+  if (action === 'password' && method === 'POST' && segments.length === 2) {
+    const password = body.password
+    if (typeof password !== 'string' || password.length === 0) throw new InvalidRequestError('password is required')
+    const bootstrap = service.authStatus(req).bootstrap
+    if (!bootstrap) service.requirePermission(req, 'settings')
+    const actor = service.auth.authenticate(req)
+    const user = await service.setAdminPassword(password, actor)
+    if (bootstrap) {
+      // First-run setup signs the operator in so they do not retype the new
+      // password: verify it through the normal login path.
+      const result = await service.login('', password, req.socket.remoteAddress ?? '')
+      res.setHeader('set-cookie', sessionCookie(result.token, result.maxAgeSeconds))
+      writeJson(res, 200, {
+        ok: true,
+        value: {
+          mode: service.authMode,
+          signedIn: true,
+          user: publicUser(result.user),
+          canConfigure: canConfigure(result.user),
+          bootstrap: false,
+        } satisfies AuthStatus,
+      })
+      return
+    }
+    writeJson(res, 200, { ok: true, value: service.authStatus(req) })
+    void user
+    return
+  }
+  if (action === 'policy' && method === 'GET' && segments.length === 2) {
+    service.requirePermission(req, 'policy')
+    writeJson(res, 200, { ok: true, value: service.auth.policySnapshot() })
+    return
+  }
+  throw new AuthError(404, 'not_found', 'Unknown authentication route')
+}
+
+/** Resolve the caller. Test doubles that expose only the retrieval surface
+ *  (citation/MIME route tests) are treated as a trusted local service. */
+function authenticate(service: KnowledgeService, req: IncomingMessage): SessionUser | undefined {
+  if (typeof service.auth?.authenticate !== 'function') {
+    return {
+      id: 'local-admin', name: 'Local admin', kind: 'local', groups: [],
+      permissions: ['read', 'settings', 'sync', 'models', 'policy'],
+    }
+  }
+  return service.auth.authenticate(req)
+}
+
+function authModeOf(service: KnowledgeService): string {
+  return (service as unknown as { authMode?: string }).authMode ?? 'none'
+}
+
+async function canAccessDocument(service: KnowledgeService, user: SessionUser, documentId: string): Promise<boolean> {
+  if (typeof service.canAccessDocument !== 'function') return true
+  return service.canAccessDocument(user, documentId)
+}
+
+async function canAccessBase(service: KnowledgeService, user: SessionUser, baseId: string): Promise<boolean> {
+  if (typeof service.canAccessBase !== 'function') return true
+  return service.canAccessBase(user, baseId)
+}
+
+async function filterDocuments<T extends { id: string }>(service: KnowledgeService, user: SessionUser, documents: readonly T[]): Promise<T[]> {
+  if (typeof service.filterDocuments !== 'function') return [...documents]
+  return service.filterDocuments(user, documents)
+}
+
+/** Read-only routes are open to `read`; administration routes default to
+ *  `settings`, with sync/models/policy as the narrow exceptions. */
+function requiredPermission(method: string, segments: string[]): Permission | undefined {
+  const first = segments[0] ?? ''
+  const isReadOnlyGet = method === 'GET' && [
+    'config', 'groups', 'stats', 'indexing-status', 'knowledge-toggle', 'default-base',
+    'bases', 'documents', 'import-directory', 'reindex', 'local-model-status',
+  ].includes(first)
+  if (isReadOnlyGet) return 'read'
+  if (method === 'POST' && first === 'search' && segments.length === 1) return 'read'
+  if (['local-models', 'local-ocr', 'local-ollama', 'processors', 'model-suggestions', 'probe-embedding-dimensions'].includes(first)) {
+    return 'models'
+  }
+  if (segments[0] === 'bases' && ['import-directory', 'import-directory-tree', 'import-path'].includes(segments[2] ?? '')) {
+    return 'sync'
+  }
+  if (segments[0] === 'documents' && segments[2] === 'rescan') return 'sync'
+  if (segments[0] === 'documents' && segments[2] === 'sync-settings' && method === 'PUT') return 'sync'
+  return 'settings'
+}
+
 async function route(
   service: KnowledgeService,
   method: string,
   segments: string[],
   body: Record<string, unknown>,
   query: URLSearchParams,
+  user: SessionUser,
 ): Promise<unknown | undefined> {
   // /config
   if (segments[0] === 'processors' && segments[1] === 'managed' && segments.length === 3) {
@@ -184,7 +338,7 @@ async function route(
     return service.mineruDeployment.preflight({ root: body.root, existingModels: body.existingModels as string | undefined, pythonExecutable: body.pythonExecutable as string | undefined, hfEndpoint: config.hfEndpoint, pythonIndexUrl: config.mineruPythonIndexUrl })
   }
   if (segments[0] === 'config') {
-    if (method === 'GET') return service.getConfig()
+    if (method === 'GET') return configFor(service, user)
     if (method === 'PUT') return service.setConfig(body as ConfigOverrides)
     return undefined
   }
@@ -225,7 +379,13 @@ async function route(
   }
 
   // /stats
-  if (segments[0] === 'stats' && method === 'GET') return service.stats()
+  if (segments[0] === 'stats' && method === 'GET') {
+    // Global aggregates reveal the size of content the caller cannot read.
+    if (authModeOf(service) === 'ad' && !user.permissions.includes('settings')) {
+      throw new AuthError(403, 'forbidden', 'Library-wide statistics require the settings permission')
+    }
+    return service.stats()
+  }
 
   // /local-model-status?model=...
   if (segments[0] === 'local-model-status' && method === 'GET') {
@@ -321,7 +481,11 @@ async function route(
 
   // /indexing-status
   if (segments[0] === 'indexing-status' && method === 'GET') {
-    return service.indexingStatus()
+    const items = service.indexingStatus()
+    if (authModeOf(service) !== 'ad') return items
+    const visible = await filterDocuments(service, user, items.map(item => ({ id: item.docId })))
+    const allowed = new Set(visible.map(item => item.id))
+    return items.filter(item => allowed.has(item.docId))
   }
 
   // /import-directory/:jobId (status) and /import-directory/:jobId/cancel
@@ -410,7 +574,7 @@ async function route(
   // /bases
   if (segments[0] === 'bases') {
     if (segments.length === 1) {
-      if (method === 'GET') return service.listBases()
+      if (method === 'GET') return typeof service.listBasesFor === 'function' ? service.listBasesFor(user) : service.listBases()
       if (method === 'POST') {
         // Validate the two fields the service dereferences immediately: without
         // this, `{}` produced an internal `Cannot read properties of undefined`
@@ -429,7 +593,10 @@ async function route(
       return undefined
     }
     if (segments.length === 3) {
-      if (segments[2] === 'stats' && method === 'GET') return service.stats(baseId)
+      if (segments[2] === 'stats' && method === 'GET') {
+        if (!(await canAccessBase(service, user, baseId))) throw new NotFoundError('knowledge base not found')
+        return service.stats(baseId)
+      }
       if (segments[2] === 'reindex' && method === 'POST') return service.startReindexBase(baseId)
       if (segments[2] === 'files-batch' && method === 'POST') {
         const bodyRequest = body as Partial<AddFilesRequest>
@@ -484,7 +651,10 @@ async function route(
         )
       }
       if (segments[2] === 'documents') {
-        if (method === 'GET') return service.listDocuments(baseId)
+        if (method === 'GET') {
+          if (!(await canAccessBase(service, user, baseId))) throw new NotFoundError('knowledge base not found')
+          return filterDocuments(service, user, service.listDocuments(baseId))
+        }
         if (method === 'POST') {
           if (typeof body.url === 'string') {
             return service.addUrlDocument({
@@ -531,6 +701,11 @@ async function route(
       return service.reindexDocuments(readIds(body))
     }
     const documentId = segments[1]
+    // Citations, chunk previews, evidence and the original file all flow
+    // through here: a document the user may not read does not exist for them.
+    if (method === 'GET' && !(await canAccessDocument(service, user, documentId))) {
+      throw new NotFoundError('document not found')
+    }
     if (segments.length === 4 && segments[2] === 'artifacts' && method === 'GET') {
       const revision = query.get('revision')
       if (revision === null || revision === '') throw new InvalidRequestError('evidence revision is required')
@@ -625,7 +800,9 @@ async function route(
       const filter = body.filter as Record<string, unknown>
       for (const key of ['docIds', 'sourceTypes', 'excludeDocIds', 'titleExcludes']) optionalStringList(filter[key], `filter.${key}`)
     }
-    return service.search(body as unknown as SearchRequest)
+    return typeof service.searchAuthorized === 'function'
+      ? service.searchAuthorized(user, body as unknown as SearchRequest)
+      : service.search(body as unknown as SearchRequest)
   }
 
   return undefined
@@ -716,6 +893,21 @@ async function readBody(req: IncomingMessage): Promise<string> {
 function writeJson(res: ServerResponse, status: number, payload: unknown): void {
   res.writeHead(status, { 'content-type': 'application/json' })
   res.end(JSON.stringify(payload))
+}
+
+/** Readers get retrieval settings, never provider credentials or storage
+ *  paths. Administrators (and trusted local installs) get the full config. */
+function configFor(service: KnowledgeService, user: SessionUser): unknown {
+  const config = service.getConfig()
+  if (authModeOf(service) === 'none' || user.permissions.includes('settings')) return config
+  return {
+    ...config,
+    embeddingApiKey: '',
+    rerankApiKey: '',
+    mineruApiKey: '',
+    mineruLocalApiKey: '',
+    imageCaptionApiKey: '',
+  }
 }
 
 function readIds(body: Record<string, unknown>): string[] {

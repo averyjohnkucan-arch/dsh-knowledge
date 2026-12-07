@@ -1,0 +1,318 @@
+/**
+ * HTTP authentication and per-user ACL integration tests.
+ *
+ * The service runs against the JSON mock AD backend; no domain controller is
+ * required. The tests exercise login/logout/status, permission separation,
+ * document-list/search/citation filtering and the shared-base bypass.
+ */
+import { afterEach, describe, expect, it } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import type { Domain } from '@deepseek-ai/dsh-storage-domain'
+import { createHash } from 'node:crypto'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { KnowledgeService } from '../src/knowledge/index.js'
+import { knowledgeRoute } from '../src/knowledge/http.js'
+import { knowledgeDomainSpec } from '../src/knowledge/domain.js'
+import type { Config } from '../src/knowledge/config.js'
+import { FakeTable } from './helpers/memory-kv-table.js'
+import type { Store } from '../src/knowledge/store.js'
+
+const cleanups: Array<() => Promise<void>> = []
+afterEach(async () => {
+  while (cleanups.length > 0) await cleanups.pop()!()
+})
+
+interface Envelope<T> { ok: boolean; value?: T; error?: { code: string; message: string } }
+
+function fakeWebServer() {
+  return {
+    host: '127.0.0.1',
+    register() { return () => undefined },
+  }
+}
+
+function config(patch: Partial<Config>): Config {
+  return {
+    embeddingProvider: 'none',
+    embeddingModel: '',
+    embeddingBaseUrl: '',
+    embeddingApiKey: '',
+    rerankModel: '',
+    chunkStorePath: '',
+    topK: 6,
+    searchMode: 'auto',
+    ...patch,
+  } as unknown as Config
+}
+
+function fakeDomain(): Domain<typeof knowledgeDomainSpec> {
+  const tables = { bases: new FakeTable<string, unknown>(), documents: new FakeTable<string, unknown>() }
+  let globalValue: unknown = { overrides: {}, groups: [], enabled: true, enabledBaseIds: [] }
+  return {
+    name: 'knowledge',
+    global: { get: () => globalValue, set: async (value: unknown) => { globalValue = value } },
+    table: (name: string) => tables[name as keyof typeof tables] as unknown,
+    close: async () => {},
+  } as unknown as Domain<typeof knowledgeDomainSpec>
+}
+
+async function mountService(patch: Partial<Config>): Promise<KnowledgeService> {
+  const dir = await mkdtemp(join(tmpdir(), 'kb-auth-http-store-'))
+  cleanups.push(() => rm(dir, { recursive: true, force: true }))
+  const ctx = new Context()
+  ctx.provide('webServer', fakeWebServer())
+  ctx.provide('storageDomain', { open: async () => fakeDomain() })
+  await ctx.plugin(KnowledgeService, config({ ...patch, chunkStorePath: join(dir, 'chunks.sqlite') }))
+  const service = ctx.get('knowledge') as unknown as KnowledgeService
+  await service.whenReady()
+  return service
+}
+
+async function startServer(service: KnowledgeService): Promise<string> {
+  const route = knowledgeRoute(service)
+  if (route.kind !== 'prefix') throw new Error('expected prefix route')
+  const server = createServer((req, res) => { void route.handler(req, res) })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  if (address === null || typeof address === 'string') throw new Error('missing server address')
+  cleanups.push(async () => {
+    await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections() })
+  })
+  return `http://127.0.0.1:${address.port}/knowledge`
+}
+
+async function call(
+  root: string,
+  method: string,
+  path: string,
+  options: { body?: unknown; cookie?: string } = {},
+): Promise<{ status: number; body: Envelope<unknown>; headers: Headers }> {
+  const response = await fetch(`${root}${path}`, {
+    method,
+    headers: {
+      ...(options.body !== undefined ? { 'content-type': 'application/json' } : {}),
+      ...(options.cookie !== undefined ? { cookie: options.cookie } : {}),
+    },
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+  })
+  let body: Envelope<unknown>
+  try {
+    body = await response.json() as Envelope<unknown>
+  } catch {
+    body = { ok: false, error: { code: 'non_json', message: 'non-JSON response' } }
+  }
+  return { status: response.status, body, headers: response.headers }
+}
+
+function cookieOf(headers: Headers): string {
+  const set = headers.getSetCookie()[0]
+  if (set === undefined) throw new Error('missing Set-Cookie')
+  return set.split(';')[0]!
+}
+
+async function login(root: string, username: string, password: string): Promise<string> {
+  const response = await call(root, 'POST', '/auth/login', { body: { username, password } })
+  expect(response.status, JSON.stringify(response.body)).toBe(200)
+  return cookieOf(response.headers)
+}
+
+async function bindSource(service: KnowledgeService, documentId: string, sourcePath: string, bytes: Buffer): Promise<void> {
+  const store = (service as unknown as { store: Store }).store
+  const current = store.getDocument(documentId)
+  if (current === undefined) throw new Error('missing document')
+  await store.putDocument({
+    ...current,
+    sourcePath,
+    sourceHash: createHash('sha256').update(bytes).digest('hex'),
+  })
+}
+
+async function adFixture(): Promise<{
+  service: KnowledgeService
+  root: string
+  engineeringBaseId: string
+  hrBaseId: string
+  pubId: string
+  secretId: string
+  noteId: string
+  hrId: string
+}> {
+  const dir = await mkdtemp(join(tmpdir(), 'kb-auth-http-'))
+  cleanups.push(() => rm(dir, { recursive: true, force: true }))
+  const users = join(dir, 'users.json')
+  const policy = join(dir, 'policy.json')
+  await writeFile(users, JSON.stringify({
+    users: {
+      alice: { password: 'alice-pw', groups: ['KB-Readers'], paths: ['Engineering', 'Engineering/pub.md'] },
+      bob: { password: 'bob-pw', groups: ['KB-Readers', 'KB-Admins'], paths: ['**'] },
+    },
+  }))
+  await writeFile(policy, JSON.stringify({
+    read: ['KB-Readers'], settings: ['KB-Admins'], sync: ['KB-Admins'], models: ['KB-Admins'], policy: ['KB-Admins'],
+  }))
+  const service = await mountService({
+    authMode: 'ad',
+    aclMode: 'postfilter',
+    adBackend: 'mock',
+    adMockFile: users,
+    adGroupPolicyFile: policy,
+  })
+  const engineering = await service.createBase({
+    name: 'Engineering',
+    config: { smb: { server: 'dc1.kb.example', share: 'Data', prefix: 'Engineering', localRoot: '/srv/kb' } },
+  })
+  const hr = await service.createBase({
+    name: 'HR',
+    config: { smb: { server: 'dc1.kb.example', share: 'Data', prefix: 'HR', localRoot: '/srv/hr' } },
+  })
+  const pubBytes = Buffer.from('needle public alpha')
+  const secretBytes = Buffer.from('needle secret beta')
+  const noteBytes = Buffer.from('needle note gamma')
+  const hrBytes = Buffer.from('needle salaries confidential')
+  const pub = await service.addFileDocument({ baseId: engineering.id, fileName: 'pub.md', contentBase64: pubBytes.toString('base64') })
+  const secret = await service.addFileDocument({ baseId: engineering.id, fileName: 'secret.md', contentBase64: secretBytes.toString('base64') })
+  const note = await service.addTextDocument({ baseId: engineering.id, title: 'note', content: noteBytes.toString('utf8') })
+  const hrDoc = await service.addFileDocument({ baseId: hr.id, fileName: 'salaries.md', contentBase64: hrBytes.toString('base64') })
+  await service.waitForIdle()
+  await bindSource(service, pub.id, '/srv/kb/pub.md', pubBytes)
+  await bindSource(service, secret.id, '/srv/kb/secret.md', secretBytes)
+  await bindSource(service, hrDoc.id, '/srv/hr/salaries.md', hrBytes)
+  const root = await startServer(service)
+  return {
+    service, root,
+    engineeringBaseId: engineering.id,
+    hrBaseId: hr.id,
+    pubId: pub.id,
+    secretId: secret.id,
+    noteId: note.id,
+    hrId: hrDoc.id,
+  }
+}
+
+describe('HTTP authentication (local mode)', () => {
+  it('bootstraps the admin password, signs in, enforces permissions and logs out', async () => {
+    const service = await mountService({ authMode: 'local' })
+    const root = await startServer(service)
+
+    const initial = await call(root, 'GET', '/auth/status')
+    expect(initial.status).toBe(200)
+    expect(initial.body.value).toMatchObject({ mode: 'local', signedIn: false, bootstrap: true })
+
+    // No session: protected routes are closed, including base creation.
+    expect((await call(root, 'GET', '/bases')).status).toBe(401)
+    expect((await call(root, 'POST', '/bases', { body: { name: 'x' } })).status).toBe(401)
+
+    // Password validation is a client error, not a server fault.
+    const weak = await call(root, 'POST', '/auth/password', { body: { password: 'short' } })
+    expect(weak.status).toBe(400)
+    expect(weak.body.error?.code).toBe('invalid_request')
+
+    const created = await call(root, 'POST', '/auth/password', { body: { password: 'a sufficiently long password' } })
+    expect(created.status).toBe(200)
+    expect(created.body.value).toMatchObject({ mode: 'local', signedIn: true, bootstrap: false })
+    const cookie = cookieOf(created.headers)
+
+    expect((await call(root, 'GET', '/bases', { cookie })).status).toBe(200)
+    const base = await call(root, 'POST', '/bases', { cookie, body: { name: 'local-docs' } })
+    expect(base.status, JSON.stringify(base.body)).toBe(200)
+
+    await call(root, 'POST', '/auth/logout', { cookie, body: {} })
+    expect((await call(root, 'GET', '/bases', { cookie })).status).toBe(401)
+
+    const wrong = await call(root, 'POST', '/auth/login', { body: { password: 'wrong password' } })
+    expect(wrong.status).toBe(401)
+    const signedIn = await call(root, 'POST', '/auth/login', { body: { password: 'a sufficiently long password' } })
+    expect(signedIn.status).toBe(200)
+    expect(signedIn.body.value).toMatchObject({ signedIn: true, canConfigure: true })
+  })
+})
+
+describe('HTTP authentication and ACLs (AD mock)', () => {
+  it('filters bases, documents, search hits and raw citations per user', async () => {
+    const { root, engineeringBaseId, pubId, secretId, noteId } = await adFixture()
+
+    const status = await call(root, 'GET', '/auth/status')
+    expect(status.body.value).toMatchObject({ mode: 'ad', signedIn: false, canConfigure: false })
+
+    expect((await call(root, 'POST', '/search', { body: { query: 'needle' } })).status).toBe(401)
+    const bad = await call(root, 'POST', '/auth/login', { body: { username: 'alice', password: 'wrong' } })
+    expect(bad.status).toBe(401)
+
+    const alice = await login(root, 'alice', 'alice-pw')
+    const aliceStatus = await call(root, 'GET', '/auth/status', { cookie: alice })
+    expect(aliceStatus.body.value).toMatchObject({
+      mode: 'ad', signedIn: true, canConfigure: false,
+      user: { id: 'alice', kind: 'ad', permissions: ['read'] },
+    })
+    expect(JSON.stringify(aliceStatus.body)).not.toContain('mock:alice')
+
+    const bases = await call(root, 'GET', '/bases', { cookie: alice })
+    expect(bases.status).toBe(200)
+    expect((bases.body.value as Array<{ id: string }>).map(base => base.id)).toEqual([engineeringBaseId])
+
+    const docs = await call(root, 'GET', `/bases/${engineeringBaseId}/documents`, { cookie: alice })
+    expect(docs.status).toBe(200)
+    expect((docs.body.value as Array<{ id: string }>).map(document => document.id).sort()).toEqual([noteId, pubId].sort())
+    expect(JSON.stringify(docs.body)).not.toContain(secretId)
+
+    const search = await call(root, 'POST', '/search', { cookie: alice, body: { query: 'needle', topK: 10 } })
+    expect(search.status, JSON.stringify(search.body)).toBe(200)
+    const value = search.body.value as { hits: Array<{ docId: string }>; acl?: { mode: string; hidden: number } }
+    expect(new Set(value.hits.map(hit => hit.docId))).toEqual(new Set([pubId, noteId]))
+    expect(value.acl).toMatchObject({ mode: 'postfilter' })
+
+    expect((await call(root, 'GET', `/documents/${secretId}`, { cookie: alice })).status).toBe(404)
+    expect((await call(root, 'GET', `/documents/${secretId}/raw`, { cookie: alice })).status).toBe(404)
+    const pubRaw = await fetch(`${root}/documents/${pubId}/raw`, { headers: { cookie: alice } })
+    expect(pubRaw.status).toBe(200)
+    expect(Buffer.from(await pubRaw.arrayBuffer()).toString('utf8')).toBe('needle public alpha')
+    expect((await call(root, 'GET', `/documents/${noteId}`, { cookie: alice })).status).toBe(200)
+
+    // Readers cannot administer bases or read the raw policy file.
+    expect((await call(root, 'POST', '/bases', { cookie: alice, body: { name: 'nope' } })).status).toBe(403)
+    expect((await call(root, 'PATCH', `/bases/${engineeringBaseId}`, { cookie: alice, body: { config: { shared: true } } })).status).toBe(403)
+    expect((await call(root, 'GET', '/auth/policy', { cookie: alice })).status).toBe(403)
+
+    // Provider credentials are redacted for readers.
+    const readerConfig = await call(root, 'GET', '/config', { cookie: alice })
+    expect(readerConfig.status).toBe(200)
+    expect(readerConfig.body.value).toMatchObject({ embeddingApiKey: '', rerankApiKey: '' })
+
+    const bob = await login(root, 'bob', 'bob-pw')
+    expect((await call(root, 'GET', '/auth/policy', { cookie: bob })).status).toBe(200)
+    expect((await call(root, 'GET', '/config', { cookie: bob })).status).toBe(200)
+
+    // Admin marks the base shared: alice now sees the previously hidden file.
+    const patch = await call(root, 'PATCH', `/bases/${engineeringBaseId}`, { cookie: bob, body: { config: { shared: true } } })
+    expect(patch.status, JSON.stringify(patch.body)).toBe(200)
+    const sharedDocs = await call(root, 'GET', `/bases/${engineeringBaseId}/documents`, { cookie: alice })
+    expect((sharedDocs.body.value as Array<{ id: string }>).map(document => document.id).sort())
+      .toEqual([noteId, pubId, secretId].sort())
+    const sharedRaw = await fetch(`${root}/documents/${secretId}/raw`, { headers: { cookie: alice } })
+    expect(sharedRaw.status).toBe(200)
+
+    await call(root, 'POST', '/auth/logout', { cookie: alice, body: {} })
+    expect((await call(root, 'POST', '/search', { cookie: alice, body: { query: 'needle' } })).status).toBe(401)
+    expect((await call(root, 'GET', '/auth/status', { cookie: alice })).body.value).toMatchObject({ signedIn: false })
+  }, 30_000)
+
+  it('applies prefilter mode before ranking and still hides denied documents', async () => {
+    const { service, root, engineeringBaseId, pubId, secretId, noteId } = await adFixture()
+    // The deployment config is read-only for the panel; tests flip the
+    // operator-level aclMode on the service's resolved base config.
+    ;(service as unknown as { baseConfig: Config }).baseConfig.aclMode = 'prefilter'
+    const alice = await login(root, 'alice', 'alice-pw')
+    const search = await call(root, 'POST', '/search', { cookie: alice, body: { query: 'needle', baseId: engineeringBaseId, topK: 10 } })
+    expect(search.status).toBe(200)
+    const value = search.body.value as { hits: Array<{ docId: string }>; acl?: { mode: string; hidden: number } }
+    expect(value.acl?.mode).toBe('prefilter')
+    const hitIds = new Set(value.hits.map(hit => hit.docId))
+    expect(hitIds.has(secretId)).toBe(false)
+    expect(hitIds.has(pubId)).toBe(true)
+    expect([...hitIds].every(id => id === pubId || id === noteId)).toBe(true)
+    expect(value.acl?.hidden).toBeGreaterThanOrEqual(1)
+  }, 30_000)
+})

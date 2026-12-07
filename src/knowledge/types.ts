@@ -36,6 +36,29 @@ export interface RetrievalStatus {
   readonly vector: RetrievalLaneStatus
 }
 
+/** Search ordering for per-user permission checks. `prefilter` resolves the
+ *  candidate document set before ranking; `postfilter` ranks first and checks
+ *  the ranked list. */
+export type AclMode = 'prefilter' | 'postfilter'
+
+/** Authentication mode for the panel and HTTP surface. `none` is a trusted
+ *  local deployment; `local` uses an admin password; `ad` uses Kerberos/SMB. */
+export type AuthMode = 'none' | 'local' | 'ad'
+
+/** SMB coordinates for a folder/directory base. The base's documents are
+ *  checked against this share with the signed-in user's own Kerberos ticket. */
+export interface SmbCoordinates {
+  /** File server host name (or IP) holding the share. */
+  readonly server: string
+  /** SMB share name, e.g. `Engineering`. */
+  readonly share: string
+  /** Directory inside the share that corresponds to the imported root. */
+  readonly prefix?: string
+  /** Local filesystem root the imported documents came from. When absent, the
+   *  root is derived from the base's top-level directory container. */
+  readonly localRoot?: string
+}
+
 /** Per-base configuration overrides (Cherry Studio: every base picks its own model). */
 export interface BaseConfig {
   readonly embeddingProvider?: EmbeddingProvider
@@ -89,6 +112,17 @@ export interface BaseConfig {
   readonly autoRetrieveWeight?: number
   /** Whether interrupted imports in this base resume when the service starts. */
   readonly resumeInterruptedOnStartup?: boolean
+  /**
+   * Whether every authenticated reader may search this base. Shared bases
+   * bypass the per-document SMB ACL probe (the base is treated as read-only
+   * public knowledge). Only users with the `settings` permission may change it.
+   */
+  readonly shared?: boolean
+  /**
+   * SMB coordinates used to verify per-user read access for folder/directory
+   * bases. Absent = internal base (readable by every authenticated user).
+   */
+  readonly smb?: SmbCoordinates
 }
 
 /** One knowledge base (a namespace of documents). */
@@ -708,8 +742,20 @@ export interface SearchResult {
   readonly reranked: boolean
   /** Structured diagnostics for a configured reranker. Omitted when disabled. */
   readonly rerank?: RerankStatus
+  /** Per-user permission diagnostics; present only when an ACL was applied. */
+  readonly acl?: SearchAclStatus
   readonly elapsedMs: number
   readonly hits: SearchHit[]
+}
+
+/** Truthful report of one per-user access-control pass. */
+export interface SearchAclStatus {
+  readonly mode: AclMode
+  /** Distinct documents checked with the file server (after cache reuse). */
+  readonly checked: number
+  /** Documents of the candidate/result set the user may not read. */
+  readonly hidden: number
+  readonly elapsedMs: number
 }
 
 export type RerankErrorCode =

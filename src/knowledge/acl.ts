@@ -1,0 +1,207 @@
+/**
+ * Per-user access control for retrieval.
+ *
+ * Folder/directory bases that declare SMB coordinates are checked live against
+ * the file server with the signed-in user's own Kerberos ticket (SMB3, signing
+ * and encryption required, digest-verified). Decisions are cached briefly per
+ * user/document and every failure fails closed: a missing ticket, an SMB error
+ * or an unmappable path hides the document instead of exposing it.
+ *
+ * Internal bases (no `smb` coordinates) and documents whose bytes were copied
+ * into the knowledge store are readable by every authenticated user. A base
+ * marked `shared` bypasses the SMB probe entirely.
+ * @module dsh-knowledge/knowledge/acl
+ */
+
+import { isAbsolute, relative } from 'node:path'
+import type { AdBackend, Probe } from './auth/ad.js'
+import type { SessionUser } from './auth/session.js'
+import type { Store } from './store.js'
+import type { AuthMode, KnowledgeBase, KnowledgeDocument } from './types.js'
+
+const CACHE_MS = 60_000
+
+export interface AclDeps {
+  store: () => Store
+  /** Deployment auth mode; ACL probes only run for `ad`. */
+  authMode: () => AuthMode
+  ad: () => AdBackend | undefined
+  /** Clock injection for cache-expiry tests. */
+  now?: () => number
+  cacheMs?: number
+}
+
+interface CachedDecision {
+  readonly allowed: boolean
+  readonly until: number
+}
+
+/** Resolve the effective SMB probe for one document, or `undefined` when the
+ *  document has no share-level identity (internal text/URL/uploaded copy). */
+export function probeForDocument(
+  store: Store,
+  base: KnowledgeBase,
+  doc: KnowledgeDocument,
+): Probe | 'deny' | undefined {
+  const smb = base.config?.smb
+  if (smb === undefined) return undefined
+  if (doc.sourceType === 'text' || doc.sourceType === 'url') return undefined
+  const sourcePath = doc.sourcePath
+  // A file uploaded through the panel keeps an internal copy; it has no
+  // share identity and cannot leak the server-side original through search.
+  if (sourcePath === undefined || sourcePath === '') return undefined
+  const root = smb.localRoot ?? directoryRoot(store, doc)
+  if (root === undefined || root === '' || !isAbsolute(root) || !isAbsolute(sourcePath)) return 'deny'
+  const rel = relative(root, sourcePath)
+  if (rel === '' && doc.sourceType !== 'directory') return 'deny'
+  if (isAbsolute(rel) || rel === '..' || rel.startsWith('..' + '/') || rel.startsWith('..' + '\\')) return 'deny'
+  const prefix = splitParts(smb.prefix)
+  if (prefix === undefined) return 'deny'
+  const relativeParts = splitParts(rel.replace(/\\/g, '/'))
+  if (relativeParts === undefined) return 'deny'
+  const directory = doc.sourceType === 'directory'
+  if (!directory) {
+    const digest = doc.sourceHash ?? doc.processing?.sourceHash
+    if (digest === undefined || !/^[a-f0-9]{64}$/.test(digest)) return 'deny'
+    return { server: smb.server, share: smb.share, parts: [...prefix, ...relativeParts], directory: false, digest }
+  }
+  return { server: smb.server, share: smb.share, parts: [...prefix, ...relativeParts], directory: true }
+}
+
+/** Walk up to the topmost directory container that carries a source path. */
+function directoryRoot(store: Store, doc: KnowledgeDocument): string | undefined {
+  let current: KnowledgeDocument | undefined = doc
+  let top = doc.sourceType === 'directory' && doc.sourcePath !== undefined ? doc.sourcePath : undefined
+  const seen = new Set<string>()
+  while (current?.parentDirectoryId !== undefined && !seen.has(current.parentDirectoryId)) {
+    seen.add(current.parentDirectoryId)
+    const parent = store.getDocument(current.parentDirectoryId)
+    if (parent === undefined) break
+    if (parent.sourceType === 'directory' && parent.sourcePath !== undefined) top = parent.sourcePath
+    current = parent
+  }
+  return top
+}
+
+/** Split a share-relative path into safe components. `undefined` = unsafe. */
+function splitParts(value: string | undefined): string[] | undefined {
+  if (value === undefined || value === '') return []
+  const parts = value.replace(/\\/g, '/').split('/').filter(part => part !== '')
+  for (const part of parts) {
+    if (part === '.' || part === '..' || part.length > 255 || /[\x00-\x1f\x7f]/.test(part) || part.includes(':')) return undefined
+  }
+  return parts
+}
+
+export class AccessController {
+  private readonly cache = new Map<string, CachedDecision>()
+  private readonly cacheMs: number
+
+  constructor(private readonly deps: AclDeps) {
+    this.cacheMs = deps.cacheMs ?? CACHE_MS
+  }
+
+  /** Drop every cached decision (base visibility/SMB coordinates changed). */
+  clear(): void {
+    this.cache.clear()
+  }
+
+  /** True when the base itself is reachable by this principal. */
+  async baseVisible(user: SessionUser | undefined, base: KnowledgeBase): Promise<boolean> {
+    if (this.deps.authMode() !== 'ad') return true
+    if (base.config?.shared === true) return true
+    const smb = base.config?.smb
+    if (smb === undefined) return true
+    const parts = splitParts(smb.prefix)
+    if (parts === undefined) return false
+    const probe: Probe = { server: smb.server, share: smb.share, parts, directory: true }
+    const key = `base\u0000${user?.id ?? 'service'}\u0000${base.id}\u0000${probeDigest(probe)}`
+    const results = await this.check(user, [key], [probe])
+    return results[0] === true
+  }
+
+  /** Resolve which of `documentIds` the principal may read. Unknown documents
+   *  and documents without an SMB identity are resolved individually. */
+  async allowed(user: SessionUser | undefined, documentIds: readonly string[]): Promise<Set<string>> {
+    if (this.deps.authMode() !== 'ad') return new Set(documentIds)
+    const allowed = new Set<string>()
+    const probes: Array<{ id: string; key: string; probe: Probe }> = []
+    for (const id of new Set(documentIds)) {
+      const doc = this.deps.store().getDocument(id)
+      if (doc === undefined) continue
+      const base = this.deps.store().getBase(doc.baseId)
+      if (base === undefined) continue
+      if (base.config?.shared === true) {
+        allowed.add(id)
+        continue
+      }
+      const resolved = probeForDocument(this.deps.store(), base, doc)
+      if (resolved === undefined) {
+        allowed.add(id)
+        continue
+      }
+      if (resolved === 'deny') continue
+      const key = `doc\u0000${user?.id ?? 'service'}\u0000${id}\u0000${probeDigest(resolved)}`
+      const cached = this.cache.get(key)
+      if (cached !== undefined && cached.until > this.now()) {
+        if (cached.allowed) allowed.add(id)
+        continue
+      }
+      probes.push({ id, key, probe: resolved })
+    }
+    if (probes.length > 0) {
+      const results = await this.check(user, probes.map(entry => entry.key), probes.map(entry => entry.probe))
+      results.forEach((granted, index) => {
+        const entry = probes[index]!
+        this.remember(entry.key, granted)
+        if (granted) allowed.add(entry.id)
+      })
+    }
+    return allowed
+  }
+
+  private async check(user: SessionUser | undefined, keys: readonly string[], probes: readonly Probe[]): Promise<boolean[]> {
+    const now = this.now()
+    const results: Array<boolean | undefined> = keys.map(key => {
+      const cached = this.cache.get(key)
+      return cached !== undefined && cached.until > now ? cached.allowed : undefined
+    })
+    const missing = results.flatMap((value, index) => value === undefined ? [index] : [])
+    if (missing.length > 0) {
+      // A principal without a Kerberos ticket (local reader or a bounded
+      // service context) cannot prove share access: fail closed.
+      const ticket = user?.ticket
+      const ad = this.deps.ad()
+      let decisions: boolean[]
+      try {
+        decisions = ticket === undefined || ad === undefined
+          ? missing.map(() => false)
+          : await ad.checkAccess(ticket, missing.map(index => probes[index]!))
+      } catch {
+        decisions = missing.map(() => false)
+      }
+      missing.forEach((index, position) => {
+        const granted = decisions[position] === true
+        this.remember(keys[index]!, granted)
+        results[index] = granted
+      })
+    }
+    return results.map(value => value === true)
+  }
+
+  private remember(key: string, allowed: boolean): void {
+    this.cache.set(key, { allowed, until: this.now() + this.cacheMs })
+    if (this.cache.size > 50_000) {
+      const cutoff = this.now()
+      for (const [entryKey, value] of this.cache) if (value.until <= cutoff) this.cache.delete(entryKey)
+    }
+  }
+
+  private now(): number {
+    return this.deps.now?.() ?? Date.now()
+  }
+}
+
+function probeDigest(probe: Probe): string {
+  return `${probe.server}\u0000${probe.share}\u0000${probe.parts.join('/')}\u0000${probe.directory ? 'd' : 'f'}\u0000${probe.digest ?? ''}`
+}

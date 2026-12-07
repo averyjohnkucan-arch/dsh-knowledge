@@ -1,0 +1,224 @@
+/**
+ * Authentication unit tests: scrypt local admin, group policy, the mock AD
+ * backend and the AuthService session lifecycle. No domain controller is
+ * needed; the SMB path itself is covered by tests/acl.spec.ts.
+ */
+import { afterEach, describe, expect, it } from 'vitest'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { AuthError, AuthService } from '../src/knowledge/auth/service.js'
+import { MockAdBackend, globMatch } from '../src/knowledge/auth/ad.js'
+import { hashPassword, verifyPassword } from '../src/knowledge/auth/local.js'
+import { loadPolicy, permissionsFor, policyGroups } from '../src/knowledge/auth/policy.js'
+import { openStore } from '../src/knowledge/store.js'
+import type { Store } from '../src/knowledge/store.js'
+import type { Config } from '../src/knowledge/config.js'
+
+const cleanups: Array<() => Promise<void>> = []
+afterEach(async () => {
+  while (cleanups.length > 0) await cleanups.pop()!()
+})
+
+async function tempDir(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), 'kb-auth-'))
+  cleanups.push(() => rm(dir, { recursive: true, force: true }))
+  return dir
+}
+
+const silentLogger = { warn: () => undefined, error: () => undefined }
+
+function config(patch: Partial<Config>): Config {
+  return { authMode: 'none', ...patch } as unknown as Config
+}
+
+async function authService(patch: Partial<Config>, store?: Store): Promise<{ service: AuthService; store: Store }> {
+  const backendStore = store ?? await openStore(undefined)
+  cleanups.push(() => backendStore.close())
+  const service = new AuthService({
+    store: () => backendStore,
+    config: () => config(patch),
+    logger: silentLogger,
+  })
+  await service.initialize()
+  return { service, store: backendStore }
+}
+
+describe('local admin password', () => {
+  it('hashes with scrypt and verifies in constant time', () => {
+    const hash = hashPassword('correct horse battery staple')
+    expect(hash).toMatch(/^scrypt\$16384\$8\$1\$[A-Za-z0-9_-]+\$[A-Za-z0-9_-]+$/)
+    expect(hash).not.toContain('correct horse')
+    expect(verifyPassword('correct horse battery staple', hash)).toBe(true)
+    expect(verifyPassword('wrong password', hash)).toBe(false)
+    expect(verifyPassword('x', 'not-a-hash')).toBe(false)
+    expect(verifyPassword('x', 'scrypt$bad$0$0$$')).toBe(false)
+  })
+
+  it('rejects short passwords and control characters', () => {
+    expect(() => hashPassword('short')).toThrow(/at least 10/)
+    expect(() => hashPassword('long enough password\n')).toThrow(/control/)
+  })
+})
+
+describe('group policy', () => {
+  it('loads policy actions and resolves membership case-insensitively', async () => {
+    const dir = await tempDir()
+    const file = join(dir, 'policy.json')
+    await writeFile(file, JSON.stringify({
+      read: ['KB-Readers'],
+      settings: ['KB-Settings', 'S-1-5-21-1'],
+      sync: [],
+      models: ['KB-Models'],
+      policy: ['KB-Policy'],
+      ignored: ['nope'],
+    }))
+    const policy = await loadPolicy(file)
+    expect(policy.read).toEqual(['KB-Readers'])
+    expect((policy as unknown as Record<string, unknown>).ignored).toBeUndefined()
+    expect(permissionsFor(['kb-readers', 'KB-Settings'], policy)).toEqual(['read', 'settings'])
+    expect(permissionsFor(['KB-Readers', 'S-1-5-21-1', 'KB-Policy'], policy)).toEqual(['read', 'settings', 'policy'])
+    expect(policyGroups(policy).sort()).toEqual(['KB-Models', 'KB-Policy', 'KB-Readers', 'KB-Settings', 'S-1-5-21-1'])
+  })
+
+  it('fails closed when the file is missing', async () => {
+    await expect(loadPolicy('/nonexistent/policy.json')).rejects.toThrow(/Cannot read the group policy/)
+  })
+})
+
+describe('mock AD backend', () => {
+  it('matches `**` across separators and `*` within one segment', () => {
+    expect(globMatch('**', 'Engineering/team/a.md')).toBe(true)
+    expect(globMatch('Engineering/**', 'Engineering/team/a.md')).toBe(true)
+    expect(globMatch('Engineering/*.md', 'Engineering/a.md')).toBe(true)
+    expect(globMatch('Engineering/*.md', 'Engineering/team/a.md')).toBe(false)
+    expect(globMatch('Engineering/**/a.md', 'Engineering/team/a.md')).toBe(true)
+    expect(globMatch('HR/**', 'Engineering/a.md')).toBe(false)
+  })
+
+  it('signs users in, resolves groups and checks share paths', async () => {
+    const dir = await tempDir()
+    const file = join(dir, 'users.json')
+    await writeFile(file, JSON.stringify({
+      users: {
+        alice: { password: 'alice-pw', groups: ['KB-Readers'], paths: ['Engineering/**'] },
+        bob: { password: 'bob-pw', groups: ['KB-Readers', 'KB-Admins'], paths: ['**'] },
+      },
+    }))
+    const ad = await MockAdBackend.load(file)
+    const alice = await ad.login('alice@KB.EXAMPLE', 'alice-pw')
+    expect(alice.principal).toBe('alice')
+    expect(await ad.groups(alice.ticket)).toEqual(['KB-Readers'])
+    const allowed = await ad.checkAccess(alice.ticket, [
+      { server: 'dc1', share: 'Data', parts: ['Engineering', 'a.md'], directory: false, digest: 'a'.repeat(64) },
+      { server: 'dc1', share: 'Data', parts: ['HR', 'salaries.md'], directory: false, digest: 'b'.repeat(64) },
+    ])
+    expect(allowed).toEqual([true, false])
+    await expect(ad.login('alice@KB.EXAMPLE', 'wrong')).rejects.toThrow(/sign-in failed/)
+    await expect(ad.login('nobody', 'x')).rejects.toThrow(/sign-in failed/)
+    expect(await ad.checkAccess('mock:nobody', [{ server: 'dc1', share: 'Data', parts: ['x'], directory: false }]))
+      .toEqual([false])
+  })
+})
+
+describe('AuthService local mode', () => {
+  it('bootstraps the password, signs in, grants all permissions and logs out', async () => {
+    const { service } = await authService({ authMode: 'local' })
+    const req = { headers: {} }
+    expect(service.authStatus(req)).toMatchObject({ mode: 'local', signedIn: false, bootstrap: true, canConfigure: false })
+    await expect(service.login('', 'whatever')).rejects.toMatchObject({ code: 'password_required', status: 409 })
+
+    await service.setAdminPassword('a sufficiently long password')
+    expect(service.authStatus(req).bootstrap).toBe(false)
+
+    await expect(service.login('', 'wrong password')).rejects.toMatchObject({ code: 'invalid_credentials', status: 401 })
+    const result = await service.login('', 'a sufficiently long password')
+    expect(result.user.permissions).toEqual(['read', 'settings', 'sync', 'models', 'policy'])
+    expect(result.token).toMatch(/^[A-Za-z0-9_-]{43}$/)
+    expect(service.userForToken(result.token)?.kind).toBe('local')
+
+    const cookie = `dsh_kb_session=${result.token}`
+    expect(service.authStatus({ headers: { cookie } })).toMatchObject({ signedIn: true, canConfigure: true })
+    expect(service.requirePermission({ headers: { cookie } }, 'settings').id).toBe('local-admin')
+
+    await service.logout(result.token)
+    expect(service.userForToken(result.token)).toBeUndefined()
+  })
+
+  it('does not allow replacing an existing password without an authenticated admin', async () => {
+    const { service } = await authService({ authMode: 'local' })
+    await service.setAdminPassword('a sufficiently long password')
+    await expect(service.setAdminPassword('another long password')).rejects.toMatchObject({ status: 403 })
+    const admin = await service.login('', 'a sufficiently long password')
+    await service.setAdminPassword('another long password', admin.user)
+    await expect(service.login('', 'a sufficiently long password')).rejects.toMatchObject({ status: 401 })
+    await expect(service.login('', 'another long password')).resolves.toBeDefined()
+  })
+
+  it('throttles repeated failures', async () => {
+    const { service } = await authService({ authMode: 'local' })
+    await service.setAdminPassword('a sufficiently long password')
+    for (let attempt = 0; attempt < 10; attempt++) {
+      await expect(service.login('', 'bad password')).rejects.toMatchObject({ status: 401 })
+    }
+    await expect(service.login('', 'bad password')).rejects.toMatchObject({ status: 429 })
+  })
+})
+
+describe('AuthService AD mode', () => {
+  async function adSetup(): Promise<{ service: AuthService; dir: string }> {
+    const dir = await tempDir()
+    const mock = join(dir, 'users.json')
+    const policy = join(dir, 'policy.json')
+    await writeFile(mock, JSON.stringify({
+      users: {
+        alice: { password: 'alice-pw', groups: ['KB-Readers'], paths: ['Engineering/**'] },
+        bob: { password: 'bob-pw', groups: ['KB-Readers', 'KB-Admins'], paths: ['**'] },
+        carol: { password: 'carol-pw', groups: ['Other-Group'], paths: ['**'] },
+      },
+    }))
+    await writeFile(policy, JSON.stringify({
+      read: ['KB-Readers'], settings: ['KB-Admins'], sync: ['KB-Admins'], models: ['KB-Admins'], policy: ['KB-Admins'],
+    }))
+    const { service } = await authService({
+      authMode: 'ad',
+      adBackend: 'mock',
+      adMockFile: mock,
+      adGroupPolicyFile: policy,
+    })
+    return { service, dir }
+  }
+
+  it('maps nested group membership to permissions and rejects outsiders', async () => {
+    const { service } = await adSetup()
+    const alice = await service.login('alice@KB.EXAMPLE', 'alice-pw')
+    expect(alice.user).toMatchObject({ kind: 'ad', id: 'alice', groups: ['KB-Readers'], permissions: ['read'] })
+    expect(alice.user.ticket).toBe('mock:alice')
+    const bob = await service.login('bob', 'bob-pw')
+    expect(bob.user.permissions).toEqual(['read', 'settings', 'sync', 'models', 'policy'])
+    await expect(service.login('carol', 'carol-pw')).rejects.toMatchObject({ code: 'no_permissions', status: 403 })
+    await expect(service.login('alice', 'wrong')).rejects.toMatchObject({ code: 'invalid_credentials', status: 401 })
+  })
+
+  it('keeps sessions process-local (a restart clears every AD session)', async () => {
+    const { service } = await adSetup()
+    const result = await service.login('alice', 'alice-pw')
+    expect(service.userForToken(result.token)).toBeDefined()
+    // A fresh process has an empty registry and a fresh session authority.
+    const { service: restarted } = await adSetup()
+    expect(restarted.userForToken(result.token)).toBeUndefined()
+    expect(restarted.authStatus({ headers: { cookie: `dsh_kb_session=${result.token}` } }).signedIn).toBe(false)
+  })
+
+  it('fails AD sign-in closed when the backend cannot be configured', async () => {
+    const { service } = await authService({ authMode: 'ad', adBackend: 'mock', adMockFile: '/nonexistent/users.json' })
+    expect(service.unavailableReason).toMatch(/mock AD file|ENOENT|no such file|cannot find/i)
+    await expect(service.login('alice', 'alice-pw')).rejects.toMatchObject({ status: 503, code: 'auth_unavailable' })
+  })
+
+  it('reports AuthError for a missing session', async () => {
+    const { service } = await adSetup()
+    expect(() => service.requirePermission({ headers: {} }, 'read')).toThrow(AuthError)
+    expect(() => service.requirePermission({ headers: {} }, 'read')).toThrow(/Sign in/)
+  })
+})
