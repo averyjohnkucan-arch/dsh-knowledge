@@ -143,7 +143,7 @@ export function parseOriginalSourceUrl(href: string, expectedOrigin?: string): P
   if (url.username !== '' || url.password !== '') return undefined
   // `originalSourcePath` emits `inline=1` plus an optional `chunk=`; reject
   // every other parameter so the parser and builder stay exact inverses.
-  if (url.searchParams.get('inline') !== '1') return undefined
+  if (url.searchParams.getAll('inline').length !== 1 || url.searchParams.get('inline') !== '1') return undefined
   for (const key of url.searchParams.keys()) {
     if (key !== 'inline' && key !== 'chunk') return undefined
   }

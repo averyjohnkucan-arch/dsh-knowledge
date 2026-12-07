@@ -213,13 +213,19 @@ export function installKnowledgeSource(ctx: Context): void {
       let linksScheduled = false
       const ensureOriginalLinks = (): void => {
         for (const anchor of document.querySelectorAll('a[href*="/knowledge/documents/"][href*="chunk="]')) {
-          if (anchor.nextElementSibling?.classList.contains('kb-original-link') === true) continue
           try {
             const url = new URL((anchor as HTMLAnchorElement).href)
             url.searchParams.delete('chunk')
+            const expected = url.toString()
+            const next = anchor.nextElementSibling
+            // The tool output already ships both links, but only the injected
+            // one carries our class. Check the existing sibling's href too, or
+            // a model that copied both links would get a third one.
+            if (next?.classList.contains('kb-original-link') === true) continue
+            if (next instanceof HTMLAnchorElement && next.href === expected) continue
             const link = document.createElement('a')
             link.className = 'kb-original-link'
-            link.href = url.toString()
+            link.href = expected
             link.target = '_blank'
             link.rel = 'noreferrer'
             link.textContent = '↗ original'
