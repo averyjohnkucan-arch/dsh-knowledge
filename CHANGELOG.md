@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.2
+
+- **Large PDFs**: upload body limit raised to 128 MiB (≈96 MiB PDFs); verified with a 58 MB import.
+- Chat citations verified end to end: model cites `travel.md`, link opens the original document.
+
 ## 0.7.1
 
 - **Faster ACL checks**: folder-level SMB probes by default; `smb.verifyFiles: true` opts into per-file SHA-256 verification.
