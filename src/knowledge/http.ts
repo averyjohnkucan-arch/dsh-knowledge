@@ -40,7 +40,8 @@ import type {
 } from './types.js'
 
 /** Headroom for a base64 file upload plus envelope. */
-const MAX_BODY_BYTES = 32 * 1024 * 1024
+/** Base64 bodies inflate ~33%; 128 MiB admits ~96 MiB PDFs. */
+const MAX_BODY_BYTES = 128 * 1024 * 1024
 
 export function knowledgeRoute(service: KnowledgeService): WebRoute {
   return {
