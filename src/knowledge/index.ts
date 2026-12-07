@@ -98,6 +98,7 @@ export class KnowledgeService extends Service {
       this.overrides = await this.loadOverrides()
       await this.configureAuth()
       this.ocr = await this.buildOcr()
+      this.ctx.effect(() => () => { void this.ocr.dispose() }, 'knowledge: OCR worker')
       this.ingestor = new Ingestor({
         store: this.store,
         configForBase: baseId => this.configForBase(baseId),
@@ -340,8 +341,7 @@ export class KnowledgeService extends Service {
   }
 
   stats(): ServerStats {
-    const stats = this.store.stats()
-    return { ...stats, rawBytes: 0 }
+    return this.store.stats()
   }
 
   settings(): Record<string, unknown> {
@@ -530,7 +530,8 @@ export class KnowledgeService extends Service {
     const topK = Math.min(50, Math.max(1, Number(body.topK ?? config.topK)))
     const baseIds = baseId ? [baseId] : this.store.listBases().map(base => base.id)
     if (baseId && !this.store.getBase(baseId)) throw new HttpError(404, 'Base not found')
-    const mode = (body.mode === 'lexical' || body.mode === 'vector' || body.mode === 'hybrid' ? body.mode : 'auto') as 'auto' | 'lexical' | 'vector' | 'hybrid'
+    const requested = typeof body.mode === 'string' ? body.mode : config.searchMode
+    const mode = (requested === 'lexical' || requested === 'vector' || requested === 'hybrid' ? requested : 'auto') as 'auto' | 'lexical' | 'vector' | 'hybrid'
     const response = await this.retriever.search(
       { query, baseIds, topK, mode, aclMode: config.aclMode },
       config.authMode === 'ad' ? async documentIds => this.access.allowed(user, documentIds) : undefined,
@@ -581,7 +582,7 @@ export class KnowledgeService extends Service {
       }
     }
     if (!data) {
-      const path = await this.ingestor.rawPath(documentId, doc.title)
+      const path = await this.ingestor.rawPath(documentId)
       if (path) data = new Uint8Array(await readFile(path))
     }
     if (!data) throw new HttpError(404, 'The original source is not available')

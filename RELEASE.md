@@ -53,6 +53,9 @@ remove it for a deliberate npm release.
   with per-user SMB filtering, permission-separated settings access.
 - Fresh profile **kb2pkg** (packed tarball): boot, API status, bundle rows
   active; no version-exemption warnings.
+- Panel settings round-trip (`docs/screenshots/settings.jpeg`): auth mode,
+  embedding, OCR provider (tesseract/Ovis), Ovis model dir, chunking and ACL
+  mode render and save; `topK`/`aclMode` verified through the API.
 - Real OvisOCR3 pipeline: scanned PDF → Markdown with page anchors, 34.6 s
   first-document latency (model startup), warm worker after.
 - OCR: mupdf render + tesseract.js smoke test on a rendered page.

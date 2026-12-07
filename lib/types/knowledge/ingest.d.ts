@@ -25,5 +25,5 @@ export declare class Ingestor {
     private ingestBuffer;
     private saveRaw;
     /** Absolute path of a retained original upload, when one exists. */
-    rawPath(documentId: string, name: string): Promise<string | undefined>;
+    rawPath(documentId: string): Promise<string | undefined>;
 }

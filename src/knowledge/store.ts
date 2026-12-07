@@ -7,7 +7,7 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto'
-import { mkdirSync, statSync } from 'node:fs'
+import { mkdirSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type {
@@ -445,7 +445,7 @@ export class Store {
       chunks: count('SELECT COUNT(*) AS n FROM chunks'),
       vectors: count('SELECT COUNT(*) AS n FROM vectors'),
       sqliteBytes,
-      rawBytes: 0,
+      rawBytes: directoryBytes(this.rawDir),
     }
   }
 
@@ -522,6 +522,26 @@ export class Store {
       sha256: String(row.sha256),
     }
   }
+}
+
+function directoryBytes(directory: string): number {
+  let total = 0
+  try {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const path = join(directory, entry.name)
+      if (entry.isDirectory()) total += directoryBytes(path)
+      else if (entry.isFile()) {
+        try {
+          total += statSync(path).size
+        } catch {
+          // A file removed mid-walk simply does not count.
+        }
+      }
+    }
+  } catch {
+    // Missing raw directory means zero bytes.
+  }
+  return total
 }
 
 function newId(prefix: string): string {

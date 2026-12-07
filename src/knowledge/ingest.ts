@@ -7,7 +7,7 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import type { IngestReport } from '../shared/types.js'
 import type { Config } from './config.js'
@@ -128,11 +128,12 @@ export class Ingestor {
   }
 
   /** Absolute path of a retained original upload, when one exists. */
-  async rawPath(documentId: string, name: string): Promise<string | undefined> {
-    const path = join(this.deps.store.rawDir, documentId, safeName(name))
+  async rawPath(documentId: string): Promise<string | undefined> {
+    const directory = join(this.deps.store.rawDir, documentId)
     try {
-      await readFile(path)
-      return path
+      const entries = await readdir(directory, { withFileTypes: true })
+      const file = entries.find(entry => entry.isFile())
+      return file ? join(directory, file.name) : undefined
     } catch {
       return undefined
     }
