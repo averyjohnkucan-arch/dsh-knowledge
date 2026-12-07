@@ -1,0 +1,216 @@
+/**
+ * Model-visible citations to a document's ORIGINAL uploaded bytes.
+ *
+ * Search results carry a Markdown link to `/knowledge/documents/<id>/raw`
+ * served by the same HTTP listener as the panel. PDF citations append the
+ * browser-native `#page=N` fragment when the hit still has current page
+ * metadata, so the click lands on the cited page of the original scan rather
+ * than on a reconstructed Markdown artefact.
+ *
+ * Pure functions only: the browser panel imports the URL builder too, so this
+ * module must never pull in Node APIs or the document parsers.
+ * @module dsh-knowledge/knowledge/citations
+ */
+
+import type { DocumentProcessingInfo, DocumentSourceSpan } from './processing-types.js'
+import type { SearchHit } from './types.js'
+
+/** A same-origin, browser-openable reference to an original uploaded file. */
+export interface OriginalSourceCitation {
+  /** Absolute http(s) URL on the DSH origin (never a relative/local path). */
+  readonly href: string
+  /** Short Markdown-safe label, e.g. `scan.pdf, p. 3`. */
+  readonly label: string
+  /** One-based PDF page when page targeting is available. */
+  readonly page?: number
+}
+
+/** The only fields the citation builder reads from a stored document. */
+export interface CitationDocument {
+  readonly id: string
+  readonly title: string
+  readonly sourceType: string
+  readonly fileName?: string
+  readonly mimeType?: string
+  readonly rawFilePath?: string
+  readonly processing?: Pick<DocumentProcessingInfo, 'revision'>
+}
+
+/** Document ids are generated UUIDs (and legacy artifact components share the
+ *  same alphabet). Anything else must never become a filesystem/store key. */
+const DOCUMENT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,159}$/
+
+/** Path of the original-bytes route, with an optional one-based page fragment. */
+export const ORIGINAL_SOURCE_ROUTE = '/knowledge/documents'
+
+/** True when `value` is safe to use as a document id in a URL or store lookup. */
+export function isValidDocumentId(value: string): boolean {
+  return DOCUMENT_ID_PATTERN.test(value)
+}
+
+/** Sanitize untrusted document metadata for one bounded Markdown link label. */
+export function citationLabel(title: string, page?: number): string {
+  const normalized = title
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[[\]]/g, ' ')
+    .replace(/`/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+  const bounded = normalized.length > 160 ? `${normalized.slice(0, 157)}...` : normalized
+  return page === undefined ? bounded : `${bounded}, p. ${String(page)}`
+}
+
+/**
+ * Relative path of the raw route. Returns `undefined` for an invalid id so a
+ * caller can never assemble a traversal-shaped URL.
+ */
+export function originalSourcePath(documentId: string, pageIndex?: number): string | undefined {
+  if (!isValidDocumentId(documentId)) return undefined
+  const page = pageIndex !== undefined && Number.isSafeInteger(pageIndex) && pageIndex >= 0
+    ? `#page=${String(pageIndex + 1)}`
+    : ''
+  return `${ORIGINAL_SOURCE_ROUTE}/${encodeURIComponent(documentId)}/raw?inline=1${page}`
+}
+
+/** Parse an origin, rejecting credentials, non-http(s) schemes, and path parts. */
+function sameOrigin(origin: string): URL | undefined {
+  let url: URL
+  try {
+    url = new URL(origin)
+  } catch {
+    return undefined
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined
+  if (url.username !== '' || url.password !== '') return undefined
+  if (url.pathname !== '/' && url.pathname !== '') return undefined
+  if (url.search !== '' || url.hash !== '') return undefined
+  return url
+}
+
+/**
+ * Build the absolute original-file URL for the current DSH listener.
+ * `pageIndex` and metadata are zero-based, matching {@link DocumentSourceSpan};
+ * the emitted fragment is the browser's one-based `#page`.
+ */
+export function originalSourceUrl(
+  origin: string | undefined,
+  documentId: string,
+  pageIndex?: number,
+): string | undefined {
+  if (origin === undefined) return undefined
+  const base = sameOrigin(origin)
+  const path = originalSourcePath(documentId, pageIndex)
+  if (base === undefined || path === undefined) return undefined
+  return new URL(path, base).href
+}
+
+export interface ParsedOriginalSourceUrl {
+  readonly documentId: string
+  /** Zero-based page index recovered from the one-based `#page` fragment. */
+  readonly pageIndex?: number
+}
+
+/**
+ * Validate a citation href. Absolute URLs must match the expected origin;
+ * without an expected origin only a same-origin (root-relative) path is
+ * accepted. The route, query, and fragment must be exactly what
+ * {@link originalSourcePath} emits.
+ */
+export function parseOriginalSourceUrl(href: string, expectedOrigin?: string): ParsedOriginalSourceUrl | undefined {
+  let url: URL
+  const absolute = /^[a-z][a-z0-9+.-]*:/i.test(href) || href.startsWith('//')
+  try {
+    url = expectedOrigin === undefined && !absolute
+      ? new URL(href, 'http://dsh.internal')
+      : new URL(href, expectedOrigin ?? 'http://dsh.internal')
+  } catch {
+    return undefined
+  }
+  if (expectedOrigin !== undefined) {
+    const expected = sameOrigin(expectedOrigin)
+    if (expected === undefined || url.origin !== expected.origin) return undefined
+  } else if (absolute) {
+    // An absolute URL cannot be proven same-origin without a listener origin.
+    return undefined
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined
+  if (url.username !== '' || url.password !== '') return undefined
+  if (url.searchParams.size !== 1 || url.searchParams.get('inline') !== '1') return undefined
+
+  const segments = url.pathname.split('/')
+  if (segments.length !== 5 || segments[0] !== '' || segments[1] !== 'knowledge'
+    || segments[2] !== 'documents' || segments[4] !== 'raw') return undefined
+  const rawId = segments[3]!
+  let documentId: string
+  try {
+    documentId = decodeURIComponent(rawId)
+  } catch {
+    return undefined
+  }
+  // A decoded separator would let one segment address a nested path.
+  if (documentId.includes('/') || documentId.includes('\\') || documentId.includes('\0')) return undefined
+  if (!isValidDocumentId(documentId)) return undefined
+
+  if (url.hash === '') return { documentId }
+  const match = /^#page=([1-9][0-9]{0,6})$/.exec(url.hash)
+  if (match === null) return undefined
+  const page = Number(match[1])
+  if (!Number.isSafeInteger(page) || page < 1) return undefined
+  return { documentId, pageIndex: page - 1 }
+}
+
+/** Every source span the model can see for a hit, in reading order. */
+function visibleSpans(hit: SearchHit): DocumentSourceSpan[] {
+  const spans: DocumentSourceSpan[] = [...(hit.sourceSpans ?? [])]
+  const window = hit.contextWindow
+  if (window !== undefined) {
+    for (const part of [...window.before, window.anchor, ...window.after]) spans.push(...(part.sourceSpans ?? []))
+  }
+  return spans
+}
+
+/**
+ * Zero-based page of the first cited span, but only while the hit and the
+ * stored document agree on the processing revision. A stale OCR/page mapping
+ * must fall back to opening the original file without a fragment.
+ */
+export function citationPageIndex(hit: SearchHit, currentRevision: string | undefined): number | undefined {
+  if (currentRevision === undefined) return undefined
+  if (hit.processingRevision !== undefined && hit.processingRevision !== currentRevision) return undefined
+  for (const span of visibleSpans(hit)) {
+    if (span.revision !== currentRevision) continue
+    if (span.pageIndex !== undefined && Number.isSafeInteger(span.pageIndex) && span.pageIndex >= 0) return span.pageIndex
+  }
+  return undefined
+}
+
+/** PDFs are the only format whose browser viewer understands `#page=N`. */
+function isPdf(document: CitationDocument): boolean {
+  const mime = (document.mimeType ?? '').split(';', 1)[0]?.trim().toLowerCase()
+  if (mime === 'application/pdf') return true
+  return /\.pdf$/i.test(document.fileName ?? document.title)
+}
+
+/**
+ * Resolve the original uploaded file for one hit. Only `sourceType: 'file'`
+ * documents with a persisted raw copy can be cited; a text/URL document has
+ * no original upload to open.
+ */
+export function originalCitationFor(
+  hit: SearchHit,
+  document: CitationDocument | undefined,
+  origin: string | undefined,
+): OriginalSourceCitation | undefined {
+  if (document === undefined) return undefined
+  if (document.sourceType !== 'file' || document.rawFilePath === undefined) return undefined
+  if (origin === undefined) return undefined
+  const pageIndex = isPdf(document) ? citationPageIndex(hit, document.processing?.revision) : undefined
+  const href = originalSourceUrl(origin, document.id, pageIndex)
+  if (href === undefined) return undefined
+  const title = document.fileName ?? document.title
+  if (isPdf(document)) {
+    const page = pageIndex === undefined ? undefined : pageIndex + 1
+    return { href, label: citationLabel(title, page), ...(page !== undefined ? { page } : {}) }
+  }
+  return { href, label: citationLabel(title) }
+}

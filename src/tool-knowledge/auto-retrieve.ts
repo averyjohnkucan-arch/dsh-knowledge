@@ -1,4 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
+import type { OriginalSourceCitation } from '../knowledge/citations.js'
 import type { KnowledgeService } from '../knowledge/index.js'
 import { estimateContextTokens, serializeContextWindow } from '../knowledge/context-protocol.js'
 import type { SearchHit, SearchResult } from '../knowledge/types.js'
@@ -250,13 +251,16 @@ export async function buildAutoRetrieveMessage(
     const relevanceQuery = queryPlan.enhanced ?? currentQuery
     const basesById = new Map(bases.map(base => [base.id, base]))
     const nameOf = (id: string): string => basesById.get(id)?.name ?? id
+    // Optional so lightweight service stubs and non-web hosts keep working;
+    // the real service always resolves original-file links when raw bytes exist.
+    const citationOfHit = (hit: SearchHit): OriginalSourceCitation | undefined => knowledge.citationFor?.(hit)
     const scored = searchResult.hits
       .map(hit => pruneInjectedEvidence(hit, injected))
       .filter((hit): hit is SearchHit => hit !== undefined)
       .map(hit => ({
         hit,
         score: hit.score,
-        evidence: renderAutoRetrieveHit(hit, nameOf(hit.baseId), relevanceQuery),
+        evidence: renderAutoRetrieveHit(hit, nameOf(hit.baseId), relevanceQuery, undefined, citationOfHit(hit)),
       }))
       .filter(candidate => sharesKeywords(relevanceQuery, candidate.evidence))
       .filter(candidate => identifiers.every(identifier => containsStrictIdentifier(candidate.evidence, identifier)))
@@ -332,7 +336,10 @@ export async function buildAutoRetrieveMessage(
     )
     if (chosen.length === 0 || signal?.aborted) return undefined
 
-    const rendered = renderAutoRetrieveBackground(chosen, nameOf, relevanceQuery, identifiers, knowledge.getConfig().autoRetrieveCitation !== false)
+    const rendered = renderAutoRetrieveBackground(
+      chosen, nameOf, relevanceQuery, identifiers,
+      knowledge.getConfig().autoRetrieveCitation !== false, citationOfHit,
+    )
     if (rendered === undefined || signal?.aborted) return undefined
 
     let committed = false

@@ -14,6 +14,7 @@ import type { ConfigOverrides } from './domain.js'
 import { EvidenceRequestError } from './evidence.js'
 import { DeploymentError } from './mineru-deployment-plan.js'
 import { requireLocalManagement } from './mineru-management-security.js'
+import { isValidDocumentId } from './citations.js'
 import type {
   AddFileDocumentRequest,
   AddFilesItem,
@@ -82,6 +83,10 @@ async function handleRequest(service: KnowledgeService, req: IncomingMessage, re
     }
     writeJson(res, 200, { ok: true, value })
   } catch (error) {
+    if (error instanceof SourceUnavailableError) {
+      writeSourceUnavailable(req, res)
+      return
+    }
     if (error instanceof DeploymentError) {
       writeJson(res, error.status, { ok: false, error: { code: error.code, message: error.message } })
       return
@@ -589,8 +594,13 @@ async function route(
       if (segments[2] === 'delete-impact' && method === 'GET') return service.getDeleteImpact(documentId)
       if (segments[2] === 'refresh' && method === 'POST') return service.refreshUrlDocument(documentId)
       if (segments[2] === 'raw' && method === 'GET') {
+        // The segment is a store key, never a filesystem path. Reject anything
+        // outside the document-id alphabet before touching the raw store, then
+        // let a missing file surface as a clear "source unavailable" page for
+        // browser navigation instead of the generic JSON no-route envelope.
+        if (!isValidDocumentId(documentId)) throw new SourceUnavailableError()
         const raw = await service.getRawFile(documentId)
-        if (raw === undefined) return undefined
+        if (raw === undefined) throw new SourceUnavailableError()
         // `?inline=1` serves the bytes for in-panel embedding (Cherry's file
         // preview); the default stays an attachment download.
         return { rawDownload: true, inline: query.get('inline') === '1', ...raw }
@@ -619,6 +629,44 @@ async function route(
   }
 
   return undefined
+}
+
+/** A citation target that cannot be served. Rendered as a human-readable page
+ *  for browser navigation and as the usual JSON envelope for API callers. */
+export class SourceUnavailableError extends Error {
+  readonly code = 'not_found'
+  constructor() {
+    super('source unavailable')
+    this.name = 'SourceUnavailableError'
+  }
+}
+
+/** The browser-facing 404 for a deleted/missing original file. This is a
+ *  destination for a citation click, so it must explain the state instead of
+ *  presenting a broken download. */
+function writeSourceUnavailable(req: IncomingMessage, res: ServerResponse): void {
+  const acceptsHtml = (req.headers.accept ?? '')
+    .split(',')
+    .some(part => part.trim().toLowerCase().startsWith('text/html'))
+  if (!acceptsHtml) {
+    writeJson(res, 404, { ok: false, error: { code: 'not_found', message: 'source unavailable' } })
+    return
+  }
+  const body = '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+    + '<meta name="color-scheme" content="light dark"><title>Source unavailable</title></head>'
+    + '<body style="font-family:system-ui,sans-serif;line-height:1.5;margin:2rem auto;max-width:40rem;padding:0 1rem">'
+    + '<h1>Source unavailable</h1>'
+    + '<p>The original file for this citation is no longer stored in this knowledge base.</p>'
+    + '<p>Search the knowledge base again, or re-import the document, to restore the source.</p>'
+    + '</body></html>'
+  res.writeHead(404, {
+    'content-type': 'text/html; charset=utf-8',
+    'content-length': String(Buffer.byteLength(body)),
+    'x-content-type-options': 'nosniff',
+    'cache-control': 'private, no-store',
+    'content-security-policy': "sandbox; default-src 'none'; style-src 'unsafe-inline'",
+  })
+  res.end(body)
 }
 
 /** A client mistake: a malformed body, a bad content type, an id-less batch. It

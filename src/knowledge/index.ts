@@ -50,6 +50,7 @@ import { disposeLocalRerankProcess, setLocalRerankIdleTimeoutMs } from './local-
 import { downloadOcrModels, disposeOcrWorker, getOcrModelStatus, removeOcrModels, type OcrModelStatus } from './ocr.js'
 import { fetchUrlDocument } from './url-document.js'
 import { knowledgeRoute } from './http.js'
+import { originalCitationFor, type OriginalSourceCitation } from './citations.js'
 import { SUPPORTED_DOCUMENT_EXTENSIONS, extensionOf, mimeTypeForFileName } from './parse.js'
 import { searchTextOf } from './retrieval.js'
 import { hashEmbeddingText, resolveChunkStorePath } from './chunkdb.js'
@@ -96,6 +97,7 @@ import type {
   KnowledgeChunk,
   KnowledgeConfig,
   KnowledgeDocument,
+  SearchHit,
   SearchRequest,
   SearchResult,
   PathImportResult,
@@ -3439,6 +3441,31 @@ export class KnowledgeService extends Service {
     if (bytes === null || bytes === undefined) return undefined
     const fileName = doc.fileName ?? doc.title
     return { bytes, fileName, mimeType: mimeTypeForFileName(fileName, doc.mimeType) }
+  }
+
+  /**
+   * Current listener origin used to make citations clickable in chat. A
+   * citation must be absolute: DSH's Markdown renderer treats a root-relative
+   * link as a local file path. Read defensively so tools that render before the
+   * listener bound (or non-web embeddings) degrade to "source unavailable".
+   */
+  citationOrigin(): string | undefined {
+    try {
+      return this.ctx.webServer.getOrigin()
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * Resolve one search hit to its original uploaded file, page-anchored when
+   * the current processing revision still maps the cited span to a PDF page.
+   * Returns undefined for text/URL documents (no original upload) and deleted
+   * documents, letting the renderer emit a clear unavailable marker.
+   */
+  citationFor(hit: SearchHit): OriginalSourceCitation | undefined {
+    if (this.store === undefined) return undefined
+    return originalCitationFor(hit, this.store.getDocument(hit.docId), this.citationOrigin())
   }
 
   /** Read one document's source text as a `[charStart, charEnd)` slice (kb_read read mode). */
