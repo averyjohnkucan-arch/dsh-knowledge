@@ -20,6 +20,14 @@ A **knowledge base system** as a standalone, open-source bundle plugin for [Deep
 
 ---
 
+## Documentation
+
+- **[Complete guide](./docs/GUIDE.md)** — architecture, install/verify, end-user, model/tool, administrator, Active Directory/ACL, troubleshooting.
+- **[Review report](./docs/REVIEW.md)** — security review, known bugs, documentation/code contradictions, and ranked risks.
+- [Authentication and per-user ACLs](./docs/authentication.md) · [SharePoint/OneDrive](./docs/sharepoint.md) · [Retrieval controls](./docs/retrieval-controls.md) · [Performance notes](./docs/performance.md) · [Self-hosted MinerU](./docs/mineru-self-hosted.md)
+
+---
+
 ## Why dsh-knowledge
 
 Bring project manuals, papers, and team wikis into DSH. In chat, you can search for a passage, cite it, and read what comes next. Start with keyword search and add an embedding model to the libraries that need semantic search.
@@ -46,14 +54,14 @@ allowBuilds:
   tesseract.js: false
 ```
 
-Choose one command and replace `<profile>` with your profile name. The first installs the npm stable release. The second installs this exact beta once it is published.
+Choose one command and replace `<profile>` with your profile name. The first installs the npm stable release. The second installs the current beta version (0.8.1 in this checkout; use the version actually published to npm or your local tarball).
 
 ```sh
 dsh plugin --profile <profile> add dsh-knowledge
-dsh plugin --profile <profile> add dsh-knowledge@0.6.0-beta.1
+dsh plugin --profile <profile> add dsh-knowledge@0.8.1
 ```
 
-To try a locally packed release candidate, run `dsh plugin --profile <profile> add ./dsh-knowledge-0.6.0-beta.1.tgz`. Restart the DSH web service and refresh the page.
+To try a locally packed release candidate, run `dsh plugin --profile <profile> add ./dsh-knowledge-0.8.1.tgz`. Restart the DSH web service and refresh the page.
 
 1. Open **Knowledge** at the bottom of the sidebar. Create a base and import a document you know. Supported formats include PDF, Word, PowerPoint, Excel, EPUB, Markdown, HTML, CSV, JSON, and plain text.
 2. Enter a phrase from the document in **Recall Test**. Inspect the matching passage and its neighbors. Keyword search works immediately.
@@ -80,7 +88,7 @@ Press Esc to dismiss the current menu or dialog. Press Esc in the main Knowledge
 Omitting the base arguments searches the enabled scope. Passing `baseIds: []` returns no hits. DSH asks for confirmation before permanent deletion.
 
 <details>
-<summary>Browse all 15 model tools by task</summary>
+<summary>Browse all 16 model tools by task</summary>
 
 | Task | Tools |
 | --- | --- |
@@ -89,6 +97,7 @@ Omitting the base arguments searches the enabled scope. Passing `baseIds: []` re
 | Add sources and refresh URLs | `knowledge_add_document`, `knowledge_import_url`, `knowledge_refresh_url` |
 | Rebuild a document or base index | `knowledge_reindex_document`, `knowledge_reindex_base` |
 | Create a base or delete material | `knowledge_create_base`, `knowledge_delete_document`, `knowledge_delete_base` |
+| Exclude irrelevant passages from future retrieval | `knowledge_omit_results` |
 
 </details>
 

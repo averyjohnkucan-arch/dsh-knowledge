@@ -1,0 +1,1921 @@
+# dsh-knowledge 0.8.x: user, administrator, and developer guide
+
+This guide describes the plugin as implemented in this checkout (`package.json`
+version `0.8.1`, branch `ovis-integration`). **Review snapshot:** HEAD
+`5ec5372` (`5ec53727ff8a2c006c3b398a12a7e9055c0a7cd2`), 2026-12-07 13:11 PT,
+with a dirty working tree: a parallel code-review loop was landing changes in
+`src/` and `tests/` while this guide was written. Findings describe that
+snapshot; later commits may fix them. See [REVIEW.md](./REVIEW.md) for the
+review and known contradictions.
+
+The guide is written from the source, tests, and the documents in `docs/`;
+where a behaviour has not been exercised against real infrastructure, the guide
+says so instead of presenting it as verified.
+
+> **Scope.** The plugin is a DSH bundle with three host rows
+> (`knowledge`, `tool-knowledge`, and the browser client entry) plus a browser
+> panel. It is not a stand-alone server. The DSH host supplies the web listener,
+> storage-domain backend, agent loop, and tool runtime.
+
+---
+
+## 0. Read this first
+
+### 0.1 Current state in this checkout
+
+| Check | Result |
+|---|---|
+| `pnpm run typecheck` | passes at the snapshot |
+| Targeted tests (`tests/acl.spec.ts`, `tests/auth-http.spec.ts`, `tests/auto-retrieve.spec.ts`, `tests/sharepoint.spec.ts`, `tests/citations.spec.ts`, `tests/tool-contract.spec.ts`) | At the snapshot run: ACL/auth/auto-retrieve/SharePoint pass; citations and tool-contract fail (4 failures). A parallel loop later edited those tests/src, so re-run before release — see [REVIEW.md](./REVIEW.md#3-test-status) |
+| Real Active Directory / SMB3 domain | not available in this checkout; ACL tests use the mock AD backend |
+| Live SharePoint/OneDrive tenant | not available; the integration test uses a local Graph fixture |
+| Real Windows OvisOCR3 install | not exercised; the discovery code is Unix-path based |
+
+### 0.2 Version and artifacts
+
+- Package version: `0.8.1` (`package.json`).
+- Bundle patch: `cordis.patch.yml` inserts the three rows and deployment
+  defaults.
+- Client bundle: `lib/client.js`, built from `src/ui/client/index.tsx` and
+  declared through `package.json` → `dsh.client`.
+- `dsh.plugin.json` still says `0.6.0-beta.1`; treat `package.json` as the
+  authoritative version. This mismatch is listed in the review.
+
+### 0.3 Conventions in this guide
+
+- "Base" = a knowledge base (the panel calls it 知识库 / Knowledge base).
+- "Document" = a row in a base: an uploaded file, a text note, a URL snapshot,
+  or a directory container.
+- "Chunk" = one indexed passage with its heading context and optional embedding.
+- "AD mode" = `authMode: ad`; "trusted-local mode" = `authMode: none`.
+- Paths are relative to the package root. File paths in prose are evidence for
+  the described behaviour, not instructions to edit source files.
+
+---
+
+## 1. What the plugin is
+
+`dsh-knowledge` gives DSH a local, durable knowledge library and makes it
+available in three ways:
+
+1. **A browser management panel** (sidebar **Knowledge**): bases, groups,
+   imports, document/chunk preview, recall tests, per-base retrieval settings,
+   local model management, and a citation source reader.
+2. **Model-facing tools**: 16 `knowledge_*` tools for searching, reading,
+   listing, importing, reindexing, and deleting, plus an optional
+   `knowledge_omit_results` pruning tool.
+3. **Automatic retrieval**: before an agent step, the plugin can search the
+   enabled bases and inject a bounded, clearly-labelled block of evidence into
+   the conversation, so imported facts reach the model without an explicit
+   "use the knowledge base" instruction.
+
+The implementation is deliberately split:
+
+| Piece | Where |
+|---|---|
+| Durable domain (`bases`, `documents`, global slot) | `src/knowledge/domain.ts` over DSH `storageDomain` |
+| Chunk index (SQLite + FTS5 + float32 vectors) | `src/knowledge/chunkdb.ts` |
+| Original bytes and parsed artifacts | `src/knowledge/store.ts`, `src/knowledge/artifacts.ts` |
+| Parsing, OCR, MinerU, captioning | `src/knowledge/parse.ts`, `ocr.ts`, `ovis.ts`, `document-processing.ts` |
+| Embeddings and reranking | `src/knowledge/embed.ts`, `local-rerank.ts`, `search-rerank.ts` |
+| Retrieval | `src/knowledge/search.ts`, `retrieval.ts`, `search-context.ts` |
+| Per-user ACLs and auth | `src/knowledge/acl.ts`, `src/knowledge/auth/` |
+| SharePoint/OneDrive | `src/knowledge/sharepoint.ts` |
+| HTTP surface | `src/knowledge/http.ts` |
+| Model tools | `src/tool-knowledge/` |
+| Client panel and source reader | `src/ui/client/` |
+
+### 1.1 What it is not
+
+- It is not a general web crawler. URL import accepts one HTML page or raw
+  Markdown URL at a time (8 MiB / 30 s, SSRF checks), and the optional scheduled
+  refresh only refreshes documents already imported from URLs.
+- It is not an SMB ACL index. The chunk database does not store SMB ACLs; AD
+  access is checked live against the file server (or against a Graph snapshot for
+  SharePoint), either before or after ranking. See §8.
+- It is not a multi-tenant server. Sessions and Kerberos tickets are
+  process-local; two profiles that share `DSH_HOME` share the same library and
+  the same plaintext domain file. See §6.7.
+- It does not rewrite already-rendered chat context. `knowledge_omit_results`
+  only filters future retrieval; text already returned stays in history until
+  normal compaction (`src/tool-knowledge/prune-tool.ts`).
+
+---
+
+## 2. Architecture
+
+### 2.1 Runtime topology
+
+```
+┌──────────────────────────── DSH host process ────────────────────────────┐
+│                                                                          │
+│  webServer  ── /knowledge/* ──► knowledge route (src/knowledge/http.ts)  │
+│                                      │                                   │
+│                                      ▼                                   │
+│  storageDomain ───────────────► KnowledgeService (src/knowledge/index.ts)│
+│    bases/documents/global            │          │          │             │
+│                                      │          │          └──► tools     │
+│                                      │          │                (tool-knowledge)
+│                                      │          └──► auto-retrieve (agent/pre-step)
+│                                      ▼                                   │
+│                         ┌────────────┴────────────┐                      │
+│                         │                         │                      │
+│                  chunk SQLite               raw + artifacts              │
+│                  (FTS5 + BLOBs)              (files on disk)              │
+│                         │                                                │
+│          ┌──────────────┼──────────────┐                                 │
+│          ▼              ▼              ▼                                 │
+│    local embedding  local rerank   OCR / MinerU                          │
+│    child process    child process  child process / HTTP                  │
+│          │                                                               │
+│    query worker (separate child, never queued behind indexing)            │
+│                                                                          │
+│  browser client bundle (lib/client.js) ── sidebar entry + Knowledge panel  │
+└──────────────────────────────────────────────────────────────────────────┘
+        │                                                   │
+        ▼                                                   ▼
+  SMB3 file server (AD ACL probes)                  Microsoft Graph (SharePoint)
+```
+
+The service mounts the route in its constructor through `ctx.effect(() =>
+ctx.webServer.register(knowledgeRoute(this)))` (`src/knowledge/index.ts`).
+The route awaits `service.whenReady()` before handling any request, so a storage
+failure is reported rather than silently serving an empty library
+(`src/knowledge/http.ts`, `whenReady`).
+
+### 2.2 Host service lifecycle
+
+- `KnowledgeService` extends Cordis `Service`; it injects `webServer` and opens
+  the knowledge storage domain when the plugin initialises.
+- If `storageDomain` is absent, `openStore` returns an in-memory store
+  (`src/knowledge/store.ts`). This is useful for tests but is a silent
+  data-loss path in a misconfigured host; see the review.
+- Startup does, in order: open the domain; open/heal the chunk SQLite; migrate
+  legacy chunks from `knowledge.json`; reconcile documents, chunk counts, raw
+  files, and orphan chunks; restore startup recovery for interrupted imports;
+  reapply persisted runtime overrides (`localModelCacheDir`, `hfEndpoint`,
+  worker idle timeout); configure directory sync schedules; validate configured
+  local rerankers in the background; start interrupted-import recovery; and arm
+  the hourly URL-refresh sweep (`[Service.init]` in `src/knowledge/index.ts`).
+- Teardown aborts URL work, closes the chunk DB, disposes local embedding,
+  rerank, and OCR workers, disposes MinerU deployment, and removes every AD
+  ticket cache it created.
+
+### 2.3 Storage model
+
+The durable domain is one DSH storage-domain record:
+
+| Table/slot | Contents |
+|---|---|
+| `bases` | id, name, description, group, per-base `config`, timestamps |
+| `documents` | id, baseId, title, source type, source metadata, raw text, hashes, chunk count, processing info, Graph ACL snapshot |
+| global slot | runtime config overrides, groups list, invocation toggle and enabled base ids, default base id, scrypt admin password hash |
+
+The chunk database is a separate SQLite file owned by the plugin:
+
+| Table | Purpose |
+|---|---|
+| `chunk` | one row per chunk: text, heading/context, source spans, float32 embedding, embedding model, FTS surrogate key |
+| `chunk_fts` | external-content FTS5 table with the trigram tokenizer, kept in sync by triggers |
+| `document_generation_stage` / `_chunk` / `_commit` | generation journal for crash-safe publication |
+| `chunk_meta` | migration markers |
+
+The vector lane is a brute-force scan over per-base in-memory caches of the
+BLOBs; there is no ANN index (`src/knowledge/chunkdb.ts`). This is the main
+memory-scaling caveat for large libraries.
+
+Default filesystem layout (all relative to `DSH_HOME`, which defaults to
+`~/.dsh`):
+
+| Path | Contents |
+|---|---|
+| `storages/knowledge.json` | storage-domain unit with the JSON backend (the domain's metadata); confirm your profile's backend |
+| `storages/knowledge-chunks.sqlite` | chunk database; WAL mode, so `-wal` and `-shm` are part of a consistent copy |
+| `storages/knowledge-raw/<baseId>/...` | original uploaded/path/file bytes |
+| `storages/knowledge-artifacts/<baseId>/<docId>/<revision>/...` | parsed manifests, blocks, assets |
+| `storages/knowledge-markdown-v1/ocr/ocr3` | OvisOCR3 managed install auto-discovered by `src/knowledge/ovis.ts` |
+| `cache/dsh-knowledge/local-models/<model>` | default local embedding/rerank cache (`localModelCacheDir` empty) |
+| `storages/knowledge-chunks.sqlite` directory + `mineru-management.json` | managed MinerU state |
+
+`chunkStorePath` changes the chunk SQLite path; `knowledge-raw`,
+`knowledge-artifacts`, and `mineru-management.json` are resolved next to it.
+`localModelCacheDir` changes the model cache root.
+
+### 2.4 Ingestion pipeline
+
+```
+file/path/URL/text
+      │
+      ▼
+SUPPORTED_DOCUMENT_EXTENSIONS / URL policy
+      │
+      ▼
+persist placeholder + raw bytes (path imports and uploads)
+      │
+      ▼
+parseDocumentBuffer (PDF, DOCX, legacy DOC, PPTX, XLSX, EPUB, HTML,
+                     Markdown/text/CSV/JSON/log) or MinerU
+      │
+      ├─ PDF with no usable text layer → OvisOCR3 (auto-discovered) → text
+      ├─ optional image/table captioning (OpenAI-compatible or Ollama VLM)
+      └─ optional MinerU (cloud or local V1) for structured output
+      │
+      ▼
+chunkParsedDocument / chunkText / semantic merge / token-limit refinement
+      │
+      ▼
+embedding batches (memory-safe batch cap; library-wide hash reuse)
+      │
+      ▼
+stage generation → commit chunks + document in one recoverable step
+```
+
+Key ingestion properties:
+
+- Supported extensions: `txt, md, markdown, mdx, csv, html, htm, json, log,
+  pdf, docx, doc, pptx, ppt, xlsx, xls, epub` (`src/knowledge/parse.ts`).
+- A row is created before parsing; the panel shows `pending`/`processing` and
+  then `completed`/`failed`. A failed import keeps its row and raw copy so it can
+  be reindexed.
+- Duplicate bytes in the same base are skipped (source hash), and re-importing
+  path sources synchronises a single tree rather than creating duplicates.
+- `chunkSize`/`chunkOverlap` are **token budgets** converted to characters using
+  the document's measured chars/token ratio (`src/knowledge/chunk.ts`). The
+  deployment patch sets 800/100; the schema defaults are 1024/200.
+- Ingest concurrency is 5 per base (`INGEST_CONCURRENCY` in
+  `src/knowledge/index.ts`); there is no global cap across bases.
+- Directory paths are limited to depth 8; the legacy single-call directory scan
+  is also capped at 500 files (`DIRECTORY_MAX_DEPTH`, `DIRECTORY_MAX_FILES` in
+  `src/knowledge/index.ts`). The panel's directory upload uses per-file uploads
+  and is not subject to the 500-file scan cap.
+
+### 2.5 Retrieval pipeline
+
+`KnowledgeSearch.search` (`src/knowledge/search.ts`):
+
+1. Normalises the primary query and up to three extra query variants.
+2. Resolves the scope (`baseId`, `baseIds`, or all bases) and the metadata
+   filter (`docIds`, `excludeDocIds`, title includes/excludes, source types,
+   update-time bounds). Exclusions are applied before candidate limits.
+3. Runs the lexical FTS5 lane and, when embeddings are configured, the vector
+   lane on a dedicated query worker. `auto` mode uses hybrid when vectors exist
+   and lexical otherwise.
+4. Fuses the two ranked lists with reciprocal rank fusion (RRF), with
+   `rrfVectorWeight` weighting the vector lane; optional MMR for diversity.
+5. Optionally reranks the candidate pool with a local cross-encoder or a remote
+   rerank endpoint (`rerankModel`, `rerankCandidates`, `localRerankTimeoutMs`).
+6. Applies the vector/relevance threshold only where the score is comparable
+   (raw cosine for vector mode, reranker relevance); raw BM25/RRF scores are not
+   thresholded.
+7. Attaches a bounded context window (±`siblingChunks`, token budget 768) to
+   each hit and returns lane-level diagnostics (`retrieval`, `scoreKind`,
+   `rerank`).
+
+`auto` mode never silently turns into an error when embeddings fail: it logs a
+warning, reports the vector lane's error code, and returns lexical results.
+
+### 2.6 Model-facing tools
+
+`src/tool-knowledge/index.ts` registers tool access, search, library, document,
+prune, and auto-retrieval behaviour. The tools consume the host
+`KnowledgeService`; they do not publish their own storage. Every tool is gated
+by the invocation switch (the panel's Knowledge on/off toggle and per-base
+scope) and permanent deletes additionally go through DSH's one-shot approval
+(`src/tool-knowledge/tool-access.ts`).
+
+### 2.7 Browser client
+
+`src/ui/client/index.tsx` registers:
+
+- a sidebar footer action that opens the Knowledge panel;
+- a full-screen panel portaled to `document.body`, with base navigation,
+  document table, dialogs, recall test, and per-base settings;
+- a `sidebar.right.pane.tab` source reader that opens when a citation link with
+  `chunk=` is clicked (`src/ui/client/source-viewer.tsx`);
+- a Settings → Local Models section for downloads, cache directory, mirror,
+  Ollama, and Ovis status.
+
+The client bundle is built as a `window.__ModuleLoader__.load({...})` factory
+(`build.mjs`) and is declared through `package.json`'s `dsh.client` block.
+
+### 2.8 Two example flows
+
+**Panel search**
+
+1. Panel calls `POST /knowledge/search` with `{ query, baseId }`.
+2. `searchAuthorized(user, request)` applies pre- or post-filtering in AD mode
+   (`src/knowledge/index.ts`).
+3. The service returns hits with a `contextWindow`; the recall panel renders
+   scores, timing, and a copyable citation.
+4. Clicking a citation with `chunk=` opens the source reader, which fetches the
+   document and its first 2,000 chunks and highlights the cited chunk.
+
+**Agent search**
+
+1. The model calls `knowledge_search` with `query`/`userMessage`, optional
+   `baseIds`, `keywords`/`extraQueries`, and metadata filters.
+2. The tool intersects the requested bases with the saved invocation scope and
+   calls `knowledge.search` as the service principal.
+3. In AD mode, the service principal has no Kerberos ticket, so SMB-backed and
+   non-shared graph bases are filtered out; shared bases and internal bases
+   remain. This is the single most important limitation to explain to users.
+4. The tool renders a bounded citation-friendly text block (8,192-token ceiling)
+   and a structured `citations` array.
+
+---
+
+## 3. Install, upgrade, and verify
+
+### 3.1 Prerequisites
+
+| Requirement | Notes |
+|---|---|
+| Node.js | `package.json` engines: `^22.19.0 \|\| >=24.0.0`. README mentions Node 24.9.0; prefer the package engine range. |
+| DSH | A DSH version that provides `webServer`, `storageDomain`, `tools`, `systemPrompt`, and the client slots used here. The README's compatibility statement (`0.2.2-rc.5`) is older than the 0.8.x line; verify against the DSH you run. |
+| Profile build permissions | `allowBuilds` in the profile's `pnpm-workspace.yaml` with the exact five decisions below. |
+| Disk | Chunk DB + raw + artifacts + local models (Qwen3-Embedding-0.6B ~585 MB, bge-reranker-base ~280 MB) + optional Ovis/MinerU. |
+| Network | Hugging Face (or `hfEndpoint` mirror) for local models; Graph for SharePoint; SMB/LDAP/KDC for AD; OpenAI/Ollama/rerank endpoints if configured. |
+
+`allowBuilds` must be exactly (case/spelling matter; the repository's
+`scripts/verify-build-policy.mjs` enforces it):
+
+```yaml
+allowBuilds:
+  esbuild: true
+  onnxruntime-node: true
+  protobufjs: true
+  sharp: true
+  tesseract.js: false
+```
+
+Why `tesseract.js: false`: the runtime OCR path is OvisOCR3; the package is
+still a dependency/externalized module but its install script is not needed.
+Changing it to `true` fails the workspace build-policy check. Do not "fix" this
+to `true` unless the OCR path changes.
+
+### 3.2 Fresh profile install
+
+```sh
+# 1. Choose or create a profile.
+dsh plugin --profile kb-test add dsh-knowledge
+
+# 2. If testing a locally packed candidate:
+dsh plugin --profile kb-test add ./dsh-knowledge-0.8.1.tgz
+
+# 3. Start the profile's Web service, then open its URL and refresh the page.
+```
+
+The package's `prepack`/`prepare` build emits `lib/index.js`,
+`lib/knowledge/index.js`, `lib/tool-knowledge/index.js`, `lib/client.js`, and
+`lib/runtime/ad/check_access.py`. Installing from a tarball is the safest way to
+get the built client bundle; a linked source checkout needs `pnpm run build`
+first.
+
+From a source checkout:
+
+```sh
+pnpm install
+pnpm run build          # host bundles + lib/client.js + type declarations + SMB worker
+pnpm run typecheck
+pnpm run test           # full suite; see current failures before releasing
+```
+
+The plugin's patch inserts the rows; do not edit the profile's
+`cordis.patch.yml` by hand unless you are intentionally overriding deployment
+defaults. The Browser panel can override runtime settings (persisted in the
+knowledge domain); `authMode`, `aclMode`, and `ad*` are deployment-only.
+
+### 3.3 Health checks
+
+Replace `<base>` with the DSH origin and add a session cookie if the deployment
+uses `local` or `ad` mode. In `none` mode every request is the trusted local
+admin.
+
+```sh
+curl -sS '<base>/knowledge/auth/status'
+# {"ok":true,"value":{"mode":"none","signedIn":true,...}}
+
+curl -sS '<base>/knowledge/config' | head -c 400
+curl -sS '<base>/knowledge/bases'
+curl -sS '<base>/knowledge/stats'
+curl -sS -X POST '<base>/knowledge/search' \
+  -H 'content-type: application/json' \
+  -d '{"query":"smoke test","topK":3}'
+```
+
+Expected: every response is `{"ok":true,"value":...}`; a 401/403 means auth or
+permissions; a 503 `storage_unavailable` means the chunk DB or domain could not
+be opened. For `local`/`ad`, first `POST /knowledge/auth/login` with
+`{"username":"...","password":"..."}` and reuse the returned `dsh_kb_session`
+cookie.
+
+### 3.4 Smoke-test checklist
+
+Use a disposable profile and a small, non-sensitive corpus.
+
+- [ ] Plugin row is present and enabled; the sidebar shows **Knowledge**.
+- [ ] Panel opens; no console error; `GET /auth/status` matches the expected
+      mode (`none`, `local`, or `ad`).
+- [ ] Create a base; create a group; move the base into it; reload the page and
+      verify both persisted.
+- [ ] Add a text note; wait for `completed`; search a distinctive phrase in
+      Recall Test and see a hit with score/time.
+- [ ] Add a small PDF (with a text layer); verify preview, chunks, and a page
+      citation link (if the PDF has page metadata).
+- [ ] Add a scanned PDF only if OvisOCR3 is installed; otherwise verify the
+      clear "unavailable/install" error instead of a crash.
+- [ ] Drag a file onto the base; verify conflict handling and the default-base
+      behaviour when no base is selected.
+- [ ] Import a Markdown URL; refresh it; verify `changed=false` on an unchanged
+      page.
+- [ ] In chat, call `knowledge_search`; verify a hit, a source line, and a
+      clickable citation; click it and verify the sidebar highlight.
+- [ ] Call `knowledge_list_bases`, `knowledge_list_documents`,
+      `knowledge_read_document`, and `knowledge_stats`.
+- [ ] Enable "automatic retrieval"; ask a factual question and verify a bounded
+      untrusted-reference block appears (or that it is suppressed when the score
+      gate fails).
+- [ ] If AD mode: sign in; verify base/document/search filtering for two users;
+      verify a denied document's raw URL returns 404; verify a shared base
+      bypasses the SMB probe; verify a ticketless tool call cannot see the SMB
+      base.
+- [ ] If SharePoint: sync a small library; verify created/updated/deleted
+      counts, delta cursor behaviour on a failure, and per-item ACL filtering.
+- [ ] Back up and restore into a separate `DSH_HOME`; verify the restored
+      library opens, searches, and can reindex from raw.
+
+### 3.5 Upgrade notes
+
+- `0.7.x → 0.8.x`: no storage migration is described for these changes. New
+  runtime keys (`autoRetrieveMode`, `acknowledgeFirst`) default safely; old
+  configs continue to load. `acknowledgeFirst` is present in the working tree
+  but not yet reflected in `cordis.patch.yml`.
+- `0.6.x → 0.7.x`: OvisOCR3 replaced the Paddle/Tesseract path; scanned PDFs
+  now require the managed Ovis install. Citations became chunk-aware. The SMB
+  folder-probe default and `smb.verifyFiles` opt-in arrived in 0.7.1.
+- Rebuild a base after changing its embedding model. The service refuses a
+  direct model switch on a populated base and directs you to "Rebuild base"
+  (`src/knowledge/index.ts`).
+- After changing `chunkSize`/`chunkOverlap`/chunking mode, only new imports use
+  the new settings until you reindex the affected documents/base.
+- Keep backups before upgrading: the plugin's SQLite and domain files are
+  coupled, and startup reconciliation is allowed to delete orphan chunks/raw
+  files.
+
+---
+
+## 4. End-user guide
+
+### 4.1 Opening the panel and signing in
+
+- Open **Knowledge** at the bottom of the DSH sidebar. The panel is a full-screen
+  dialog; `Esc` closes it (or the foreground popup/dialog first).
+- `authMode: none`: no sign-in; the local admin identity is used.
+- `authMode: local`: first run shows "Set admin password" (minimum 10
+  characters). Later runs show the password form. There is no password-change
+  form in the panel; an administrator can call `POST /knowledge/auth/password`
+  while signed in.
+- `authMode: ad`: enter the domain account and password. A user with no group
+  in the group policy file cannot sign in. The session lasts
+  `sessionMinutes` (default 10, maximum 60) and a server restart signs everyone
+  out.
+- The header shows the signed-in name and a sign-out button. A reader without
+  `settings` sees the workspace but cannot save base settings; attempts return
+  403 (see the review for the UI polish issue).
+- On first run the client polls `/knowledge/setup-status` every 3 seconds and
+  shows a small banner until the required local embedding/reranker models are
+  ready. The managed OCR pipeline is optional and does not keep the banner (or
+  the poll) alive; a 401/403 stops polling until the page is reloaded
+  (`src/ui/client/source-viewer.tsx`).
+
+### 4.2 The navigation pane
+
+| Control | What it does |
+|---|---|
+| Base filter | Filters base names only (not documents). |
+| **New base** | Creates a base; optional group; optional SharePoint/OneDrive source if the Graph app is configured. |
+| **New group** | Creates a base group. Groups are a display/organisation layer; they do not affect retrieval. |
+| Group header | Collapse/expand; group menu: rename, create base in group, delete group (bases become ungrouped). |
+| Base row | Select; shows default star, document count, total characters. |
+| Base menu | Set as default, rename, move to group, create group, delete (with confirmation). |
+| Bottom toggle | Knowledge invocation on/off and per-base scope. An empty scope means **all** bases, not none — important when trying to disable every base. |
+
+The first base created becomes the default import target; a base-less drop
+creates a default base named after the first file if none exists.
+
+### 4.3 Base detail header
+
+- Base name, shared badge (AD mode), source lines (directory path, file name,
+  URL, "node" for text, Graph target).
+- Stats chips: source items (documents, including directory containers),
+  parsed docs with stored raw copies, chunks, approximate tokens, characters,
+  embedded yes/no, vector dimensions.
+- **Recall Test** and **Settings** buttons.
+- For a Graph base: **Sync now**, drive target, last sync time, and
+  created/updated/deleted/failed counts; a settings gear opens the Graph
+  connection dialog for administrators.
+- A red **Rebuild base** warning appears when some embedded chunks were produced
+  by a different model than the current config (`staleEmbeddings`).
+
+### 4.4 Adding sources
+
+The **Add source** menu has five entries:
+
+| Entry | What it creates | Notes |
+|---|---|---|
+| File | A file document with a stored raw copy | Interactive picker caps at 20 files; each file is pre-checked at 22 MiB by the client; unsupported extensions are skipped with a warning. |
+| Directory | A nested directory tree uploaded as file copies | No item cap; hidden/unsupported files skipped; each file is still limited by the client 22 MiB check. |
+| Path | A file or directory imported from an absolute path on the DSH host | Requires `settings`; directories are scanned recursively (depth 8); a path-bound directory can be rescanned later and deleted files are removed. |
+| URL | One HTML page or raw Markdown URL | 8 MiB / 30 s; SSRF policy; stores a Markdown snapshot. |
+| Text | A plain-text note | Title + body; chunked/embedded like any document. |
+
+Folder/directory bases:
+
+- A directory uploaded through the picker has no server path; it is a set of
+  uploaded copies and cannot be rescanned from disk until you bind an absolute
+  path (`Directory` row menu → **Bind disk directory** / **Edit source path**).
+- A path-imported directory has a live `sourcePath`; **Rescan directory**
+  re-reads the tree, creates new files, updates changed files, and deletes
+  children whose source disappeared.
+- Per-source automatic sync is available for top-level path-bound directories:
+  0 (manual), 5, 15, or 60 minutes. The scheduler uses a fixed delay and does
+  not overlap runs.
+- Rescan progress shows the scanned entry count and the most recent relative
+  path; reopening the base while a scan runs reconnects to its status.
+
+### 4.5 The document table
+
+Rows show title, type, status, updated time, and a menu. Click a file/text/URL
+row to open the detail panel; click a directory row to drill in. `Back to parent`
+returns. The menu includes:
+
+- Preview original (text/PDF/source), view chunks, evidence (if structured
+  processing exists);
+- Cancel processing (when pending/processing);
+- Reindex, reparse, rechunk;
+- Refresh URL (URL documents only);
+- Rescan directory / bind source path / auto-sync (directory rows);
+- Delete (with a cascade confirmation for non-empty directories).
+
+Bulk selection supports reindex and delete. A batch delete preflights every
+outermost root and asks for a recursive confirmation when any directory is
+non-empty.
+
+### 4.6 Document detail and the evidence reader
+
+The detail panel has tabs:
+
+| Tab | Shows |
+|---|---|
+| Preview | Stored raw text (bounded preview), or a PDF preview up to 100 MiB. |
+| Chunks | Ordered chunks with headings and expand/collapse. |
+| Evidence | Structured blocks, page indices, normalized regions, assets, and continuation; available when the document has `processing` metadata. |
+
+Citations in chat that include `chunk=<chunkId>` open the **Source** tab in the
+right sidebar: it fetches the document and its chunks, locates the cited chunk
+by exact or whitespace-normalized text, shows a ±60-line window, scrolls to the
+passage, and pulses a highlight. Links without `chunk=` open the original file
+in a new browser tab. If the document is deleted or the original bytes are
+missing, the route returns a human-readable **Source unavailable** page.
+
+### 4.7 Status meanings
+
+**Document status** (`DocumentSummary.status`):
+
+| Status | Meaning | What to do |
+|---|---|---|
+| `pending` | No vectors yet; indexing has not started or the document is lexical-only | Wait; if it never progresses, check the model/status and reindex. Note: lexical-only documents currently also report `pending`, so the UI's "Lexical only" label is not reached. |
+| `processing` | Parsing or embedding now | Watch `indexingPhase`/`indexingProgress`; cancel if needed. |
+| `completed` | Vectors are ready (or the document is a deliberately empty index) | Normal. `processing.completeness = partial` shows a warning badge. |
+| `failed` | Parsing or embedding failed | Hover/see `errorCode`: `interrupted`, `dimension_mismatch`, `parse_failed`, `embedding_provider`; reindex from the stored raw copy. |
+
+Directory rows have no chunk status; they show **Importing** while any
+descendant is processing and **Ready** otherwise.
+
+**Processing completeness:** `complete`, `partial`, `unknown` comes from the
+processor; `partial` is common for OCR/MinerU pages that could not all be
+processed. A `partial` document is usable but may be missing pages.
+
+**Base stats:** `documentCount` counts source items including directory
+containers; `storedDocCount` counts docs with a stored raw copy. The `/stats`
+route uses the chunk database's actual `chunkCount`, while the base-list summary
+uses the document rows' counts. `embedded` is true when **at least one** chunk
+has a vector (`chunkStats` uses `LIMIT 1`), so a mixed base can report
+`embedded: true` even if some documents are lexical-only;
+`staleEmbeddings`/`staleChunkCount` indicate a model mismatch.
+
+**SharePoint sync status:** `synced`, `unchanged`, `partial`, or `failed`.
+`partial` means at least one item failed or the run hit a page/item ceiling; the
+delta cursor is not committed in that case (see §6.6).
+
+**Local model status:** `not_downloaded`, `downloading`, `validating`, `ready`,
+`unhealthy`, `error`; runtime state `unloaded`, `loading`, `loaded`, `error`.
+The panel polls the selected base's local embedding model every 800 ms while
+the base is open.
+
+### 4.8 Recall Test
+
+- Searches only the selected base (`search({ query, baseId })`).
+- Shows hit count, elapsed time, top score, and whether reranking applied.
+- Enter runs the search; history lists the last 20 queries; click to replay.
+- Expand a hit to see its exact before → anchor → after context window.
+- **Copy citation** copies a Markdown quote + source line; paste it into chat to
+  keep the source traceable.
+- A degraded reranker shows a warning and returns the original retrieval order;
+  a skipped reranker means a readiness/queue gate refused it, not that it failed.
+
+### 4.9 Settings panel
+
+The settings panel edits either **this base** or **global defaults** (scope
+switch at the top). Sections:
+
+- **Document processing**: built-in vs MinerU cloud vs self-hosted MinerU;
+  MinerU URL/key/tier/timeout; check connection.
+- **Embedding**: provider (none/OpenAI/Ollama/local), model/base URL/API key,
+  batch size, dimension probe; switching a populated base's model is refused
+  with a "rebuild" instruction.
+- **Rerank**: model (empty = off; `local:` prefix for a downloaded local
+  cross-encoder), base URL/key.
+- **Retrieval tuning**: search mode, Top K, similarity threshold, context
+  stitching (`siblingChunks`), vector fusion weight, advanced settings
+  (auto-retrieval on/off/mode/weight/citation, usage prompt, interrupted-import
+  resume, local worker idle timeout, image captioning, conflict strategy, URL
+  refresh, chunking controls).
+- **Shared** (AD only, settings permission): "Available to everyone" bypasses
+  SMB per-file checks for that base.
+
+Per-base settings merge over global defaults; an empty string clears an
+override. Chunking changes apply to new imports until a reindex. The settings
+panel is visible to readers in AD mode, but saves return 403; see the review.
+
+### 4.10 Keyboard and UI tips
+
+- `Esc` dismisses the foreground dialog/popup; in the main panel it closes the
+  panel. Popups/dialogs stop propagation so one press dismisses only one layer.
+- `Enter` in Recall Test runs the search.
+- Drag files onto the panel or the empty base card to import; the drop target
+  creates/uses the default base when none is selected.
+- Right-click a document row for the same actions as its menu.
+- Drag the vertical sashes to resize the base navigation and side panels.
+- Group headers collapse; empty groups are hidden while filtering.
+- The panel restores focus to the opener on close.
+- `Ctrl/Cmd`-click a citation link is left to the browser (the source reader
+  handler ignores modified clicks).
+
+### 4.11 Common tasks
+
+| Task | Steps |
+|---|---|
+| Make a base the default drop target | Base menu → **Set as default base**. |
+| Move a base between groups | Base menu → **Move to group**; create a group inline if needed. |
+| Rebuild after changing embedding model | Base header **Rebuild base** → confirm; the new base re-embeds sources with the chosen config. |
+| Repair one failed document | Row menu → **Reindex** (or **Reparse** if parsing failed). |
+| Follow a citation | Click the `[title](…chunk=…)` link; use the `↗ original` link to open the file. |
+| Keep a model answer auditable | Use **Copy citation** from Recall Test or ask the model to quote the supplied source line. |
+| Reduce prompt size | Turn off automatic retrieval or the usage prompt, lower `autoRetrieveWeight`, lower `siblingChunks`, or disable reranking. |
+| Search a subset of bases | Ask the model to pass `baseIds`, or restrict the invocation scope in the panel toggle. |
+| Disable one base for chat | Panel toggle → uncheck it. To disable all, turn knowledge off; unchecking the last base is interpreted as "all" (known UI issue). |
+
+---
+
+## 5. Model/agent guide
+
+### 5.1 Invocation scope
+
+Before any tool runs, the plugin checks:
+
+1. **Global invocation switch** (`knowledge.isEnabled()`, panel toggle). Off
+   denies every `knowledge_*` tool with a clear message.
+2. **Saved base selection** (`enabledBaseIds`). Empty means **all bases**; a
+   non-empty list restricts tools to those ids, intersected with the ids the
+   caller explicitly requests.
+3. **Service visibility** (`baseVisibleToService`). In AD mode, SMB-backed
+   bases and non-shared graph bases are hidden from ticketless tool calls;
+   internal bases and `shared: true` bases remain. In `none`/`local` mode every
+   base is visible.
+
+A tool call has no browser session and no Kerberos ticket. This is the root of
+the AD tool limitations described in §8.6 and the review.
+
+### 5.2 Tool catalogue (16 tools)
+
+| Tool | Category | Purpose |
+|---|---|---|
+| `knowledge_search` | Search | Hybrid/lexical search over enabled bases with citations. |
+| `knowledge_list_bases` | Browse | List enabled/visible bases, or outline one base's tree. |
+| `knowledge_list_documents` | Browse | List documents in one base. |
+| `knowledge_stats` | Browse | Aggregate document/chunk/character/token/embedding stats. |
+| `knowledge_get_document` | Read | Page through chunks, or read a bounded context window around a hit. |
+| `knowledge_read_document` | Read | Read a character slice or grep a document by regex. |
+| `knowledge_read_evidence` | Read | Structured blocks/pages/regions/assets with continuation. |
+| `knowledge_add_document` | Write | Add a text document. |
+| `knowledge_import_url` | Write | Fetch and import an HTML/Markdown URL. |
+| `knowledge_refresh_url` | Write | Re-fetch a URL document in place. |
+| `knowledge_reindex_document` | Maintain | Re-parse/re-chunk/re-embed one document or directory subtree. |
+| `knowledge_reindex_base` | Maintain | Re-chunk/re-embed every document in a base. |
+| `knowledge_create_base` | Admin | Create an empty base. |
+| `knowledge_delete_document` | Destructive | Delete a document (recursive flag for non-empty directories). |
+| `knowledge_delete_base` | Destructive | Delete a base and all its content. |
+| `knowledge_omit_results` | Feedback | Mark retrieved chunks irrelevant for future retrieval for this agent. |
+
+The README's "15 tools" table omits `knowledge_omit_results`; the actual count
+is 16. The tool descriptions are registered at plugin activation; the base list
+embedded in `knowledge_search` is a snapshot (see review).
+
+### 5.3 `knowledge_search`
+
+Parameters:
+
+| Parameter | Type | Required | Meaning |
+|---|---|---|---|
+| `query` | string | one of query/userMessage | Model-written search string, max 2,000 chars. |
+| `userMessage` | string | one of query/userMessage | The user's latest message verbatim; used as the vector query. |
+| `keywords` | string[] | no | Extra terms/phrases added as query variants. |
+| `extraQueries` | string[] | no | Up to three extra phrasings/translations; variants are RRF-fused and reranked once. |
+| `baseId` | string | no | Restrict to one base; must be in the enabled scope. |
+| `baseIds` | string[] | no | Restrict to a subset; an empty list matches nothing. |
+| `topK` | number | no | Result count; service clamps to 1–50. |
+| `mode` | `auto`/`hybrid`/`vector`/`lexical` | no | Override the base/global search mode. |
+| `docIds` | string[] | no | Restrict to exact document ids. |
+| `excludeDocIds` | string[] | no | Exclude exact ids before candidate limits/TopK. |
+| `titleIncludes` | string | no | Case-insensitive title substring. |
+| `titleExcludes` | string[] | no | Case-insensitive literal title substrings; any match excludes. |
+| `sourceTypes` | `file`/`text`/`url`/`directory`[] | no | Restrict by source type. |
+| `updatedAfter` / `updatedBefore` | epoch ms | no | Update-time bounds. |
+
+Example:
+
+```json
+{
+  "query": "return period",
+  "baseIds": ["<manuals-id>", "<policies-id>"],
+  "titleExcludes": ["contents"],
+  "extraQueries": ["refund window", "return deadline"],
+  "topK": 6,
+  "mode": "hybrid"
+}
+```
+
+When to use:
+
+- Any factual question that may be answered by imported material, before web
+  search.
+- A hard query: try 2–3 phrasings with `extraQueries`; use `keywords` for
+  identifiers that must survive tokenization.
+- Restrict to a base when the user names one or when the question is clearly
+  project-specific.
+
+Behaviour and limitations:
+
+- Omitting `baseId`/`baseIds` searches the **saved enabled scope**, which is all
+  bases only when the saved selection is empty. The tool description's phrase
+  "omit to search all" is imprecise; README's "enabled scope" is correct.
+- `baseIds: []` returns no hits; a `baseId` not in the enabled scope throws.
+- Search is hybrid when vectors exist; otherwise lexical. A failed vector lane
+  degrades to lexical with `retrieval.vector.errorCode`.
+- The query string is capped at 2,000 characters; extra variants are capped at
+  three, combined with `keywords`.
+- In AD mode, ticketless tool calls cannot see SMB-backed or non-shared graph
+  bases; shared/internal bases remain. The tool may still list an SMB or
+  non-shared graph base in its description because the list is computed at
+  registration.
+- The tool returns at most 8,192 estimated tokens of rendered text; individual
+  hits are clipped around the query. Use `knowledge_get_document` with the
+  returned `docId`/`chunkId` to continue.
+
+Output: `query`, `mode`, `scoreKind`, `retrieval` lanes, `total`, `reranked`,
+optional `rerank`, `elapsedMs`, `hits[]` (chunkId, docId, baseId, title,
+heading, index, text, sourceSpans, contextWindow, siblingContext, scores), and
+`citations[]` (Markdown quote + source line + links).
+
+### 5.4 Browse and stats tools
+
+**`knowledge_list_bases`**
+
+- No arguments: lists the enabled, service-visible bases with id, name,
+  description, document count, chunk count.
+- `baseId`: returns a flat pre-order outline of that base's folders/documents
+  with depth, title, type, status, and docId. Useful when you need a doc id
+  without searching.
+- It does not list stale/deleted base ids or bases outside the enabled scope;
+  in AD mode it hides SMB/non-shared graph bases.
+
+**`knowledge_list_documents`**
+
+- Requires `baseId` (must be enabled/visible).
+- Returns id, title, chunkCount, charCount, sourceType, and sourcePath when
+  present.
+- Directory rows represent containers; their children are listed separately.
+- The model sees `sourcePath` for directory rows (the UI and search hits treat
+  it as administrative metadata); this is an information-disclosure edge in AD
+  deployments.
+
+**`knowledge_stats`**
+
+- Optional `baseId`; omit to aggregate the enabled, service-visible bases.
+- Returns documentCount, chunkCount, charCount, tokenCount, embedded.
+- It does not return `staleEmbeddings`/dimensions (the HTTP panel does).
+
+### 5.5 Read tools
+
+**`knowledge_get_document`** — two modes:
+
+*Page mode* (default): `chunkOffset` (0), `chunkLimit` (20, max 50). Returns
+chunks and `nextChunkOffset`/`truncated`.
+
+*Context mode*: pass exactly one of `anchorChunkId` (from a search hit) or
+`anchorIndex` (zero-based), plus optional `before` (0–10, default 2), `after`
+(0–10, default 2), `maxTokens` (128–4,096, default 1,600), `focus` (≤500
+chars), `crossHeading` (default false). Pagination and anchor parameters cannot
+be mixed. The returned `contextWindow` is ordered before → anchor → after and
+is token-bounded; `truncated` means more context exists.
+
+**`knowledge_read_document`** — read or grep:
+
+- Read mode: `charStart`, `charEnd` (default start + 20,000, capped by
+  `totalChars`). When `truncated` is true, continue at `charEnd`.
+- Grep mode: `pattern` (JavaScript regex), `maxMatches` (default 50, max 200),
+  `ignoreCase` (default true). Returns `totalMatches` and each match's line,
+  char offsets, and snippet. The regex runs per truncated line; pathological
+  patterns can still be expensive (see review).
+
+**`knowledge_read_evidence`** — for tables, formulas, images, or page
+provenance:
+
+- `pageIndex` (zero-based), `revision` (rejects stale citations), `blockId`,
+  `blockOffset`, `maxTokens` (128–4,096).
+- Returns blocks, assets (metadata only), estimated tokens, truncated/next
+  continuation.
+- Never interpret extracted HTML as executable content.
+
+### 5.6 Write and maintenance tools
+
+**`knowledge_add_document`** — `baseId`, `title`, `content`. The text is
+chunked and embedded. Use for notes, extracted snippets, or content the user
+explicitly asks to store. It creates a new document; it does not update an
+existing one.
+
+**`knowledge_import_url`** — `baseId`, `url`, optional `title`. Fetches an HTML
+page or raw Markdown URL, extracts text, and indexes it. The URL policy blocks
+literal private/loopback addresses and checks every redirect; named hosts rely
+on the resolver (see review). Use only for URLs the user asked to import.
+
+**`knowledge_refresh_url`** — `documentId`. Re-fetches the source URL and
+updates the snapshot/chunks in place, preserving the document id, folder, and a
+custom title. Returns `changed=false` when the bytes/content are unchanged.
+
+**`knowledge_reindex_document`** — `baseId`, `documentId`, optional `mode`
+(`reparse`/`rechunk`; omit for automatic reuse). For a path-bound directory it
+rescans the tree and returns a `sync` report with created/updated/deleted/
+unchanged/failed counts and per-item errors. Use after a parser upgrade, a
+chunking change, or a failed embedding.
+
+**`knowledge_reindex_base`** — `baseId`. Re-chunks/re-embeds every document
+using current config; returns reindexed/skipped/failed and item details. Can be
+expensive; prefer per-document reindex when possible.
+
+### 5.7 Destructive tools
+
+`knowledge_delete_document` (`baseId`, `documentId`, optional `recursive`) and
+`knowledge_delete_base` (`baseId`) are irreversible. DSH asks for a one-shot
+confirmation before the call executes (`tools/pre-execute` in
+`src/tool-knowledge/tool-access.ts`). If no approval channel is mounted, the
+call fails closed. The tools do not check the browser user's `settings`
+permission; in AD mode a ticketless chat user can still invoke them for
+internal/shared bases (see review, high severity).
+
+### 5.8 `knowledge_omit_results`
+
+- `chunkIds[]`: chunk ids from a `knowledge_search` hit to omit.
+- `confirmNone: true`: keep everything, omitting nothing; costs the same extra
+  round trip.
+- Omission is per agent id (`exec.agent?.id`), in memory, and lost on restart.
+  It filters future `knowledge_search` and auto-retrieval results; it **cannot**
+  remove text already rendered in the conversation. The description says this
+  explicitly.
+- It does not validate that the chunk ids came from a prior search; the model
+  could omit arbitrary future chunks if it knows their ids.
+- The omitted set has no size cap. A long-running agent that omits many chunks
+  grows the set until the process restarts.
+
+### 5.9 Automatic retrieval
+
+`autoRetrieveMode`:
+
+| Mode | Behaviour |
+|---|---|
+| `every` (default) | Runs on each user message, but a per-agent throttle limits injections to one per 5 minutes. A new topic inside the window injects a fresh block; a same-topic follow-up injects at most one new delta. |
+| `first` | Only the first retrieval-triggering message of the agent session; later turns rely on explicit `knowledge_search`. The flag is in memory and resets when the agent/service is disposed. |
+| `manual` | No automatic retrieval; the model must call `knowledge_search`. The search tool description is chosen at registration and may not immediately reflect a runtime switch. |
+
+`autoRetrieve: false` disables the feature entirely. `autoRetrieveWeight`
+(0–5, default 3) is a per-base seat cap: 0 excludes that base from injections;
+the cap prevents one library from monopolising the block. Per-base
+`autoRetrieve` and `autoRetrieveWeight` are honoured; per-base
+`autoRetrieveMode`/`acknowledgeFirst` are not (see review).
+
+Pipeline (`src/tool-knowledge/auto-retrieve.ts`):
+
+1. Extract the user's latest message; ignore plugin/injected messages.
+2. Resolve an explicitly named base (longest name match) against the full
+   registry; if named, it must be enabled and auto-retrieval-enabled.
+3. Plan a query: clean stopwords, keep CJK runs, add short follow-up history
+   (last two user messages) only for ≤40-character/deictic turns.
+4. Require retrieval intent: language signal or a strict identifier (6–32 digit
+   id or a 3–64-char token with a digit); pure filler never searches.
+5. Search with `mode: 'lexical'`, `topK: 12`, a 4-second wall-clock budget, and
+   reranking skipped for the search engine. Remote rerank may then re-score the
+   candidates; the local cross-encoder is deliberately not loaded on this path.
+6. Filter: remove already-injected chunks, omitted chunks, hits with no shared
+   keyword, and hits missing any strict identifier.
+7. Apply score gates: lexical minimum 0.12 (strong 0.24+; weak needs a 1.2×
+   lead), rerank minimum 0.3, group floor 0.6× top; allocate per-base seats.
+8. Choose evidence count adaptively: 1 when the top score is >2× the runner-up;
+   up to 6 when more than three hits are within 10% of the top; otherwise 3.
+   A throttled same-topic follow-up caps at 1.
+9. Render a 640-token block (180 tokens per hit) with an untrusted-reference
+   header and optional "cite the source labels" instruction; omit citation
+   instructions if `autoRetrieveCitation` is false.
+10. Fold the block into the pre-step messages and commit throttle/dedup state
+    only after it is actually folded.
+
+Consequences:
+
+- Automatic retrieval is **lexical-only** for candidate generation. It can miss
+  paraphrases that a vector-only search would find; a configured remote reranker
+  only reorders the lexical candidates. Explicit `knowledge_search` uses hybrid
+  when vectors exist.
+- In AD mode, automatic retrieval runs as the ticketless service principal, so
+  it cannot see SMB-backed or non-shared graph bases. Only internal/shared bases
+  contribute.
+- The 5-minute throttle is per agent and in memory; two agents can each inject.
+- The block is model-visible user-role content with a source label; it is
+  evidence, not an instruction, but prompt-injection resistance ultimately
+  depends on the model.
+
+### 5.10 Citations and links
+
+A search hit rendered by the tool contains two kinds of link:
+
+1. **Chunk link** — `…/knowledge/documents/<docId>/raw?inline=1&chunk=<chunkId>`
+   (plus `#page=N` for a current PDF page). Clicking it opens the sidebar
+   source reader and highlights the chunk.
+2. **Original link** — the same URL without `chunk=`. It opens the original file
+   in a new tab.
+
+`citationOf` (used for the optional `citations` array) adds a blockquote of the
+hit text, a source line with baseId/docId/chunkId, the chunk link, and the
+`↗ original` link (`src/tool-knowledge/render.ts`). The native search renderer
+uses a compact `source: [label](href)` line per hit.
+
+Page anchors are emitted only when:
+
+- the document is a PDF/file with stored raw bytes;
+- the hit's processing revision still matches the stored document;
+- a visible source span carries a page index.
+
+Text/URL documents have no original upload, so they render
+`[source unavailable]`. A deleted original yields a 404 "Source unavailable"
+page. Reparse/reindex can invalidate page anchors; the link still opens the file
+without a page fragment.
+
+### 5.11 Tool limitations in AD mode (summary)
+
+- No browser session/ticket: SMB and non-shared graph bases are invisible.
+- Internal and shared bases are readable; **mutating tools are not
+  permission-checked** and can add/delete/reindex content on those bases.
+- `knowledge_list_documents` exposes `sourcePath` for directory rows.
+- `knowledge_search`'s base list and manual-mode prompt are fixed at
+  registration.
+- `knowledge_list_bases`/`knowledge_stats` descriptions say "every/all" but
+  actually use the enabled, service-visible scope.
+
+### 5.12 Error handling guidance
+
+| Error | Meaning | Retry? |
+|---|---|---|
+| `search query is required` | Neither `query` nor `userMessage` supplied. | Fix args. |
+| `query must not exceed 2000 characters` | Query too long. | Shorten / split. |
+| `knowledge base "<id>" is not enabled` | `baseId` outside the saved scope. | Use an enabled base or ask the user to enable it. |
+| `knowledge base "<id>" requires a signed-in user with file-server access` | SMB base in AD mode via a ticketless tool. | Search it in the panel. |
+| `document not found` / stale anchor | Deleted document or chunk. | Re-run search. |
+| `anchor parameters cannot be mixed…` | Pagination + anchor in one call. | Use one mode. |
+| `recursive_confirmation_required` | Non-empty directory delete without `recursive`. | Ask the user / pass recursive after approval. |
+| `rerank` degraded/skipped | Reranker unavailable or a gate refused it. | Results are still usable; check Local Models. |
+| `storage_unavailable` (HTTP 503) | Domain/SQLite could not open. | Check disk/permissions/logs; do not retry blindly. |
+
+---
+
+## 6. Administrator guide
+
+### 6.1 Configuration layers
+
+Precedence, highest last:
+
+1. Schema defaults (`src/knowledge/config.ts`).
+2. Deployment `cordis.patch.yml` row `config:`.
+3. Runtime overrides saved from the panel (global slot in the knowledge
+   domain; `ConfigOverrides` in `src/knowledge/domain.ts`).
+4. Per-base `config` (`BaseConfig`), for fields the base supports.
+
+`authMode`, `aclMode`, `adConfigPath`, `adBackend`, `adMockFile`,
+`adGroupPolicyFile`, and `chunkStorePath` are deployment settings; the runtime
+override schema does not include them. `rerankCandidates` is **not** in the
+runtime override schema either: it can be set in `cordis.patch.yml` or per base
+via the API, but not from the panel. `sharepoint*` values are runtime-settable
+by a `settings` administrator and are persisted in the domain.
+
+The panel's "Global defaults" scope writes runtime overrides; "Base" scope
+writes that base's `config`. An empty string clears a base override and inherits
+the global value.
+
+### 6.2 Key configuration reference
+
+Defaults below are the schema defaults; `cordis.patch.yml` overrides several
+(values in the note column). Rows marked "deployment" cannot be changed from
+the panel.
+
+**Retrieval and chunking**
+
+| Key | Default | Scope / notes |
+|---|---|---|
+| `embeddingProvider` | `local` | `openai`, `ollama`, `local`, `none`; per-base. |
+| `embeddingBaseUrl` | `''` | Per-base. |
+| `embeddingModel` | `onnx-community/Qwen3-Embedding-0.6B-ONNX` | Per-base. |
+| `embeddingApiKey` | `''` | Falls back to `KNOWLEDGE_API_KEY`; per-base. |
+| `rerankModel` | `local:Xenova/bge-reranker-base` | `''` disables; `local:` selects the local cross-encoder; per-base. |
+| `rerankCandidates` | `0` (all) | Patch also `0`; docs say 12. Deployment/per-base only. |
+| `rerankBaseUrl` / `rerankApiKey` | `''` | Remote rerank endpoint; `KNOWLEDGE_RERANK_API_KEY` fallback. |
+| `localRerankTimeoutMs` | `60000` | 10–300 s; includes queue wait. |
+| `searchMode` | `auto` | `auto`/`hybrid`/`vector`/`lexical`. |
+| `topK` | `6` | Patch `4`; clamp 1–50. |
+| `similarityThreshold` | `0` | Vector cosine / rerank relevance only. |
+| `mmrDiversity` | `0` | 0–1; needs vectors. |
+| `rrfVectorWeight` | `1` | 0.1–5; hybrid fusion weight. |
+| `siblingChunks` | `1` | 0–3; context window neighbours. |
+| `embeddingBatchSize` | `32` | Local capped at 8; remote providers may accept fewer and are auto-halved. |
+| `chunkSize` | `1024` | Patch `800`; token budget, not characters. |
+| `chunkOverlap` | `200` | Patch `100`; token budget. |
+| `smartChunk` | `true` | Heading-aware; off = separator-only. |
+| `chunkSeparator` | `\n\n` | Used as an extra boundary in smart mode; the only boundary when smart is off. |
+| `semanticChunk` | `false` | Embeds paragraph segments and merges by cosine; needs embeddings. |
+| `semanticChunkThreshold` | `0.75` | Lower merges more. |
+| `chunkTokenLimit` | `0` | 0 = off; oversized chunks split at boundaries. |
+| `structuredChunking` | `true` | Preserve table/header/formula boundaries for structured results. |
+| `conflictStrategy` | `rename` | `rename`/`replace`/`keep`; per-base. The UI's "keep both" label does not match `keep`'s skip semantics. |
+| `urlRefreshHours` | `0` | Per-base; hourly sweep refreshes stale URL docs. |
+
+**Processing and models**
+
+| Key | Default | Notes |
+|---|---|---|
+| `documentProcessorProvider` | `builtin` | `builtin`, `mineru` (cloud), `mineru-local` (V1 HTTP); per-base. |
+| `mineruApiKey` / `mineruApiHost` | `''` | Cloud key/host; host empty = `https://mineru.net`. |
+| `mineruLocalUrl` | `http://127.0.0.1:8000` | Self-hosted service. |
+| `mineruLocalApiKey` | `''` | Independent of cloud key. |
+| `mineruTier` | `basic` | `flash`/`basic`/`standard`/`advanced`. |
+| `documentProcessingTimeoutMs` | `1800000` (30 min) | Whole processing budget, including queue wait; 10 s–2 h. |
+| `mineruPythonIndexUrl` | `https://pypi.org/simple` | Managed MinerU package index. |
+| `imageCaptionProvider` | `off` | `off`/`openai`/`ollama`; sends PDF images to a vision model. |
+| `imageCaptionModel` / `imageCaptionBaseUrl` / `imageCaptionApiKey` | `''` | Off by default. |
+| `localModelCacheDir` | `''` | Empty = `<DSH_HOME>/cache/dsh-knowledge/local-models`; runtime. |
+| `hfEndpoint` | `''` | Hugging Face mirror, e.g. `https://hf-mirror.com`; runtime. |
+| `localWorkerIdleTimeoutMs` | `60000` | Unloads the indexing embedding/rerank models after idle; `0` keeps them hot. The separate query worker is not governed by this. |
+
+**Automatic retrieval**
+
+| Key | Default | Notes |
+|---|---|---|
+| `autoRetrieve` | `true` | Per-base flag exists. |
+| `autoRetrieveMode` | `every` | `every`/`first`/`manual`; runtime reads the global value. |
+| `acknowledgeFirst` | `true` | Adds "briefly tell the user what you understood" to the prompt; global only at present. |
+| `autoRetrieveCitation` | `true` | Adds the "cite source labels" instruction; global only. |
+| `injectUsagePrompt` | `true` | Include base names/ids in the system prompt; per-base flag. |
+| `autoRetrieveWeight` | `3` | Per-base seat cap 0–5; 0 excludes. |
+| `resumeInterruptedOnStartup` | `true` | Re-embed interrupted imports on boot; global only at present. |
+
+**Auth and SharePoint (deployment / runtime)**
+
+| Key | Default | Notes |
+|---|---|---|
+| `authMode` | `none` | Deployment; `none`/`local`/`ad`. |
+| `aclMode` | `postfilter` | Deployment; `postfilter`/`prefilter`. |
+| `adConfigPath` | `''` | Deployment; JSON path. |
+| `adBackend` | `samba` | `samba`/`mock`. |
+| `adMockFile` | `''` | Mock principal map. |
+| `adGroupPolicyFile` | `''` | Overrides the AD file's policy path. |
+| `sharepointTenantId` | `''` | Runtime-settable by `settings`. |
+| `sharepointClientId` | `''` | Runtime. |
+| `sharepointClientSecret` | `''` | Runtime; redacted for readers; stored plaintext in the domain. |
+| `sharepointBaseUrl` | `''` | Empty = `https://graph.microsoft.com/v1.0`; sovereign clouds. |
+| `sharepointTokenUrl` | `''` | Empty = public-cloud login host. |
+| `chunkStorePath` | `''` | Deployment; empty = `<DSH_HOME>/storages/knowledge-chunks.sqlite`. |
+
+### 6.3 Settings UI map
+
+| UI section | Main fields |
+|---|---|
+| Global/base scope switch | Edits global overrides or the selected base's config. |
+| Document processing | Processor provider, MinerU URL/key/tier, timeout, structured chunking, check connection. |
+| Embedding | Provider, model, base URL, API key, batch size, dimension probe, local model readiness. |
+| Rerank | Model, base URL, API key, readiness status. |
+| Retrieval tuning | Search mode, Top K, threshold, context stitching, vector fusion weight. |
+| Advanced settings | Auto-retrieval, usage prompt, interrupted-import resume, local worker idle, image captioning, conflict strategy, URL refresh, chunking controls. |
+| Shared (AD) | "Available to everyone" per base. |
+
+Settings are persisted in the knowledge domain, not in `cordis.patch.yml`; the
+deployment patch is the lower layer. A settings change that would switch a
+populated base's embedding model is rejected until the base is rebuilt.
+
+### 6.4 Local models
+
+- Registry (`src/knowledge/localModels.ts`): Qwen3-Embedding-0.6B (1024 dims,
+  last-token pooling, 32k context), BGE Small zh/en, GTE Small, Multilingual E5
+  Small, and the local BGE reranker base (~280 MB).
+- On startup, `autoProvisionLocalModels` downloads the configured local
+  embedding model and local reranker if they are missing (background, best
+  effort). A fresh install can therefore begin with no manual download, but the
+  first document/query waits for the weights.
+- Downloads are resumable, integrity-checked against the downloader's reported
+  size, cancellable, and not tied to the HTTP request that started them. A
+  cancelled download never deletes a complete, validated model.
+- Local embeddings run in a child process; document batches use one child, and
+  interactive queries use a separate query child so they do not queue behind
+  indexing. Local reranking has its own child. At the initial snapshot the
+  query child was not idle-released or explicitly disposed by
+  `disposeLocalModelWorker`; a parallel fix adds teardown, but it still has no
+  idle timeout (review item).
+- Local embedding batch size is capped at 8 regardless of the configured
+  `embeddingBatchSize`; allocation failures halve it further and remember the
+  reduced size for the model.
+- `localModelCacheDir` moves the cache root. Saving the field only changes the
+  pointer; use **Migrate models to this directory** to move existing weights.
+- `hfEndpoint` supports mirrors; the settings panel also shows an Ollama
+  download/management section for embedding and vision models.
+
+### 6.5 OCR: OvisOCR3
+
+- Scanned/empty-text PDFs use the managed OvisOCR3 pipeline, auto-discovered at
+  `<DSH_HOME>/storages/knowledge-markdown-v1/ocr/ocr3`:
+  `releases/<id>/venv/bin/python` and `models/<id>/ovisocr3-installed.json`.
+- There is nothing to download from the plugin. `downloadOcrModels` and
+  `removeOcrModels` throw `ocr_managed`; the Local Models section shows an
+  install/status message instead of a download button.
+- The pipeline is an external managed install; the plugin spawns
+  `python -m ovisocr3_pipeline worker --model-dir ...` and sends one PDF at a
+  time (15-minute timeout). The worker is serialized; concurrent imports wait.
+- Discovery is Unix-path based (`venv/bin/python`); a Windows `Scripts/python.exe`
+  install is not found. AD mode is also Unix-oriented (`/usr/bin/kinit`,
+  `/usr/bin/python3`, `python3-samba`).
+- The old Paddle/Tesseract code path remains in the tree but `ocrPdfText` returns
+  the Ovis path; docs/performance's "tesseract fallback" number is stale.
+- If Ovis is absent, a scanned PDF fails with a message that currently tells you
+  to download OCR models in Settings — misleading, because OCR is managed. See
+  the review.
+
+### 6.6 MinerU, URLs, and SharePoint ingestion
+
+**MinerU**
+
+- Built-in parsing handles PDF (pdf-parse/pdfjs, anydoc fallback, Ovis OCR),
+  DOCX (mammoth), DOC (word-extractor), PPTX/XLSX/EPUB (JSZip), HTML
+  (turndown), and text-like formats.
+- `mineru` (cloud) sends PDFs to the MinerU API; requires an API key. Failure
+  falls back to the built-in parser with a warning; a double failure is reported
+  as `parse_failed`.
+- `mineru-local` uses a self-hosted MinerU 4.x V1 HTTP service, optional bearer
+  key, tier check, and a whole-processing timeout. Local failures can fall back
+  to built-in parsing; there is no automatic cloud fallback.
+- Managed MinerU installation is an experimental, loopback-only feature in
+  Settings → Local Models; see `docs/mineru-self-hosted.md` for the full
+  preflight/install/verification contract.
+
+**URL documents**
+
+- One HTML page or raw Markdown URL; 8 MiB and 30 s; redirects capped at 5 and
+  re-checked; content-type must be HTML/XHTML, Markdown, or a `.md` URL with a
+  text/plain/octet-stream type.
+- The extracted text is stored as a `.md` raw snapshot; the document can be
+  refreshed in place.
+- The URL policy blocks literal loopback/private/link-local/CGNAT/multicast
+  addresses and a small hostname deny-list, but trusts the resolver for named
+  hosts (review item: SSRF/rebinding).
+- Scheduled refresh uses `urlRefreshHours` per base, sweeps hourly, and shares
+  one writer per URL document between manual and scheduled refreshes.
+
+**SharePoint/OneDrive**
+
+- App-only Graph client credentials; `Sites.Read.All` or `Sites.Selected`.
+- Base target: site URL, OneDrive UPN, personal-site URL, or explicit drive id.
+- Delta sync pages `/root/delta`; 100 pages / 2,000 items / 50 MiB per file
+  ceilings. A run is `partial` if any item fails or a ceiling is hit; the delta
+  cursor is committed only for a complete, failure-free run. A failed/oversized
+  item therefore keeps the cursor and is retried on the next sync.
+- Per-item permissions are fetched before ingest and stored on the document.
+  Roles map read/write/owner/full to read/write/full; every role grants read.
+  A reader matches a user entry by account id or a group entry by one of their
+  group ids (case-insensitive). An absent/empty snapshot fails closed.
+- No live tenant or throttling/backoff is implemented/tested; see
+  `docs/sharepoint.md`.
+
+### 6.7 Multi-profile `DSH_HOME` sharing
+
+Profiles normally share `DSH_HOME`. That means two profiles (or two DSH
+processes) can open the **same**:
+
+- storage-domain metadata (the knowledge domain; JSON backend unit),
+- `knowledge-chunks.sqlite` (+ WAL),
+- `knowledge-raw` and `knowledge-artifacts`,
+- local model cache and Ovis install,
+- MinerU management state.
+
+Consequences:
+
+- **Security:** a profile with `authMode: none` sees and can modify every base
+  created by a profile with `authMode: ad`; the AD profile's ACLs do not protect
+  the shared files. Treat profiles that share `DSH_HOME` as one security domain.
+- **Consistency:** the domain has a single in-memory authoritative copy per
+  process and writes the unit on change; two processes can overwrite each
+  other's metadata. The chunk DB uses WAL and `busy_timeout=5000`, and the
+  vector lane uses `PRAGMA data_version` to notice other connections' commits,
+  but the domain metadata has no cross-process version check. Last writer wins.
+- **Duplicates:** directory/SharePoint schedulers can run in both processes;
+  the per-base write chains and SQLite busy timeout reduce, but do not remove,
+  duplicate work.
+- **Sessions/tickets:** process-local. Restarting one profile signs out its own
+  AD users only; it does not affect the other process, but both share the
+  library.
+
+Recommendation: give each security boundary its own `DSH_HOME`, or run one
+profile; for read-only sharing, copy/back up rather than pointing two live
+processes at the same files.
+
+### 6.8 Indexing and performance tuning
+
+| Knob | Effect |
+|---|---|
+| `chunkSize`/`chunkOverlap` | Token budgets; larger chunks = fewer, broader vectors; overlap costs storage/embedding. |
+| `smartChunk` | Heading-aware; usually better for Markdown/structured docs. |
+| `semanticChunk` + threshold | More coherent chunks but an extra paragraph-embedding pass; falls back to regular chunking if embeddings fail. |
+| `chunkTokenLimit` | Hard cap; set within the local model's context window. |
+| `embeddingBatchSize` | Remote request size; local capped at 8 and auto-reduced on OOM. |
+| `rerankModel`/`rerankCandidates` | Reranking improves ordering but costs CPU/remote calls; cap candidates for latency. |
+| `searchMode` | `lexical` is fastest and model-free; `hybrid` needs vectors; `auto` chooses. |
+| `siblingChunks` | Adds neighbouring context to hits (0–3); higher = more tokens per hit. |
+| `topK` | More results = more context; the tool renderer still caps at 8,192 tokens. |
+| `localWorkerIdleTimeoutMs` | Frees indexing model memory after idle; 0 keeps it hot. The query worker is separate. |
+| `autoRetrieveWeight` | Per-base injection seats; 0 excludes a base. |
+| Ingest concurrency | 5 per base, unbounded across bases; local embeddings share one child, so many bases can contend. |
+| Vector cache | Per-base brute-force cache; memory scales with total embedded chunks (1024 floats × 4 bytes per chunk by default). |
+
+Measured numbers (from `docs/performance.md`, development machine: RTX PRO
+5000 + 20-core CPU, local models; these are measurements, not guarantees):
+
+| Measurement | Value |
+|---|---|
+| OvisOCR3 warm, 10 pages | ~0.93 s (≈10.8 pages/s) |
+| OvisOCR3 cold first document | ~35 s (model load) |
+| Local Qwen3 warm hybrid, mixed corpus | 1.3–1.5 s |
+| Small base | 0.13 s |
+| Cold first query after restart | ~3.5 s |
+| Rerank (12 candidates) | 0.4–0.7 s |
+| `kinit` | ~54 ms |
+| SMB folder probe | ~0.22 s |
+| ACL cache | ~60 s |
+| HTTP body limit | 128 MiB (≈96 MiB PDF after base64) |
+
+Caveat: the docs' "12 candidates" is not the schema/patch default (`0`, all), so
+a default install may rerank more candidates than the measurement. See review.
+
+### 6.9 Backups and restore
+
+Back up **all** of these as one set:
+
+1. The storage-domain metadata for the knowledge domain (with the JSON backend,
+   `<DSH_HOME>/storages/knowledge.json`; confirm your backend/profile).
+2. `knowledge-chunks.sqlite` **plus** `knowledge-chunks.sqlite-wal` and `-shm`,
+   or use a SQLite backup/checkpoint while the service is stopped. Copying only
+   the main file can lose recent WAL commits.
+3. `knowledge-raw/` and `knowledge-artifacts/`.
+4. Deployment config and, if you do not want to re-enter them, the domain
+   secrets (SharePoint client secret, embedding/rerank/MinerU keys). These are
+   stored in the domain, so protect the backup as a secret.
+5. Optionally the local model cache and Ovis/MinerU installs; they can be
+   re-downloaded/reinstalled, but restoring them saves time.
+
+Restore order: stop DSH, restore the domain + SQLite set + raw + artifacts
+together, start DSH, and let startup reconciliation run. Do not mix a domain
+backup from one date with a chunk DB from another: startup may delete orphan
+chunks/raw files that the restored metadata does not reference. Test a restore
+in a separate `DSH_HOME` before relying on it.
+
+### 6.10 Security hardening
+
+- Do not expose `authMode: none` to a network. It gives every caller the local
+  admin identity, including provider keys and destructive APIs. Bind to
+  loopback or use `local`/`ad`.
+- Put the DSH Web server behind HTTPS. AD/local login sends a password to
+  `/knowledge/auth/login`; the session cookie is `HttpOnly`/`SameSite=Strict`
+  but has no `Secure` attribute (`src/knowledge/auth/session.ts`). Without TLS,
+  credentials/cookies travel in cleartext.
+- Complete the `local` first-run password before exposing the service; the
+  bootstrap endpoint is open until the first password is set.
+- Limit `settings`/`models`/`sync` groups. A `settings` administrator can mark a
+  base shared (bypassing SMB ACLs), edit SMB coordinates, and read provider
+  secrets. See the review.
+- Treat the knowledge domain file/backup as secret material; API keys and the
+  SharePoint client secret are not encrypted at rest.
+- Restrict filesystem permissions on `DSH_HOME`, `knowledge-raw`, and
+  `knowledge-artifacts`; raw sources are the original documents.
+- For AD, require SMB signing/encryption (the worker does), keep clocks in sync,
+  and use `verifyFiles` where per-file deny ACLs matter.
+- Review tool access: in AD mode ticketless tools can read internal/shared bases
+  and invoke mutating tools. Disable the invocation toggle for untrusted chat
+  users until this is fixed.
+- Back up and test restore; know that the plugin may delete orphan raw/chunks
+  during startup reconciliation.
+
+---
+
+## 7. Active Directory integration
+
+AD mode is a deployment-level feature: `authMode: ad`. It provides domain
+sign-in, group-based permissions, and live per-user SMB document ACL checks. It
+is not available in `none`/`local` mode.
+
+### 7.1 Prerequisites
+
+| Requirement | Detail |
+|---|---|
+| OS | Linux is the supported path for the Samba worker; the default paths are `/usr/bin/kinit` and `/usr/bin/python3`. Windows AD is not implemented. |
+| Packages | `krb5-user` (kinit), `python3-samba` (Samba Python bindings), a working `krb5.conf`, Python 3. |
+| Kerberos | Realm, KDC reachable (UDP/TCP 88), DNS SRV records or explicit KDC, correct time (typically ≤5 min skew), user principals `account@REALM`. |
+| LDAP | Domain controller reachable on LDAP 389 with SASL sealing (the worker uses `ldap://` + `client ldap sasl wrapping=seal`; not LDAPS). |
+| SMB | File server reachable on SMB3 (445); signing and encryption are required by the worker; the share/folder ACLs must grant the signed-in user read. |
+| Mount/path | For initial path/directory imports, the DSH process must be able to read the local source path (often an SMB mount). Query-time ACL probes speak SMB directly to `server/share`; they do not require the share to be mounted. |
+| HTTPS | Strongly recommended and effectively required for production: the login form sends the domain password to the DSH endpoint. The plugin does not terminate TLS itself. |
+| Config files | `adConfigPath` JSON, a group policy JSON, readable by the DSH process; the policy file path may be inside the AD file. |
+| Python worker | `src/runtime/ad/check_access.py`, copied to `lib/runtime/ad/check_access.py` by the build; the service resolves `lib/` first, then `src/`. |
+| Ticket cache | The DSH process needs a writable temp directory; each session gets a `kb-ad-*` credential cache. |
+
+### 7.2 `adConfigPath` schema
+
+```json
+{
+  "realm": "KB.EXAMPLE",
+  "domainController": "dc1.kb.example",
+  "groupPolicyFile": "/etc/dsh-knowledge/groups.json",
+  "sessionMinutes": 10,
+  "kinitPath": "/usr/bin/kinit",
+  "pythonPath": "/usr/bin/python3",
+  "workerPath": "/opt/dsh-knowledge/lib/runtime/ad/check_access.py",
+  "timeoutMs": 90000
+}
+```
+
+| Field | Required | Meaning |
+|---|---|---|
+| `realm` | yes | Kerberos realm; uppercased for the principal. |
+| `domainController` | yes | LDAP host used by the group lookup. |
+| `groupPolicyFile` | no | Policy path if `adGroupPolicyFile` is empty. |
+| `sessionMinutes` | no | Session and ticket lifetime, 1–60 (default 10); clamped. |
+| `kinitPath` | no | Default `/usr/bin/kinit`. |
+| `pythonPath` | no | Default `/usr/bin/python3`. |
+| `workerPath` | no | Override the bundled worker path. |
+| `timeoutMs` | no | Worker timeout; the access check uses 90 s, group lookup 20 s, kinit 15 s internally unless overridden. |
+
+`adGroupPolicyFile` (top-level config) overrides the AD file's
+`groupPolicyFile`. If the AD file or policy cannot be read, initialization logs
+an error and AD sign-in fails closed with 503; the panel/plugin stays alive so
+the problem is visible.
+
+### 7.3 Group policy mapping
+
+```json
+{
+  "read":     ["KB-Readers"],
+  "settings": ["KB-Settings-Admins"],
+  "sync":     ["KB-Operators"],
+  "models":   ["KB-Model-Admins"],
+  "policy":   ["KB-Access-Admins"]
+}
+```
+
+Values may be `sAMAccountName` or SID strings; matching is case-insensitive.
+Membership is resolved at sign-in from the user's Kerberos PAC `tokenGroups`
+(nested groups included). A user with no matching group gets 403 and cannot
+sign in.
+
+| Permission | Gates |
+|---|---|
+| `read` | Search, base/document lists, chunk/evidence/raw/citation reads, reader config. |
+| `settings` | Create/rename/delete bases, add/import documents, update base config, shared flag, SharePoint settings. |
+| `sync` | Directory imports/rescans, sync interval, SharePoint sync. |
+| `models` | Local model/OCR/processor management, model suggestions, embedding probe, Ollama management. |
+| `policy` | `GET /knowledge/auth/policy` (read-only policy snapshot). |
+
+`canConfigure` in the UI is true for `settings` **or** `policy`; a policy-only
+user can see some admin controls but saves will 403. This is a UI/permission
+mismatch, not a privilege grant.
+
+### 7.4 Base SMB coordinates
+
+A folder/directory base opts into per-user ACLs by setting `config.smb`:
+
+```json
+{
+  "smb": {
+    "server": "files01.corp.example",
+    "share": "Data",
+    "prefix": "Engineering",
+    "localRoot": "/mnt/data/Engineering",
+    "verifyFiles": false
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `server` | SMB host (DNS name or IP). |
+| `share` | Share name. |
+| `prefix` | Directory inside the share corresponding to the imported root; empty = share root. |
+| `localRoot` | Absolute local path the imported documents came from; used to map `doc.sourcePath` to a share-relative path. Recommended; without it the root is derived from the top-level directory container. |
+| `verifyFiles` | `true` = open and SHA-256 each file (per-file ACLs and byte-change detection); default folder probe. |
+
+Rules (`src/knowledge/acl.ts`):
+
+- Internal text/URL documents and panel uploads have no share identity and are
+  allowed for every authenticated reader, even inside an SMB base.
+- A file with a `sourcePath` outside `localRoot`, a missing/invalid digest when
+  `verifyFiles` is on, or an unsafe path component is **denied**.
+- The SMB worker checks every ancestor directory is listable and the target
+  folder is listable; with `verifyFiles`, it opens the file, reads all bytes,
+  and compares the SHA-256 to the indexed digest.
+- The decision is cached per user/document/probe for ~60 seconds; a failure
+  (missing ticket, SMB error, unmappable path) caches a deny for that window.
+- A `shared: true` base bypasses the SMB probe entirely.
+
+### 7.5 Sign-in and session flow
+
+1. Browser `POST /knowledge/auth/login` with `{ username, password }` (JSON,
+   same-origin).
+2. `SambaAdBackend.login` validates the account/realm, creates a temp
+   `kb-ad-*` dir, and runs `kinit -F -P -l <sessionMinutes>m principal` with the
+   password on stdin and `KRB5CCNAME=FILE:<ticket>`. The password is not logged
+   or stored.
+3. `groups(ticket)` runs the Python worker with `action: "groups"`, passing the
+   policy's group names and the DC. The worker reads the user's PAC
+   `tokenGroups` and resolves the wanted names/SIDs.
+4. `permissionsFor(groups, policy)` maps groups to permissions. If none, the
+   ticket cache is removed and login returns 403.
+5. The session is stored in memory with a random 32-byte token; the cookie is
+   `dsh_kb_session`, `Path=/knowledge`, `HttpOnly`, `SameSite=Strict`, max-age =
+   `sessionMinutes`. The ticket cache path stays in the session and is never
+   serialized to the browser.
+6. On logout, expiry sweep (every 30 s), or plugin disposal, the ticket cache
+   directory is removed.
+7. A server restart clears every session and every ticket; users must sign in
+   again. Local-admin sessions also clear on restart; the password hash is
+   durable.
+
+Rate limiting: 10 failed attempts per 60-second window per username+peer and
+per peer; successful login clears the counter. Group-resolution outages return
+503 rather than being reported as bad credentials.
+
+### 7.6 Shared bases
+
+`config.shared: true` means "any authenticated reader may read this base" and
+**skips the SMB probe**. Only a user with `settings` can set/clear it. It is a
+deliberate publication action: the SMB server's per-file ACLs are no longer
+consulted for that base. Use it for a genuinely public library, not as a
+performance shortcut for a sensitive one.
+
+### 7.7 What is filtered where
+
+| Surface | AD filtering |
+|---|---|
+| Panel base list | Hides SMB bases whose `prefix` folder the user cannot list; graph bases remain visible for sync status. |
+| Panel document list | `filterDocuments` probes each document; hidden docs disappear. |
+| Search (panel/API) | `searchAuthorized` pre- or post-filters. |
+| Document/chunks/evidence/raw/artifacts | `canAccessDocument` check; denied becomes 404. |
+| Global stats | Requires `settings` in AD. |
+| Base stats | Base visibility checked, but counts are not document-filtered (leak). |
+| `sourceInfo`/default-base/groups | Some metadata is not document-filtered (leaks; see review). |
+| Model tools | No ticket: shared + internal bases only; SMB and non-shared graph bases hidden. |
+| Auto-retrieval | Same service principal as tools; shared/internal only. |
+| SharePoint docs | Graph permission snapshot per document; shared bypass; empty snapshot denies. |
+
+### 7.8 Samba worker details
+
+`src/runtime/ad/check_access.py`:
+
+- Reads one JSON request from stdin; writes one JSON response.
+- `action: "groups"`: uses the signed-in user's Kerberos credentials
+  (`KRB5CCNAME`), Samba `SamDB` over sealed LDAP, and the user's `tokenGroups`;
+  returns the policy groups the user actually holds.
+- `action: "access"`: for each item, opens SMB3 with signing/encryption
+  required, verifies every ancestor is listable, and either lists the target
+  folder or opens/hashes the target file.
+- Batches are capped at 64 items, 64 path components, 255 chars per component,
+  and a 64-hex digest. Malformed items are `false` and never shift alignment.
+- Denied NTSTATUS values are treated as `false`; unexpected NTSTATUS errors
+  propagate (the Node side then fails closed for the batch).
+- `digest` mode reads the file in 64 KiB chunks to the reported end-of-file and
+  compares SHA-256; a changed file returns `false`.
+- The Node side batches 64 probes per worker invocation and has a 90 s default
+  timeout; the worker output is capped at 1 MiB.
+
+### 7.9 Deployment checklist
+
+- [ ] Linux host with `krb5-user`, `python3-samba`, working `krb5.conf`,
+      correct DNS and clock.
+- [ ] `kinit user@REALM` succeeds interactively on the host.
+- [ ] `python3 -c "import samba"` succeeds for the configured `pythonPath`.
+- [ ] DC LDAP 389 reachable; SMB 445 reachable; Kerberos 88 reachable.
+- [ ] `adConfigPath` JSON readable; realm/DC/policy paths correct.
+- [ ] Group policy groups exist and contain the test user (including nested).
+- [ ] Base `config.smb` coordinates match the share/mount; `localRoot` is
+      absolute and is the parent of the imported `sourcePath` values.
+- [ ] If per-file deny ACLs matter, set `verifyFiles: true` and reindex so
+      `sourceHash` exists.
+- [ ] `authMode: ad`, `aclMode` chosen (start `postfilter`), `adBackend: samba`.
+- [ ] HTTPS reverse proxy configured; do not expose the raw HTTP port.
+- [ ] Test two users: one allowed, one denied; verify base list, document list,
+      search, chunk/raw 404, shared-base bypass, tool invisibility.
+- [ ] Test session expiry and server restart; verify re-login.
+- [ ] Test a tool call in chat: SMB base must be invisible; shared base visible.
+- [ ] Back up before enabling AD in a profile that already has data.
+
+### 7.10 Troubleshooting AD
+
+| Symptom | Likely cause | Action |
+|---|---|---|
+| Login returns 503 `auth_unavailable` | AD backend/policy not initialized, missing `adConfigPath`, unreadable policy, Python/Samba missing, LDAP down. | Check DSH logs; run the worker manually; verify `import samba`; check policy path/permissions. |
+| Login returns 401 `invalid_credentials` | Wrong password, wrong realm, account format, clock skew, KDC unreachable. | `kinit` manually; check `krb5.conf`, DNS, time. |
+| Login returns 403 `no_permissions` | User not in any policy group (nested membership not resolved). | Check `tokenGroups` and policy names/SIDs; test with a direct group. |
+| Login returns 429 | 10 failures/minute per username+peer. | Wait a minute; check for a stale password loop. |
+| Panel signs in but bases are empty | User cannot list the SMB base prefix; base is hidden. | Check share/folder ACLs; test the probe manually. |
+| Documents disappear | Folder/file probe denied; `localRoot` wrong; `verifyFiles` digest missing/changed; SMB error. | Check base source paths; reindex; run the worker with a ticket; inspect the cache window. |
+| All documents hidden with `verifyFiles: true` | Documents lack `sourceHash` (legacy/path edge), or file bytes changed. | Reindex from source; verify digest; temporarily use folder probes only if acceptable. |
+| `kb-ad-*` temp dirs accumulate | Process crashed before logout/expiry. | Remove stale dirs after confirming no live session; add cleanup in a future fix. |
+| Worker timeout / no detail | Node ignores worker stderr; SMB slow/locked, LDAP slow. | Run `check_access.py` manually to see the traceback; raise `timeoutMs`; check SMB signing/encryption. |
+| SMB signing/encryption error | Server policy mismatch. | Enable SMB signing/encryption on the share/server; test with `smbclient -k`. |
+| Tools cannot see SMB base | Expected: no ticket in tool context. | Use the panel to search; or mark the base shared only if it is truly public. |
+
+Manual worker smoke (no password in shell history):
+
+```sh
+kinit user@KB.EXAMPLE
+export KRB5CCNAME=FILE:/tmp/krb5cc_test
+printf '%s' '{"action":"groups","dc":"dc1.kb.example","groups":["KB-Readers"]}' \
+  | python3 lib/runtime/ad/check_access.py
+printf '%s' '{"action":"access","items":[{"server":"files01","share":"Data","parts":["Engineering"],"directory":true}]}' \
+  | python3 lib/runtime/ad/check_access.py
+```
+
+### 7.11 AD limitations and untested claims
+
+- No real domain controller or SMB server is exercised by the repository tests;
+  `tests/acl.spec.ts` and `tests/auth.spec.ts` use the mock backend. The worker's
+  real SMB/LDAP behaviour (including the `base=""` tokenGroups query) needs a
+  lab validation before production.
+- The worker uses sealed LDAP on 389, not LDAPS; some environments require
+  LDAPS or a firewall exception for 389.
+- The session's `groups` are only the **policy groups**, not all AD groups.
+  Graph group ACLs that reference other groups therefore will not match (see
+  review); AD account names/SIDs are not Entra object ids.
+- Session lifetime is fixed; there is no refresh/renewal. Restart clears all.
+- Cookie has no `Secure` attribute; use HTTPS and consider HSTS.
+- `smb` coordinates are editable through the API by a `settings` administrator;
+  a compromised knowledge admin can redirect probes. Restrict who can change
+  bases, or keep SMB coordinates in deployment-managed config.
+- Ovis/AD paths are Unix-oriented; Windows support is not implemented for these
+  paths.
+
+---
+
+## 8. The ACL question: can it search only permitted folders?
+
+**Short answer: no, not as a native SMB ACL predicate/index.** The plugin's
+index knows chunks, documents, and (for folder bases) local source paths; it
+does not store SMB ACLs. It implements two retrieval-time strategies:
+
+1. **Prefilter** (`aclMode: prefilter`): resolve the requested document scope,
+   probe every candidate document's permission before ranking, intersect the
+   search's document filter with the allowed set, then rank. A hidden document
+   never consumes a retrieval seat. Cost scales with the whole scope.
+2. **Postfilter** (`aclMode: postfilter`, default): rank a candidate pool
+   first, then probe the ranked documents and keep the visible ones. If fewer
+   than `topK` survive, it expands once to a 50-hit window and re-checks. Cost
+   scales with the ranked candidates, but a hidden document can consume a
+   candidate seat before filtering; the expansion mitigates this.
+
+Neither is an SMB "search only folder X" query. The closest thing to "only
+permitted folders" is:
+
+- `baseId`/`baseIds` + `docIds`/`filter` to restrict the scope, then ACL
+  filtering on that scope; or
+- a `shared: true` base, which bypasses SMB entirely; or
+- internal/uploaded content, which has no share identity and is visible to every
+  authenticated reader.
+
+### 8.1 `aclMode`
+
+| Mode | Order | What the user experiences | Cost |
+|---|---|---|---|
+| `prefilter` | Resolve scope → probe all candidate docs → filter → rank | Hidden docs never occupy a seat; results are complete for the visible set. | Probes the entire requested scope (could be thousands), cached 60 s; slower first search on large bases. |
+| `postfilter` (default) | Rank candidate pool → probe ranked docs → keep topK → expand once to 50 if short → final re-check | Usually correct, but a base full of hidden docs can return fewer than `topK`; the expansion gives more chances. | Probes only ranked docs (distinct ids), plus a second window when short; cheaper than prefilter on large scopes. |
+
+`aclMode` is deployment-only. `src/knowledge/index.ts` implements both branches;
+the `SearchResult.acl` object reports `mode`, `checked`, `hidden`, `elapsedMs`
+(after cache reuse).
+
+### 8.2 `smb.verifyFiles`
+
+| Value | Probe | Enforces | Cost |
+|---|---|---|---|
+| `false` (default) | Containing folder (and ancestors) | Share + folder ACLs; **not** per-file deny ACLs | ~0.22 s per folder first probe; cached 60 s |
+| `true` | The file itself; reads all bytes and compares SHA-256 to the indexed digest | Per-file ACLs + changed-byte detection | Much slower (full file read over SMB per uncached probe) |
+
+With `verifyFiles: true`, a document whose digest is missing or not 64 lowercase
+hex is **denied** (`src/knowledge/acl.ts`). Path/file imports store
+`sourceHash`; a legacy document may need a reindex to acquire one.
+
+### 8.3 `smb.localRoot` and mapping
+
+The plugin maps a document's absolute `sourcePath` to a share-relative path by
+`relative(localRoot, sourcePath)`, then prepends `smb.prefix`:
+
+```
+sourcePath  /mnt/data/Engineering/team/report.pdf
+localRoot   /mnt/data/Engineering
+prefix      Engineering
+→ parts     ["Engineering", "team", "report.pdf"]   (file probe with verifyFiles)
+→ folder    ["Engineering", "team"]                 (default folder probe)
+```
+
+Without `localRoot`, the root is derived by walking up to the topmost directory
+container that carries a `sourcePath`; uploads have no source path and are
+allowed. If no root can be derived, the document is denied. The performance
+notes warn: set `localRoot` on directory bases or probes may deny everything.
+
+Path safety: the relative path must not be absolute or contain `..`; each
+component must be non-empty, ≤255 chars, without `:`, control characters, `.`
+or `..`. `prefix` is split with the same rules. An unsafe path is denied before
+the worker is called.
+
+### 8.4 Folder probes vs file probes
+
+The worker checks every ancestor directory is listable; then:
+
+- **Directory probe** (folder default): opens the target folder with
+  `SEC_DIR_LIST`. It does not open the file. A per-file deny ACE inside an
+  otherwise listable folder is not seen.
+- **File probe** (`verifyFiles`): opens the file with `SEC_FILE_READ_DATA` and
+  hashes the bytes. It still checks all ancestors. A file whose bytes changed
+  since indexing is denied until it is reindexed.
+
+This is the central ACL trade-off: speed/default correctness at the folder
+level vs exact per-file enforcement at a much higher probe cost.
+
+### 8.5 The 60-second cache
+
+`AccessController` caches every decision (allow **and** deny) for 60 s by
+`user id + document id + probe digest` (server, share, parts, directory flag,
+digest). The base visibility probe caches by user/base/probe. Consequences:
+
+- Revoking access on the file server takes up to 60 s to take effect in search.
+- Granting access takes up to 60 s to appear.
+- A transient SMB outage caches a deny for 60 s, so a recovered server may
+  still hide documents briefly.
+- The cache is in memory; restart clears it. It is bounded at ~50,000 entries
+  and sweeps expired entries when it grows past that.
+
+### 8.6 Fail-closed behaviour
+
+Every one of these hides the document (or base):
+
+- no session/ticket (service principal, signed-out user, local reader in AD),
+- SMB error/timeout, worker crash, malformed worker response,
+- unmappable path (missing `localRoot`, outside root, unsafe component),
+- missing/invalid digest under `verifyFiles`,
+- an empty/absent Graph ACL snapshot for a non-shared graph base,
+- a `shared` check that cannot be resolved.
+
+There is no "fail open" fallback. The corollary is that an SMB outage looks like
+"all documents disappeared", not an error; see the troubleshooting table.
+
+### 8.7 Shared bases bypass
+
+`shared: true` is checked before SMB probing in both prefilter and postfilter,
+in base visibility, document lists, and Graph ACL checks. It is a publication
+switch, not an ACL. A settings administrator can flip it; the panel labels it
+"Available to everyone".
+
+### 8.8 Model tools have no ticket
+
+Tool calls run in the DSH service context, not the browser session. There is no
+Kerberos ticket, so:
+
+- SMB-backed bases are hidden (`baseVisibleToService` returns false unless the
+  base is shared).
+- Non-shared graph bases are hidden (the ticketless context cannot match a
+  Graph permission snapshot).
+- Internal bases (uploads/text/URLs) and shared bases are readable.
+- Mutating tools are **not** permission-checked (see review).
+
+Auto-retrieval uses the same service principal, so it cannot surface SMB/graph
+documents either; only the signed-in panel can search those.
+
+### 8.9 Performance implications
+
+From `docs/performance.md` and the implementation:
+
+| Path | Measured / expected |
+|---|---|
+| `kinit` | ~54 ms |
+| SMB folder probe | ~0.22 s first, cached ~60 s |
+| Prefilter on a large scope | One probe per candidate document (batched 64 per worker call), first search can be seconds; cached after |
+| Postfilter on a normal query | Probes only ranked docs; usually one batch; expansion to 50 when short |
+| `verifyFiles` | Full file read + SHA-256 per uncached doc; much slower than a folder probe |
+| 128 MiB HTTP body | ~96 MiB file after base64; panel client is capped at 22 MiB (contradiction) |
+
+These numbers are from a development machine and a small/mixed corpus; they are
+not capacity guarantees. A 60-second cache means repeated panel/search calls are
+fast only for the same user/document/probe.
+
+Tests: `tests/acl.spec.ts` covers folder vs file probes, `localRoot` derivation,
+traversal/digest denial, shared bypass, no-ticket fail-closed, 60 s cache expiry,
+and base visibility. `tests/auth-http.spec.ts` covers AD HTTP filtering for
+bases, document lists, search hits, raw citations, shared flip, prefilter, and
+reader config redaction. It does **not** exercise a real SMB server or DC.
+
+---
+
+## 9. Security model and hardening
+
+The full review is in [REVIEW.md](./REVIEW.md). This section is the operational
+summary.
+
+### 9.1 Trust boundaries
+
+| Boundary | Default | Risk |
+|---|---|---|
+| DSH HTTP listener | Trusted local (`authMode: none`) | Anyone who can reach the port is the local admin. |
+| Browser session | Cookie `dsh_kb_session` (local/AD) | No `Secure`; password sent to login; SameSite Strict. |
+| Model tools | Service principal, no session | Can read internal/shared content; mutating tools not permission-checked. |
+| SMB probe | Signed-in user's ticket | Folder-level default; `verifyFiles` for per-file; fail closed. |
+| Graph | App-only client credentials | Per-item snapshot; no live tenant test; group-id mapping limitations. |
+| Storage | DSH_HOME files | Secrets plaintext; raw documents on disk; backups sensitive. |
+
+### 9.2 Recommended deployment baseline
+
+1. `DSH_HOME` per security boundary.
+2. Bind DSH to loopback or put it behind an authenticating HTTPS proxy.
+3. Use `authMode: local` or `ad`; complete local bootstrap before exposure.
+4. If AD: HTTPS, least-privilege groups, `localRoot`, `verifyFiles` where needed,
+   and test with two users.
+5. Restrict `settings`/`models`/`sync`/`policy` to administrators.
+6. Back up domain + SQLite (with WAL) + raw + artifacts; protect the backup.
+7. Monitor logs for `knowledge:` warnings, ACL denials are silent by design, so
+   pair with file-server audit logs.
+8. Keep the invocation toggle off for untrusted chat users until mutating tool
+   permissions are enforced.
+
+---
+
+## 10. Troubleshooting
+
+| Symptom | Check | Fix |
+|---|---|---|
+| Sidebar has no Knowledge entry | Plugin row enabled? `lib/client.js` built and served? Browser console errors? | Rebuild/reinstall, refresh, check the DSH plugin row and client bundle. |
+| 401 on every panel call | `authMode` local/ad and no session; expired cookie. | Sign in; check `/knowledge/auth/status`. |
+| 403 on save | User lacks `settings`; policy-only user sees controls. | Use an admin group; the UI remains visible for readers (review). |
+| 503 `storage_unavailable` | Domain open or SQLite open failed; disk full/permissions/locked file. | Check DSH logs, file permissions, disk; stop other processes; back up before repair. |
+| Library empty after restart | Storage-domain absent (memory fallback) or wrong `DSH_HOME`/profile. | Check storage backend and `DSH_HOME`; see review. |
+| Search returns nothing | Embedding model not ready; mode lexical with no term match; all docs hidden by ACL; disabled scope. | Check Recall Test with a literal term; check model status; check AD visibility; check toggle. |
+| Local model never ready | Download blocked/mirror; cache incomplete; ONNX binding failure. | Settings → Local Models: download/self-test; check `hfEndpoint`; inspect logs. |
+| Import fails on PDF | Scanned PDF without Ovis; parser timeout; unsupported encryption. | Install OvisOCR3 or use MinerU; split the PDF; reindex. |
+| Import fails on Office file | Zip corruption/unsupported legacy; parser dependency missing. | Try another file; check logs; use MinerU for complex PDFs. |
+| "file exceeds 22MB" | Panel client cap (not the server 128 MiB). | Use a smaller file, or a server-side path import; see review. |
+| "source unavailable" | Original deleted; text/URL doc has no original; stale citation id. | Re-import/reindex; search again; open the document in the panel. |
+| Citation opens top of document | Chunk not in the first 2,000 or text normalization failed; page metadata stale. | Reindex/refresh; open the original and search manually; see source-viewer limitation. |
+| SharePoint sync always partial | One failed/oversized item or page/item ceiling; cursor not committed. | Fix/remove the item; split large files; check Graph permissions; retry. |
+| AD documents all hidden | No ticket in tool context; `localRoot` wrong; SMB error; shared flag off. | Use the panel; check `localRoot`; run the worker manually; consider `shared` only if public. |
+| AD sign-in 503/403 | Backend init, policy file, Python/Samba, LDAP, group membership. | See §7.10. |
+| Tool base list stale | Description computed at registration. | Restart/reload after base changes; see review. |
+| Ovis not found on Windows | Discovery uses `venv/bin/python`. | Use Linux for Ovis/AD; see review. |
+| Memory grows | Vector cache per base, local model processes, large rawText/chunk responses. | Restart/monitor; cap bases; use remote embeddings; see review. |
+
+Useful diagnostics:
+
+```sh
+# Show the effective profile config (DSH provided)
+dsh --profile "$DSH_PROFILE" --dump-config
+
+# Check the built SMB worker exists
+ls -l lib/runtime/ad/check_access.py
+
+# SQLite sanity (stop DSH first)
+sqlite3 storages/knowledge-chunks.sqlite 'PRAGMA integrity_check;'
+
+# Check WAL files exist and belong to the DB
+ls -l storages/knowledge-chunks.sqlite*
+```
+
+---
+
+## 11. Appendix
+
+### 11.1 HTTP surface (summary)
+
+All routes are under `/knowledge` and return `{ ok, value }` or
+`{ ok:false, error:{code,message} }`. Authentication is required except for
+`/auth/status`, `/auth/login`, `/auth/logout`, and `/auth/password` bootstrap.
+`authMode: none` authenticates every request as the local admin.
+
+| Route | Method | Permission | Purpose |
+|---|---|---|---|
+| `/auth/status` | GET | public | Mode, signed-in user, bootstrap. |
+| `/auth/login` | POST | public | local/AD sign-in; sets cookie. |
+| `/auth/logout` | POST | public | clears session/ticket. |
+| `/auth/password` | POST | bootstrap or settings | set local admin password. |
+| `/auth/policy` | GET | policy | group policy snapshot. |
+| `/config` | GET/PUT | read / settings | effective config; PUT runtime overrides. |
+| `/knowledge-toggle` | GET/PUT | read / settings | invocation switch and base scope. |
+| `/groups` | GET/POST/PATCH/DELETE | read / settings | group CRUD. |
+| `/stats` | GET | read (AD: settings) | global stats. |
+| `/bases` | GET/POST | read / settings | list/create. |
+| `/bases/:id` | PATCH/DELETE | settings | update/delete. |
+| `/bases/:id/documents` | GET/POST | read / settings | list; add text/file/URL. |
+| `/bases/:id/files-batch` | POST | settings | batch add with conflict strategy. |
+| `/bases/:id/import-directory[-tree]`, `/import-path` | POST | sync | path imports. |
+| `/bases/:id/source-path` | POST | settings | repoint a source. |
+| `/bases/:id/directories` | POST | settings | create a directory container. |
+| `/bases/:id/reindex` | POST | settings | background base reindex. |
+| `/bases/:id/restore` | POST | settings | rebuild into a new base. |
+| `/bases/:id/import-directory/:jobId` | GET/cancel | read/settings | job status/cancel. |
+| `/bases/:id/sharepoint/status` | GET | read | Graph sync status. |
+| `/bases/:id/sharepoint/sync` | POST | sync | delta sync. |
+| `/documents/:id` | GET/PATCH/DELETE | read/settings | detail/rename/delete. |
+| `/documents/:id/chunks` | GET | read | chunks; `includeEmbeddings=false` optional. |
+| `/documents/:id/evidence` | GET | read | structured evidence. |
+| `/documents/:id/artifacts/:assetId` | GET | read | inline asset. |
+| `/documents/:id/raw` | GET | read | original bytes; `inline=1`. |
+| `/documents/:id/reindex`, `/refresh`, `/rescan`, `/sync-settings`, `/cancel` | POST/PUT/GET | settings/sync | maintenance. |
+| `/documents` | DELETE/POST reindex | settings | bulk delete/reindex. |
+| `/search` | POST | read | search. |
+| `/local-models*`, `/local-ocr*`, `/local-ollama*`, `/processors*` | mixed | models | model/processor management. |
+| `/import`, `/default-base*` | POST/GET/PUT | settings | base-less import/default. |
+
+The exact permission map is `requiredPermission` in `src/knowledge/http.ts`.
+
+### 11.2 Source map
+
+| Path | Role |
+|---|---|
+| `src/index.ts` | plugin entry (re-exports) |
+| `src/knowledge/index.ts` | `KnowledgeService`: lifecycle, bases, documents, ingest, search, stats, HTTP helper methods |
+| `src/knowledge/http.ts` | `/knowledge/*` routing, auth, body limits, raw downloads |
+| `src/knowledge/domain.ts` | storage-domain spec and zod schemas |
+| `src/knowledge/store.ts` | domain/chunk/raw facade, recovery, generation journal |
+| `src/knowledge/chunkdb.ts` | SQLite engine, FTS5, vector cache |
+| `src/knowledge/chunk.ts`, `structured-chunk.ts` | chunking |
+| `src/knowledge/parse.ts`, `document-processing.ts`, `ocr.ts`, `ovis.ts` | parsing/OCR |
+| `src/knowledge/embed.ts`, `embed-worker.ts`, `embed-process.ts` | local/remote embeddings |
+| `src/knowledge/rerank.ts`, `local-rerank.ts`, `search-rerank.ts` | reranking |
+| `src/knowledge/search.ts`, `retrieval.ts`, `search-context.ts` | retrieval |
+| `src/knowledge/acl.ts`, `auth/*` | per-user ACLs/auth |
+| `src/knowledge/sharepoint.ts` | Graph |
+| `src/tool-knowledge/*` | tools, rendering, auto-retrieval |
+| `src/ui/client/*` | browser panel/source viewer/settings |
+| `src/runtime/ad/check_access.py` | Samba/LDAP worker |
+| `build.mjs` | host/client builds, worker copy |
+| `cordis.patch.yml` | bundle rows and deployment defaults |
+| `docs/performance.md` | measured performance notes |
+| `docs/authentication.md` | auth/ACL deployment notes |
+| `docs/sharepoint.md` | Graph integration notes |
+| `docs/retrieval-controls.md` | auto-retrieval/omit notes |
+| `docs/mineru-self-hosted.md` | MinerU deployment |
+
+### 11.3 Glossary
+
+| Term | Meaning |
+|---|---|
+| Base | A named library of documents/chunks. |
+| Group | A display grouping of bases; no retrieval effect. |
+| Directory base / folder base | A base containing a directory container tree; may be path-bound for sync and SMB ACLs. |
+| Raw copy | The original bytes stored under `knowledge-raw`. |
+| Artifact | A parsed document generation (manifest/blocks/assets) under `knowledge-artifacts`. |
+| Chunk | An indexed passage; the retrieval unit. |
+| Context window | Ordered before/anchor/after excerpts attached to a hit, token-bounded. |
+| Prefilter/postfilter | When per-user ACL checks run relative to ranking. |
+| Shared base | A base flagged for every authenticated reader; bypasses SMB/Graph checks. |
+| OvisOCR3 | The managed local OCR pipeline. |
+| MinerU | External document-understanding service (cloud or self-hosted). |
+| RRF | Reciprocal rank fusion of lexical/vector (or multi-query) rankings. |
+
+---
+
+*For the current release review, contradictions, and ranked risks, read
+[REVIEW.md](./REVIEW.md).*

@@ -22,6 +22,14 @@
 
 ---
 
+## 文档
+
+- **[完整指南](./docs/GUIDE.md)** — 架构、安装与验证、最终用户、模型/工具、管理员、Active Directory 与 ACL、故障排查（英文）。
+- **[审查报告](./docs/REVIEW.md)** — 安全审查、已知问题、文档与代码差异、按严重程度排序的风险（英文）。
+- [认证与逐用户 ACL](./docs/authentication.md) · [SharePoint/OneDrive](./docs/sharepoint.md) · [检索控制](./docs/retrieval-controls.md) · [性能笔记](./docs/performance.md) · [自托管 MinerU](./docs/mineru-self-hosted.md)
+
+---
+
 ## 为什么选择 dsh-knowledge
 
 把项目手册、论文和团队 Wiki 放进 DSH，聊天时就能按问题查找原文，沿引用回到上下文。只用关键词即可开始；需要按语义查找时，再为相应知识库配置向量模型。
@@ -48,14 +56,14 @@ allowBuilds:
   tesseract.js: false
 ```
 
-安装 npm 稳定版，或在 beta 发布后指定完整版本。把 `<profile>` 换成实际名称，选择一条命令即可。
+安装 npm 稳定版，或指定当前 beta 版本（示例 0.8.1；以 npm 或本地 tgz 实际发布的版本为准）。把 `<profile>` 换成实际名称，选择一条命令即可。
 
 ```sh
 dsh plugin --profile <profile> add dsh-knowledge
-dsh plugin --profile <profile> add dsh-knowledge@0.6.0-beta.1
+dsh plugin --profile <profile> add dsh-knowledge@0.8.1
 ```
 
-本地测试发布候选包时，运行 `dsh plugin --profile <profile> add ./dsh-knowledge-0.6.0-beta.1.tgz`。重启 DSH 的 Web 服务并刷新页面。
+本地测试发布候选包时，运行 `dsh plugin --profile <profile> add ./dsh-knowledge-0.8.1.tgz`。重启 DSH 的 Web 服务并刷新页面。
 
 1. 打开侧边栏底部的「知识库」，新建一个库并导入一份熟悉的资料。支持 PDF、Word、PowerPoint、Excel、EPUB、Markdown、HTML、CSV、JSON 和纯文本等格式。
 2. 在「召回测试」中输入资料里的一句话，查看命中段落和相邻原文。关键词检索可直接使用。
@@ -82,7 +90,7 @@ dsh plugin --profile <profile> add dsh-knowledge@0.6.0-beta.1
 省略库参数时使用面板启用的范围。显式传入 `baseIds: []` 会返回空结果。永久删除由 DSH 请求确认。
 
 <details>
-<summary>按用途查看 15 个模型工具</summary>
+<summary>按用途查看 16 个模型工具</summary>
 
 | 用途 | 工具 |
 | --- | --- |
@@ -91,6 +99,7 @@ dsh plugin --profile <profile> add dsh-knowledge@0.6.0-beta.1
 | 添加资料和刷新 URL | `knowledge_add_document`、`knowledge_import_url`、`knowledge_refresh_url` |
 | 重建文档或知识库索引 | `knowledge_reindex_document`、`knowledge_reindex_base` |
 | 创建知识库或删除资料 | `knowledge_create_base`、`knowledge_delete_document`、`knowledge_delete_base` |
+| 后续检索时排除不相关片段 | `knowledge_omit_results` |
 
 </details>
 
