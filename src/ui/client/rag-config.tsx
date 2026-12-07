@@ -8,7 +8,7 @@
 
 import { useEffect, useMemo, useState } from 'react'
 import { KnowledgeApi } from './api.js'
-import type { BaseConfig, BaseSummary, EmbeddingProvider, KnowledgeConfig, LocalModelStatus, ModelSuggestions, SearchMode, UsageOverview, UsageOverviewUser, UsageTimeseriesPoint } from './api.js'
+import type { BaseConfig, BaseSummary, EmbeddingProvider, KnowledgeConfig, KnowledgeNotification, LocalModelStatus, ModelSuggestions, SearchMode, UsageOverview, UsageOverviewUser, UsageTimeseriesPoint } from './api.js'
 import { accentSoft, C, style } from './theme.js'
 import { IconRefresh } from './icons.js'
 import { ModelRuntimeStatus } from './ModelRuntimeStatus.js'
@@ -78,6 +78,7 @@ export function RagConfigPanel(props: PanelProps): JSX.Element {
   const [usageOverview, setUsageOverview] = useState<UsageOverview | null>(null)
   const [usageSeries, setUsageSeries] = useState<UsageTimeseriesPoint[]>([])
   const [usageState, setUsageState] = useState<'loading' | 'ready' | 'error'>('loading')
+  const [notifications, setNotifications] = useState<KnowledgeNotification[]>([])
 
   useEffect(() => {
     let cancelled = false
@@ -169,6 +170,13 @@ export function RagConfigPanel(props: PanelProps): JSX.Element {
       .catch(() => {
         if (!cancelled) setUsageState('error')
       })
+    return () => { cancelled = true }
+  }, [api, canManageShared])
+
+  useEffect(() => {
+    if (!canManageShared || typeof api.notifications !== 'function') return
+    let cancelled = false
+    void api.notifications().then(list => { if (!cancelled) setNotifications(list) }).catch(() => {})
     return () => { cancelled = true }
   }, [api, canManageShared])
 
@@ -806,6 +814,21 @@ export function RagConfigPanel(props: PanelProps): JSX.Element {
             {usageState === 'loading' && <div style={style.empty}>{t('usageLoading')}</div>}
             {usageState === 'error' && <div style={style.error}>{t('usageLoadFailed')}</div>}
             {usageState === 'ready' && usageOverview !== null && usageBody(usageOverview, usageSeries, t)}
+            {notifications.length > 0 && (
+              <div style={{ marginTop: 18 }}>
+                <h3 style={{ fontSize: 14, fontWeight: 600, margin: '0 0 8px', color: C.text }}>Notifications</h3>
+                {notifications.slice(0, 10).map(note => (
+                  <div
+                    key={note.id}
+                    onClick={() => { void api.markNotificationRead(note.id).then(() => setNotifications(list => list.map(n => n.id === note.id ? { ...n, read: true } : n))).catch(() => {}) }}
+                    style={{ padding: '7px 9px', marginBottom: 5, borderRadius: 7, cursor: 'pointer', fontSize: 12, color: C.text, background: note.read ? 'transparent' : 'rgba(37,99,235,.08)', border: `1px solid ${C.border}` }}
+                  >
+                    <strong>{note.title}</strong>
+                    <div style={{ color: C.muted, fontSize: 11.5 }}>{note.body} · {new Date(note.at).toLocaleString()}</div>
+                  </div>
+                ))}
+              </div>
+            )}
           </Section>
         )}
 

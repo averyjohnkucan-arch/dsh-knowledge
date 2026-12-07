@@ -484,6 +484,8 @@ export interface UsageOverview {
 }
 
 /** One UTC day of search metering from `/usage/timeseries`. */
+export interface KnowledgeNotification { id: string; userId: string; kind: string; title: string; body: string; at: number; read: boolean }
+
 export interface UsageTimeseriesPoint {
   date: string
   searches: number
@@ -829,6 +831,14 @@ export class KnowledgeApi {
   }
 
   /** Admin metering overview (users, searches, tokens, storage estimate). */
+  notifications(): Promise<KnowledgeNotification[]> {
+    return this.call('GET', '/notifications')
+  }
+
+  markNotificationRead(id: string): Promise<void> {
+    return this.call('POST', `/notifications/${encodeURIComponent(id)}/read`)
+  }
+
   usage(): Promise<UsageOverview> {
     return this.call('GET', '/usage')
   }
