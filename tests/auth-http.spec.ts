@@ -162,11 +162,11 @@ async function adFixture(): Promise<{
   })
   const engineering = await service.createBase({
     name: 'Engineering',
-    config: { smb: { server: 'dc1.kb.example', share: 'Data', prefix: 'Engineering', localRoot: '/srv/kb' } },
+    config: { smb: { server: 'dc1.kb.example', share: 'Data', prefix: 'Engineering', localRoot: '/srv/kb', verifyFiles: true } },
   })
   const hr = await service.createBase({
     name: 'HR',
-    config: { smb: { server: 'dc1.kb.example', share: 'Data', prefix: 'HR', localRoot: '/srv/hr' } },
+    config: { smb: { server: 'dc1.kb.example', share: 'Data', prefix: 'HR', localRoot: '/srv/hr', verifyFiles: true } },
   })
   const pubBytes = Buffer.from('needle public alpha')
   const secretBytes = Buffer.from('needle secret beta')

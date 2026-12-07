@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.1
+
+- **Faster ACL checks**: folder-level SMB probes by default; `smb.verifyFiles: true` opts into per-file SHA-256 verification.
+- **Docs**: `localRoot` recommendation, probe modes, and failure behavior.
+- ACL tests cover both folder and file probe modes.
+
 ## 0.7.0
 
 - **OvisOCR3-only OCR**: scanned PDFs go through the tuned managed Ovis pipeline (auto-discovered); Paddle/Tesseract paths removed from the UI.

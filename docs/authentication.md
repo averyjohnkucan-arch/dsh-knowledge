@@ -83,13 +83,17 @@ A folder/directory base opts in by declaring SMB coordinates in its
 }
 ```
 
-`localRoot` is optional. Without it the root is derived from the top-level
-directory container the documents were imported from. Every file/directory
-candidate is checked with the signed-in user's ticket over SMB3 (signing and
-encryption required); file probes also verify the SHA-256 of the bytes the
-index holds, so a changed/re-imported file never inherits an old decision.
-Decisions are cached for about 60 seconds and every failure (missing ticket,
-SMB error, unmappable path, missing digest) hides the document.
+`localRoot` is optional but recommended: it maps indexed files back to share
+paths, and without it the root is derived from the top-level directory
+container (uploads have no share identity and are allowed).
+
+By default each file is authorized by probing its **containing folder** with
+the signed-in user's ticket over SMB3 (signing and encryption required). Set
+`"verifyFiles": true` to additionally open and SHA-256 each file, which
+enforces per-file ACLs and catches changed bytes at the cost of a much slower
+probe. Decisions are cached for about 60 seconds; every failure (missing
+ticket, SMB error, unmappable path, missing digest when verifying files)
+hides the document.
 
 - `aclMode: postfilter` (default) ranks first and checks ranked candidates,
   expanding once to a 50-hit window when too few visible hits survive.
