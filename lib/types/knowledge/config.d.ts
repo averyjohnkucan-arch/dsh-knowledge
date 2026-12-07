@@ -42,6 +42,10 @@ export interface Config {
     ovisModelDir: string;
     ovisTimeoutSeconds: number;
     ovisDpi: number;
+    ovisStartupTimeoutSeconds: number;
+    ovisMinFreeMiB: number;
+    ocrFallback: 'tesseract' | 'external' | 'none';
+    ocrFallbackCooldownSeconds: number;
     authMode: AuthMode;
     allowLocalAdmin: boolean;
     adConfigPath: string;

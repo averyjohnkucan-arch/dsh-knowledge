@@ -52,6 +52,8 @@ export interface OvisOptions {
     modelDir: string;
     timeoutMs: number;
     dpi: number;
+    /** Model load budget before the first page; the rest of the queue waits. */
+    startupTimeoutMs?: number;
 }
 /**
  * The tuned OvisOCR3 pipeline (`ovisocr3_pipeline worker`), spoken to over
@@ -66,6 +68,7 @@ export declare class OvisOcr implements OcrEngine {
     private readonly pending;
     private nextId;
     private stderr;
+    private started;
     constructor(options: OvisOptions);
     recognize(): Promise<string>;
     recognizePdf(pdf: Uint8Array): Promise<PdfOcrResult>;
@@ -78,3 +81,23 @@ export declare class OvisOcr implements OcrEngine {
 }
 /** Locate the managed OvisOCR3 install (package + venv + verified model). */
 export declare function discoverOvis(dshHomeDir: string): Promise<OvisOptions | undefined>;
+export interface OvisFallbackOptions {
+    primary: OcrEngine & {
+        recognizePdf(pdf: Uint8Array): Promise<PdfOcrResult>;
+    };
+    fallback: OcrEngine;
+    /** How long to skip the primary after a failure (GPU busy, driver reset...). */
+    cooldownMs: number;
+    /** Skip the primary while the GPU has less free memory than this. */
+    minFreeMiB: number;
+}
+/** Runs OvisOCR3 when the NVIDIA GPU can take it, otherwise degrades to the
+ *  fallback engine (tesseract or an external OCR endpoint) — per document. */
+export declare class OvisFallbackOcr implements OcrEngine {
+    private readonly options;
+    private downUntil;
+    constructor(options: OvisFallbackOptions);
+    recognizePdf(pdf: Uint8Array): Promise<PdfOcrResult>;
+    recognize(image: Uint8Array, language: string): Promise<string>;
+    dispose(): Promise<void>;
+}

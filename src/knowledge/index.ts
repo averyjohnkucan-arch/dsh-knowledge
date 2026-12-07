@@ -28,7 +28,7 @@ import { DEFAULT_CONFIG, dshHome, migrateLegacyConfig, resolveConfig } from './c
 import type { Config, ConfigOverrides } from './config.js'
 import { Store } from './store.js'
 import { Ingestor } from './ingest.js'
-import { TesseractOcr, ExternalOcr, DisabledOcr, OvisOcr, discoverOvis } from './ocr.js'
+import { TesseractOcr, ExternalOcr, DisabledOcr, OvisOcr, OvisFallbackOcr, discoverOvis } from './ocr.js'
 import type { OcrEngine } from './ocr.js'
 import { Retriever } from './retrieve.js'
 import { AccessController, clearTicket, setTicket } from './acl.js'
@@ -186,12 +186,23 @@ export class KnowledgeService extends Service {
       const packageDir = config.ovisPackageDir || discovered?.packageDir
       const modelDir = config.ovisModelDir || discovered?.modelDir
       if (python && packageDir && modelDir) {
-        return new OvisOcr({
+        const primary = new OvisOcr({
           python,
           packageDir,
           modelDir,
           timeoutMs: Math.max(30, config.ovisTimeoutSeconds) * 1000,
+          startupTimeoutMs: Math.max(30, config.ovisStartupTimeoutSeconds) * 1000,
           dpi: config.ovisDpi,
+        })
+        const fallback = config.ocrFallback === 'external'
+          ? new ExternalOcr(config.ocrEndpoint, config.ocrApiKey)
+          : config.ocrFallback === 'tesseract' ? new TesseractOcr(this.modelCacheDir()) : undefined
+        if (!fallback) return primary
+        return new OvisFallbackOcr({
+          primary,
+          fallback,
+          cooldownMs: Math.max(0, config.ocrFallbackCooldownSeconds) * 1000,
+          minFreeMiB: Math.max(0, config.ovisMinFreeMiB),
         })
       }
       console.warn('[dsh-knowledge] OvisOCR3 was selected but no managed install was found; using tesseract')
@@ -365,11 +376,11 @@ export class KnowledgeService extends Service {
     if (!this.user(req) && !bootstrap) throw new HttpError(401, 'Sign in to continue')
 
     const next: ConfigOverrides = { ...this.overrides }
-    const numberFields = ['chunkSize', 'chunkOverlap', 'topK', 'embeddingBatchSize', 'similarityThreshold', 'rrfVectorWeight', 'folderSyncSeconds', 'ocrMinTextChars', 'ovisTimeoutSeconds', 'ovisDpi'] as const
+    const numberFields = ['chunkSize', 'chunkOverlap', 'topK', 'embeddingBatchSize', 'similarityThreshold', 'rrfVectorWeight', 'folderSyncSeconds', 'ocrMinTextChars', 'ovisTimeoutSeconds', 'ovisDpi', 'ovisStartupTimeoutSeconds', 'ovisMinFreeMiB', 'ocrFallbackCooldownSeconds'] as const
     for (const field of numberFields) {
       if (typeof body[field] === 'number' && Number.isFinite(body[field])) (next as Record<string, unknown>)[field] = body[field]
     }
-    const stringFields = ['embeddingBaseUrl', 'embeddingModel', 'embeddingApiKey', 'rerankModel', 'rerankBaseUrl', 'rerankApiKey', 'ocrProvider', 'ocrEndpoint', 'ocrApiKey', 'ocrLanguage', 'searchMode', 'aclMode', 'authMode', 'adBackend', 'adMockFile', 'adConfigPath', 'adGroupPolicyFile', 'ovisPython', 'ovisPackageDir', 'ovisModelDir'] as const
+    const stringFields = ['embeddingBaseUrl', 'embeddingModel', 'embeddingApiKey', 'rerankModel', 'rerankBaseUrl', 'rerankApiKey', 'ocrProvider', 'ocrEndpoint', 'ocrApiKey', 'ocrLanguage', 'searchMode', 'aclMode', 'authMode', 'adBackend', 'adMockFile', 'adConfigPath', 'adGroupPolicyFile', 'ovisPython', 'ovisPackageDir', 'ovisModelDir', 'ocrFallback'] as const
     for (const field of stringFields) {
       if (typeof body[field] === 'string') (next as Record<string, unknown>)[field] = body[field]
     }

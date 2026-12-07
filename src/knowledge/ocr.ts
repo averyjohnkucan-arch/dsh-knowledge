@@ -8,7 +8,7 @@
  * @module dsh-knowledge/knowledge/ocr
  */
 
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
@@ -132,6 +132,8 @@ export interface OvisOptions {
   modelDir: string
   timeoutMs: number
   dpi: number
+  /** Model load budget before the first page; the rest of the queue waits. */
+  startupTimeoutMs?: number
 }
 
 /**
@@ -146,6 +148,7 @@ export class OvisOcr implements OcrEngine {
   private readonly pending = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>()
   private nextId = 1
   private stderr = ''
+  private started = false
 
   constructor(private readonly options: OvisOptions) {}
 
@@ -251,12 +254,15 @@ export class OvisOcr implements OcrEngine {
     return new Promise((resolve, reject) => {
       const worker = this.ensureWorker()
       const id = `kb2-${this.nextId++}`
+      const budget = this.started ? this.options.timeoutMs : (this.options.startupTimeoutMs ?? this.options.timeoutMs)
+      this.started = true
       const timer = setTimeout(() => {
         this.pending.delete(id)
         this.child?.kill('SIGKILL')
         this.child = undefined
-        reject(new Error(`OvisOCR3 timed out after ${Math.round(this.options.timeoutMs / 1000)}s`))
-      }, this.options.timeoutMs)
+        this.started = false
+        reject(new Error(`OvisOCR3 timed out after ${Math.round(budget / 1000)}s`))
+      }, budget)
       timer.unref()
       this.pending.set(id, { resolve, reject, timer })
       worker.stdin.write(JSON.stringify({ version: 1, id, input, ocr_only: false, dpi: this.options.dpi }) + '\n')
@@ -297,4 +303,60 @@ export async function discoverOvis(dshHomeDir: string): Promise<OvisOptions | un
     return undefined
   }
   return undefined
+}
+
+export interface OvisFallbackOptions {
+  primary: OcrEngine & { recognizePdf(pdf: Uint8Array): Promise<PdfOcrResult> }
+  fallback: OcrEngine
+  /** How long to skip the primary after a failure (GPU busy, driver reset...). */
+  cooldownMs: number
+  /** Skip the primary while the GPU has less free memory than this. */
+  minFreeMiB: number
+}
+
+/** Runs OvisOCR3 when the NVIDIA GPU can take it, otherwise degrades to the
+ *  fallback engine (tesseract or an external OCR endpoint) — per document. */
+export class OvisFallbackOcr implements OcrEngine {
+  private downUntil = 0
+
+  constructor(private readonly options: OvisFallbackOptions) {}
+
+  async recognizePdf(pdf: Uint8Array): Promise<PdfOcrResult> {
+    if (Date.now() < this.downUntil) {
+      throw new Error('OvisOCR3 is cooling down after a GPU failure')
+    }
+    if (this.options.minFreeMiB > 0) {
+      const free = await gpuFreeMiB()
+      if (free !== undefined && free < this.options.minFreeMiB) {
+        this.downUntil = Date.now() + this.options.cooldownMs
+        throw new Error(`GPU busy: ${free} MiB free`)
+      }
+    }
+    try {
+      return await this.options.primary.recognizePdf(pdf)
+    } catch (error) {
+      this.downUntil = Date.now() + this.options.cooldownMs
+      throw error
+    }
+  }
+
+  recognize(image: Uint8Array, language: string): Promise<string> {
+    return this.options.fallback.recognize(image, language)
+  }
+
+  async dispose(): Promise<void> {
+    await this.options.primary.dispose()
+    await this.options.fallback.dispose()
+  }
+}
+
+/** Free NVIDIA memory, or undefined when nvidia-smi is unavailable. */
+function gpuFreeMiB(): Promise<number | undefined> {
+  return new Promise(resolve => {
+    execFile('nvidia-smi', ['--query-gpu=memory.total,memory.used', '--format=csv,noheader,nounits'], { timeout: 4000 }, (error, stdout) => {
+      if (error) return resolve(undefined)
+      const [total, used] = String(stdout).trim().split(/\s*,\s*/).map(Number)
+      resolve(Number.isFinite(total) && Number.isFinite(used) ? Math.max(0, total - used) : undefined)
+    })
+  })
 }

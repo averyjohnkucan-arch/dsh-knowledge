@@ -26,6 +26,38 @@ Markdown with `<!-- page: N -->` anchors ──► chunker (page + heading prove
   later documents reuse the warm worker.
 - `none`: pages without a text layer stay empty.
 
+## Throughput (measured here, RTX PRO 5000 Blackwell)
+
+| Path | Cold | Warm |
+|---|---|---|
+| OvisOCR3, 1-page scanned PDF | 34.6 s (33–37 s is model load) | — |
+| OvisOCR3, 10-page scanned PDF | 35.4 s total | **0.93 s for 10 pages ≈ 10.8 pages/s** |
+| tesseract, 1 page at 200 dpi | 0.6–0.9 s | 0.5–0.8 s |
+
+"One page per second" is stale for the warm Ovis path on this hardware; heavy
+layout pages with figures/tables are slower than plain text pages.
+
+## GPU fallback
+
+When `ocrProvider` is `ovis`, a failed document falls back per document:
+
+- Before each PDF, the reader checks free NVIDIA memory with `nvidia-smi`.
+  Below `ovisMinFreeMiB` (default 1024) the document goes straight to the
+  fallback.
+- A worker crash, CUDA OOM or a startup timeout (default
+  `ovisStartupTimeoutSeconds: 180`) marks Ovis unavailable for
+  `ocrFallbackCooldownSeconds` (default 300), then it is retried.
+- `ocrFallback` selects the fallback engine: `tesseract` (CPU, default),
+  `external` (any OpenAI-style/HTTP OCR endpoint), or `none` (fail the doc).
+- A "GPU busy" document takes the CPU path in ~0.6 s per page in the lab; the
+  Ovis warm path is ~10x faster, so the fallback is a stopgap, not a
+  replacement.
+
+**Intel iGPU:** the Ovis pipeline runs on CUDA through vLLM and has no iGPU
+backend. A native iGPU path would need the v1 OpenVINO/PaddleOCR runtime,
+which v2 does not port. The practical iGPU option today is an external OCR
+service on the iGPU host selected as `ocrFallback: external`.
+
 Language codes follow tesseract (`eng`, `deu`, `chi_sim`, …). Multiple
 languages can be combined with `+` (`eng+deu`).
 

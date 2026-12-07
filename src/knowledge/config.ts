@@ -48,6 +48,10 @@ export interface Config {
   ovisModelDir: string
   ovisTimeoutSeconds: number
   ovisDpi: number
+  ovisStartupTimeoutSeconds: number
+  ovisMinFreeMiB: number
+  ocrFallback: 'tesseract' | 'external' | 'none'
+  ocrFallbackCooldownSeconds: number
   authMode: AuthMode
   allowLocalAdmin: boolean
   adConfigPath: string
@@ -93,6 +97,10 @@ export const DEFAULT_CONFIG: Config = {
   ovisModelDir: '',
   ovisTimeoutSeconds: 900,
   ovisDpi: 200,
+  ovisStartupTimeoutSeconds: 180,
+  ovisMinFreeMiB: 1024,
+  ocrFallback: 'tesseract',
+  ocrFallbackCooldownSeconds: 300,
   authMode: 'none',
   allowLocalAdmin: true,
   adConfigPath: '',

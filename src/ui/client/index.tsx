@@ -289,6 +289,8 @@ function KnowledgePanel({ t }: { t: Translate }) {
         ocrProvider: settings.ocrProvider,
         ocrLanguage: settings.ocrLanguage,
         ovisModelDir: settings.ovisModelDir,
+        ocrFallback: settings.ocrFallback,
+        ovisMinFreeMiB: Number(settings.ovisMinFreeMiB),
         sharepoint: settings.sharepoint,
       }
       if (settings.embeddingApiKey && settings.embeddingApiKey !== '••••') payload.embeddingApiKey = settings.embeddingApiKey
@@ -633,6 +635,18 @@ function KnowledgePanel({ t }: { t: Translate }) {
                     <label style={styles.label}>Ovis OCR model directory (empty = auto-detect)
                       <input style={styles.input} value={String(settings.ovisModelDir ?? '')}
                         onChange={event => setSettings({ ...settings, ovisModelDir: event.target.value })} />
+                    </label>
+                    <label style={styles.label}>When the NVIDIA GPU is busy
+                      <select style={styles.input} value={String(settings.ocrFallback ?? 'tesseract')}
+                        onChange={event => setSettings({ ...settings, ocrFallback: event.target.value })}>
+                        <option value="tesseract">fall back to CPU tesseract</option>
+                        <option value="external">fall back to the external OCR endpoint</option>
+                        <option value="none">fail the document</option>
+                      </select>
+                    </label>
+                    <label style={styles.label}>Skip Ovis below free GPU memory (MiB)
+                      <input type="number" style={styles.input} value={Number(settings.ovisMinFreeMiB ?? 1024)}
+                        onChange={event => setSettings({ ...settings, ovisMinFreeMiB: Number(event.target.value) })} />
                     </label>
                   </section>
 

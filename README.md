@@ -74,6 +74,8 @@ before ranking. See [docs/benchmarks.md](docs/benchmarks.md). See [docs/benchmar
 
 ## Limitations (v2.0)
 
+- The Intel iGPU is not an OCR backend (Ovis is CUDA-only; use an external
+  OCR endpoint for iGPU inference).
 - Local ONNX **embeddings** from v1 are not ported; embeddings use an
   OpenAI-compatible endpoint or Ollama. OCR supports tesseract.js, an external
   endpoint, and the tuned OvisOCR3 pipeline.

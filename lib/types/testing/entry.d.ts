@@ -6,7 +6,7 @@
 export { Store, sha256Hex } from '../knowledge/store.js';
 export { chunkMarkdown, splitBlocks, estimateTokens } from '../knowledge/chunk.js';
 export { parseFile, isSupported, mimeFor } from '../knowledge/parse.js';
-export { ExternalOcr, DisabledOcr, TesseractOcr, OvisOcr, discoverOvis } from '../knowledge/ocr.js';
+export { ExternalOcr, DisabledOcr, TesseractOcr, OvisOcr, OvisFallbackOcr, discoverOvis } from '../knowledge/ocr.js';
 export { createEmbedder, normalize, dot } from '../knowledge/embed.js';
 export { Retriever } from '../knowledge/retrieve.js';
 export { Ingestor } from '../knowledge/ingest.js';
