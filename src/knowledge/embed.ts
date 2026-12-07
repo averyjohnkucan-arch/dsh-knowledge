@@ -267,20 +267,6 @@ async function writeLocalEmbeddingReadiness(modelId: string, dimensions: number)
 // That gives a crashed or wedged native ONNX binding a genuinely fresh process
 // on every recovery, while local reranking keeps its own independent child.
 let localWorkerIdleTimeoutMs = 60_000
-
-// Interactive queries take precedence over document batches: document
-// embedding pauses between batches while a query is waiting for its vector.
-let interactiveEmbeds = 0
-
-export function beginInteractiveEmbed(): void { interactiveEmbeds += 1 }
-export function endInteractiveEmbed(): void { interactiveEmbeds = Math.max(0, interactiveEmbeds - 1) }
-
-export async function yieldToInteractiveEmbedding(timeoutMs = 30_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs
-  while (interactiveEmbeds > 0 && Date.now() < deadline) {
-    await new Promise(resolve => setTimeout(resolve, 25))
-  }
-}
 const LOCAL_WORKER_REQUEST_TIMEOUT_MS = 30 * 60_000
 const LOCAL_RELEASE_ACK_TIMEOUT_MS = 3000
 const LOCAL_PROCESS_MAX_PENDING = 16

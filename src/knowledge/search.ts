@@ -1,6 +1,6 @@
 import { clampInt } from './bounds.js'
 import type { RetrievalDocumentFilter } from './chunkdb.js'
-import { beginInteractiveEmbed, DEFAULT_LOCAL_MODEL, embedTexts, endInteractiveEmbed, isLocalModelDownloaded } from './embed.js'
+import { DEFAULT_LOCAL_MODEL, embedTexts, isLocalModelDownloaded } from './embed.js'
 import { throwIfAborted } from './net.js'
 import { maximalMarginalRelevance, rank, reciprocalRankFusion, RRF_K, searchTextOf, type RankedHit } from './retrieval.js'
 import { attachContextWindows, searchHitOf } from './search-context.js'
@@ -361,16 +361,9 @@ export class KnowledgeSearch {
 
   private async embedQuery(config: KnowledgeConfig, query: string, signal?: AbortSignal): Promise<number[] | undefined> {
     try {
-      beginInteractiveEmbed()
-      let vector: number[]
-      try {
-        const [embedded] = await embedTexts(
-          config.embeddingProvider, config.embeddingBaseUrl, config.embeddingModel, config.embeddingApiKey, [query], signal,
-        )
-        vector = embedded
-      } finally {
-        endInteractiveEmbed()
-      }
+      const [vector] = await embedTexts(
+        config.embeddingProvider, config.embeddingBaseUrl, config.embeddingModel, config.embeddingApiKey, [query], signal,
+      )
       throwIfAborted(signal)
       return vector
     } catch (error) {
