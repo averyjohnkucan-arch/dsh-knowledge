@@ -712,8 +712,6 @@ export interface BaseSummary {
   /** Documents with a persisted raw source copy (actually imported & stored). */
   readonly storedDocCount: number
   readonly chunkCount: number
-  /** Non-directory documents whose chunk rows are missing (usually an index rebuild). */
-  readonly chunklessDocumentCount?: number
   readonly charCount: number
   readonly tokenCount: number
   readonly config?: BaseConfig
@@ -732,6 +730,8 @@ export interface BaseStats {
   /** Documents with a persisted raw source copy (actually imported & stored). */
   readonly storedDocCount: number
   readonly chunkCount: number
+  /** Non-directory documents whose chunk rows are missing (usually an index rebuild). */
+  readonly chunklessDocumentCount?: number
   readonly charCount: number
   readonly tokenCount: number
   /** Whether the base's chunks carry embeddings. */

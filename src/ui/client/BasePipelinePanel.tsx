@@ -4,7 +4,7 @@ import type { JSX } from 'react'
 interface PipelineSnapshot {
   scanning: { total: number; done: boolean }
   import: null | { imported: number; skipped: number; doneCount: number; total: number; current: string; done: boolean; cancelled: boolean; startedAt: number; etaSeconds: number | null; errors: Array<{ file: string; error: string }> }
-  embedding: { documents: number; chunks: number; embedded: boolean; dimensions?: number }
+  embedding: { documents: number; chunks: number; embedded: boolean; dimensions?: number; chunkless: number }
   active: Array<{ documentId: string; title: string; stage: string; progress: number }>
 }
 
@@ -82,6 +82,11 @@ export function BasePipelinePanel({ baseId }: { baseId: string }): JSX.Element |
               {item.file}: {item.error}
             </div>
           ))}
+        </div>
+      )}
+      {snapshot.embedding.chunkless > 0 && (
+        <div style={{ marginTop: 10, padding: '8px 10px', borderRadius: 8, background: '#fef3c7', border: '1px solid #f59e0b', color: '#92400e', fontSize: 12 }}>
+          <strong>Index incomplete:</strong> {snapshot.embedding.chunkless} document(s) have no chunks. Run Reindex to rebuild their passages and vectors.
         </div>
       )}
     </div>

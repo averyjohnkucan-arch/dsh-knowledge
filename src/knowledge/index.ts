@@ -2048,7 +2048,13 @@ export class KnowledgeService extends Service {
         })(),
         errors: job.errors.slice(0, 50),
       },
-      embedding: { documents: stats.documentCount, chunks: stats.chunkCount, embedded: stats.embedded, dimensions: stats.embeddingDimensions },
+      embedding: {
+        documents: stats.documentCount,
+        chunks: stats.chunkCount,
+        embedded: stats.embedded,
+        dimensions: stats.embeddingDimensions,
+        chunkless: stats.chunklessDocumentCount ?? 0,
+      },
       active,
     }
   }
