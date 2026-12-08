@@ -471,6 +471,14 @@ export class KnowledgeService extends Service {
   }
 
   /** Route local embeddings through the Intel iGPU when configured. */
+  private igpuEmbedder: IgpuEmbedder | undefined
+
+  embeddingStatus(): { configured: string; modelDir?: string; device?: string; lastDevice?: string } {
+    const config = this.getConfig()
+    if (this.igpuEmbedder === undefined) return { configured: 'cpu' }
+    return { configured: config.localEmbeddingDevice ?? 'auto', ...this.igpuEmbedder.status() }
+  }
+
   private configureIgpuEmbedding(): void {
     const config = this.getConfig()
     if (config.embeddingProvider !== 'local' || config.localEmbeddingDevice === 'cpu' || config.localEmbeddingDevice === undefined) {
@@ -488,8 +496,10 @@ export class KnowledgeService extends Service {
       workerPath: defaultIgpuWorkerPath(),
       device: config.localEmbeddingDevice,
     })
+    this.igpuEmbedder = embedder
     setLocalEmbedOverride(texts => embedder.embed(texts))
     this.ctx.effect(() => () => {
+      this.igpuEmbedder = undefined
       setLocalEmbedOverride(null)
       void embedder.dispose()
     }, 'knowledge: iGPU embed worker')

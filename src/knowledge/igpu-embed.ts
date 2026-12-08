@@ -22,6 +22,7 @@ interface Pending {
 export class IgpuEmbedder {
   private child: ChildProcess | undefined
   private readonly pending = new Map<number, Pending>()
+  private lastDevice: string | undefined
   private sequence = 0
   private buffer = ''
   private disposed = false
@@ -55,7 +56,7 @@ export class IgpuEmbedder {
       const line = this.buffer.slice(0, newline).trim()
       this.buffer = this.buffer.slice(newline + 1)
       if (line === '') continue
-      let message: { id?: number; vectors?: number[][]; error?: string }
+      let message: { id?: number; vectors?: number[][]; error?: string; device?: string }
       try {
         message = JSON.parse(line) as typeof message
       } catch {
@@ -68,7 +69,10 @@ export class IgpuEmbedder {
       clearTimeout(pending.timer)
       this.pending.delete(id)
       if (message.error !== undefined) pending.reject(new Error(message.error))
-      else pending.resolve(message.vectors ?? [])
+      else {
+        if (typeof message.device === 'string') this.lastDevice = message.device
+        pending.resolve(message.vectors ?? [])
+      }
     }
   }
 
@@ -96,6 +100,10 @@ export class IgpuEmbedder {
     if (child.stdin === null) throw new Error('iGPU worker stdin unavailable')
     child.stdin.write(JSON.stringify({ id, texts }) + '\n')
     return response
+  }
+
+  status(): { modelDir: string; device: string | undefined; lastDevice: string | undefined } {
+    return { modelDir: this.options.modelDir, device: this.options.device, lastDevice: this.lastDevice }
   }
 
   async dispose(): Promise<void> {

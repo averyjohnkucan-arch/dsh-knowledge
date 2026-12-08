@@ -305,7 +305,7 @@ function requiredPermission(method: string, segments: string[]): Permission | un
   const first = segments[0] ?? ''
   const isReadOnlyGet = method === 'GET' && [
     'config', 'groups', 'stats', 'indexing-status', 'knowledge-toggle', 'default-base', 'setup-status',
-    'bases', 'documents', 'import-directory', 'reindex', 'local-model-status', 'notifications', 'imports', 'pipeline',
+    'bases', 'documents', 'import-directory', 'reindex', 'local-model-status', 'notifications', 'imports', 'embeddings', 'pipeline',
   ].includes(first)
   if (isReadOnlyGet) return 'read'
   if (method === 'POST' && first === 'search' && segments.length === 1) return 'read'
@@ -415,6 +415,7 @@ async function route(
   }
 
   if (segments[0] === 'setup-status' && method === 'GET') return service.setupStatus()
+  if (segments[0] === 'embeddings' && segments[1] === 'status' && method === 'GET') return service.embeddingStatus()
   // /usage and /usage/timeseries — admin metering. The default permission map
   // already requires `settings`, but keep the guard explicit: this data spans
   // every user and base, and a future read-only route edit must not expose it.
