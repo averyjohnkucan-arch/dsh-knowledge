@@ -187,6 +187,7 @@ export interface Store {
   /** Delete a document's chunks; pass `baseId` to scope the delete to one base. */
   deleteChunks(docId: string, baseId?: string): Promise<void>
   /** Drop every chunk of a base in one operation (used by deleteBase). */
+  checkpoint(): void
   deleteChunksByBase(baseId: string): Promise<void>
   /**
    * Library-wide vector reuse: stored vectors for the given embedding-text
@@ -914,6 +915,10 @@ class DomainStore implements Store {
     return next
   }
 
+  checkpoint(): void {
+    this.chunkDb.checkpoint()
+  }
+
   async close(): Promise<void> {
     await this.documentWriteChain
     await this.globalWriteChain
@@ -1236,6 +1241,8 @@ class MemoryStore implements Store {
   async setAdminPasswordHash(hash: string | undefined): Promise<void> {
     this.adminPasswordHash = hash
   }
+
+  checkpoint(): void {}
 
   async close(): Promise<void> {}
 }

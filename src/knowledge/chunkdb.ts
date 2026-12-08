@@ -1521,7 +1521,18 @@ export class ChunkDatabase implements RetrievalLane {
     }
   }
 
+  /** Fold the WAL into the main database file. Without this a machine reboot
+   *  can leave committed chunk rows stranded in an unreadable WAL. */
+  checkpoint(): void {
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+    } catch (error) {
+      console.warn(`dsh-knowledge: WAL checkpoint failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
   close(): void {
+    this.checkpoint()
     this.db.close()
   }
 }

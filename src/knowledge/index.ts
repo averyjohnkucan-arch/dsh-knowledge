@@ -578,6 +578,9 @@ export class KnowledgeService extends Service {
     // Teardown is registered unconditionally: without a store the plugin still
     // answers status/model calls, so a local model worker it started must not
     // outlive it.
+    const checkpointTimer = setInterval(() => { store?.checkpoint() }, 30_000)
+    checkpointTimer.unref()
+    this.ctx.effect(() => () => clearInterval(checkpointTimer), 'knowledge: checkpoint timer')
     this.ctx.effect(() => async () => {
       this.shutdown.abort()
       await Promise.allSettled(this.urlTasks.values())
