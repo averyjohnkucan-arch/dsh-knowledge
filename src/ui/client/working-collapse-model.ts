@@ -57,13 +57,11 @@ const WORKING_LABELS: ReadonlySet<string> = new Set([
   '正在准备调用',
   '工作',
   '深度求索中',
-  '已完成',
 ])
 
 /** Progress labels that carry a duration suffix. */
 const WORKING_PREFIXES: readonly string[] = [
   'deep diving for ',
-  '已完成，用时 ',
   '深度求索中，用时 ',
 ]
 

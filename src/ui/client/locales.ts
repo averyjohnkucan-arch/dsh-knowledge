@@ -1154,7 +1154,7 @@ export const en: Record<KnowledgeKey, string> = {
   injectUsagePrompt: 'Available knowledge-base prompt',
   injectUsagePromptHint: 'Lists base names on each request; turning it off keeps tools and auto-retrieval available',
   collapseWorking: 'Collapse working details',
-  collapseWorkingHint: 'Collapse context injections, thinking and tool calls into one non-expandable Working row (default).',
+  collapseWorkingHint: 'Collapse context injections, thinking and tool calls into one non-expandable Working row when enabled.',
   showWorkingDetails: 'Show working details',
   hideWorkingDetails: 'Hide working details',
   autoRetrieveHint: 'When on, the model automatically uses knowledge-base content for factual questions without an explicit "knowledge base" mention; when off, only on-demand calls (knowledge_search tool + explicit requests)',

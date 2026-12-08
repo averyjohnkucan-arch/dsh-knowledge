@@ -8,8 +8,9 @@ import {
 } from '../src/ui/client/working-collapse-model.js'
 
 describe('shouldCollapseWorking', () => {
-  it('collapses by default when neither the setting nor an override is present', () => {
-    expect(shouldCollapseWorking(undefined, undefined)).toBe(true)
+  it('collapses only when the setting is explicitly enabled', () => {
+    expect(shouldCollapseWorking(undefined, undefined)).toBe(false)
+    expect(shouldCollapseWorking(false, undefined)).toBe(false)
     expect(shouldCollapseWorking(true, undefined)).toBe(true)
     expect(shouldCollapseWorking(true, false)).toBe(true)
   })
@@ -38,8 +39,6 @@ describe('isWorkingMetadataLabel', () => {
       'Preparing tool call',
       'Working',
       'Deep diving',
-      'Completed',
-      'Completed in 4s',
       'Deep diving for 12s ···',
     ]) {
       expect(isWorkingMetadataLabel(label), label).toBe(true)
@@ -48,14 +47,15 @@ describe('isWorkingMetadataLabel', () => {
 
   it('normalizes whitespace and case for disclosure headers', () => {
     expect(isWorkingMetadataLabel('  context   INJECTION  ')).toBe(true)
-    expect(isWorkingMetadataLabel('COMPLETED IN 1m 2s')).toBe(true)
+    expect(isWorkingMetadataLabel('COMPLETED IN 1m 2s')).toBe(false)
+    expect(isWorkingMetadataLabel('Completed in 4s')).toBe(false)
   })
 
   it('recognizes the Chinese labels shipped by the installed DSH client', () => {
     expect(isWorkingMetadataLabel('上下文注入')).toBe(true)
     expect(isWorkingMetadataLabel('思考')).toBe(true)
     expect(isWorkingMetadataLabel('正在准备调用')).toBe(true)
-    expect(isWorkingMetadataLabel('已完成，用时 3秒')).toBe(true)
+    expect(isWorkingMetadataLabel('已完成，用时 3秒')).toBe(false)
   })
 
   it('does not classify ordinary answer text or empty headers', () => {
@@ -78,7 +78,7 @@ describe('settings copy', () => {
   it('uses the exact labels the feature was specified with', () => {
     expect(en.collapseWorking).toBe('Collapse working details')
     expect(en.collapseWorkingHint).toBe(
-      'Collapse context injections, thinking and tool calls into one non-expandable Working row (default).',
+      'Collapse context injections, thinking and tool calls into one non-expandable Working row when enabled.',
     )
     expect(en.showWorkingDetails).toBe('Show working details')
   })
