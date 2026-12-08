@@ -289,7 +289,7 @@ function requiredPermission(method: string, segments: string[]): Permission | un
   const first = segments[0] ?? ''
   const isReadOnlyGet = method === 'GET' && [
     'config', 'groups', 'stats', 'indexing-status', 'knowledge-toggle', 'default-base', 'setup-status',
-    'bases', 'documents', 'import-directory', 'reindex', 'local-model-status', 'notifications',
+    'bases', 'documents', 'import-directory', 'reindex', 'local-model-status', 'notifications', 'imports',
   ].includes(first)
   if (isReadOnlyGet) return 'read'
   if (method === 'POST' && first === 'search' && segments.length === 1) return 'read'
@@ -408,6 +408,11 @@ async function route(
       return service.usageTimeseries(days)
     }
     return undefined
+  }
+
+  // /imports — progress of background imports/reindexes (queue position + ETA input).
+  if (segments[0] === 'imports' && segments.length === 1 && method === 'GET') {
+    return service.importJobs()
   }
 
   // /notifications — in-app notices for the signed-in user's own long jobs.

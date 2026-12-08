@@ -1910,6 +1910,22 @@ export class KnowledgeService extends Service {
     return { jobId, total: files.length }
   }
 
+  /** Active and recently finished background imports/reindexes, for progress UI. */
+  importJobs(): Array<{ jobId: string; baseId: string; kind: string; imported: number; skipped: number; total: number; current: string; errors: number; done: boolean; cancelled: boolean }> {
+    return [...this.jobs.entries()].map(([jobId, job]) => ({
+      jobId,
+      baseId: job.baseId,
+      kind: job.kind,
+      imported: job.imported,
+      skipped: job.skipped,
+      total: job.total,
+      current: job.current,
+      errors: job.errors.length,
+      done: job.done,
+      cancelled: job.cancelled,
+    }))
+  }
+
   /** Progress snapshot of an active (or just-finished) directory import. */
   directoryImportStatus(jobId: string): BackgroundJob | undefined {
     return this.jobs.get(jobId)
