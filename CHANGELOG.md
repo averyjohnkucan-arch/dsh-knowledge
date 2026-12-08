@@ -1,3 +1,10 @@
+## 0.9.8
+
+- NPU support: bundled Intel NPU userspace packages (`scripts/npu-driver/debs`, 1.39.1) and `install.sh`; `scripts/setup-local-embeddings.sh` prepares the OpenVINO runtime and model.
+- `localEmbeddingDevice` accepts `auto`, `npu`, `igpu`, `cpu`; `auto` sends single-text queries to the NPU, document batches to the Intel iGPU, and falls back to CPU. The discrete GPU is rejected in every mode.
+- Atomic document+chunk commits, guarded startup recovery, and a visible `chunklessDocumentCount` / pipeline warning.
+- Admin per-user enable/disable and storage ceilings; exhaustive `docs/FEATURES.md` and `docs/USAGE.md`; local embedding guide.
+
 ## 0.9.7
 - Perf: bases above 400k chunks use a 1-bit coarse vector cache (Hamming candidates + exact rescan), keeping 50k-document libraries memory-bounded.
 - Memory: vector cache stores ids and vectors only; document cache capped at 1,000 entries.
