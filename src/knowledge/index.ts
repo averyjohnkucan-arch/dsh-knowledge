@@ -4926,10 +4926,24 @@ export class KnowledgeService extends Service {
         // persisted state — hash reuse re-embeds only the missing batches.
         // Bound the isolated local process's forward-pass memory as well as
         // honoring smaller user-configured batches.
+        //
+        // Local inference pads every text in a batch to the longest one, so a
+        // batch that mixes long and short chunks spends most of its forward
+        // pass on padding. Ordering the pending chunks by estimated token
+        // length (within this document) groups similar sizes and cuts that
+        // waste; vectors are mapped back through the original chunk index, so
+        // chunk order, reuse keys and stored values are unchanged.
+        const order = need.map((_, position) => position)
+        if (config.embeddingProvider === 'local') {
+          const lengths = needTexts.map(text => estimateTokens(text))
+          order.sort((left, right) => lengths[left]! - lengths[right]!)
+        }
+        const embeddingIndexes = order.map(position => need[position]!)
+        const embeddingTexts = order.map(position => needTexts[position]!)
         let batchSize = embeddingBatchSize(config.embeddingProvider, config.embeddingBatchSize)
-        for (let i = 0; i < need.length;) {
-          const batch = need.slice(i, i + batchSize)
-          const batchTexts = needTexts.slice(i, i + batchSize)
+        for (let i = 0; i < embeddingIndexes.length;) {
+          const batch = embeddingIndexes.slice(i, i + batchSize)
+          const batchTexts = embeddingTexts.slice(i, i + batchSize)
           // Cherry's job retry policy (3 attempts, exponential backoff): a
           // transient provider/network failure retries the batch before the
           // import degrades to lexical-only.
