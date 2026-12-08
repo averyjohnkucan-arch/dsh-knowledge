@@ -5,7 +5,7 @@
  * where a page has a text layer.
  * @module dsh-knowledge/knowledge/ovis
  */
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -218,10 +218,35 @@ class OvisWorker {
 
 let worker: OvisWorker | undefined
 
+/** The OCR worker needs the discrete GPU; leave room for interactive models. */
+const OCR_MIN_FREE_GPU_MIB = 4096
+
+function gpuFreeMiB(): Promise<number | undefined> {
+  return new Promise(resolve => {
+    execFile(
+      'nvidia-smi',
+      ['--query-gpu=memory.total,memory.used', '--format=csv,noheader,nounits'],
+      { timeout: 5000 },
+      (error, stdout) => {
+        if (error !== null) {
+          resolve(undefined)
+          return
+        }
+        const [total, used] = stdout.trim().split('\n')[0]?.split(',').map(Number) ?? []
+        resolve(total !== undefined && used !== undefined && Number.isFinite(total) && Number.isFinite(used) ? total - used : undefined)
+      },
+    )
+  })
+}
+
 export async function ovisOcrPdfText(bytes: Uint8Array): Promise<string> {
   const install = findOvisInstall()
   if (install === undefined) {
     throw ocrError('ocr_unavailable', 'OvisOCR3 is not installed for this Harness')
+  }
+  const free = await gpuFreeMiB()
+  if (free !== undefined && free < OCR_MIN_FREE_GPU_MIB) {
+    throw ocrError('ocr_gpu_busy', `OCR pauses while the GPU serves interactive models (${free} MiB free, ${OCR_MIN_FREE_GPU_MIB} MiB required)`)
   }
   worker ??= new OvisWorker(install)
   try {

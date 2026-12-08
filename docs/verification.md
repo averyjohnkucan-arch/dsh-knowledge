@@ -27,3 +27,13 @@ was observed; unrun checks are listed separately rather than assumed.
 - Managed OvisOCR3 installation end to end. The installer is unit-tested and the
   legacy install is detected, but a fresh 1.7 GB download was not exercised.
 - Windows and macOS.
+
+## OCR yields the GPU
+
+`ovisOcrPdfText` reads `nvidia-smi` before starting the worker. If less than
+4096 MiB is free, it throws `ocr_gpu_busy` with the measured free memory instead
+of competing with an interactive model for the discrete GPU. The document stays
+unprocessed and can be rescanned when the model is unloaded. No iGPU or CPU
+fallback exists for OvisOCR3, so this is a pause, not a downgrade. The guard was
+added on 2026-12-08 while a 22 GB model server held the GPU; it has not yet been
+exercised with a scanned PDF under that condition.
