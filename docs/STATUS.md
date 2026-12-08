@@ -23,6 +23,9 @@
 - **Security**: reader-supplied base config can no longer set provider/model
   URLs; ownership takeover via PATCH rejected; constant-time credentials,
   auth throttling, 2 MiB control bodies, loopback-only first-run setup.
+  An administrator can still explicitly mark another user's private base as
+  shared, which makes it a catalog entry readable by every reader — a
+  deliberate, audited admin action rather than an implicit access path.
 - **Admin/UI**: usage dashboard (table, pie, bars, sparkline, notifications),
   pipeline progress bars with ETA, notifications store, setup banner.
 - **Reliability**: delete cancels in-flight jobs before locking; startup
