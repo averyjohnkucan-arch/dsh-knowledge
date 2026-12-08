@@ -495,6 +495,15 @@ export class KnowledgeService extends Service {
   }
 
   /**
+   * Automatic chunk repair is bounded: a very large damaged set means the
+   * operator should run a deliberate reindex rather than compete with an
+   * import at startup. A zero or negative limit disables the ceiling.
+   */
+  static shouldAutoRepairChunkless(count: number, limit: number): boolean {
+    return limit <= 0 || count <= limit
+  }
+
+  /**
    * Recover documents whose chunks/vectors were lost to an interrupted write
    * (for example a hard reboot during an import). Their source text still lives
    * in the domain store, so a reindex rebuilds chunks + embeddings without
@@ -513,7 +522,7 @@ export class KnowledgeService extends Service {
         if (docs.length > 0) damaged.add(base.id)
       }
       const limit = this.getConfig().autoRepairMaxDocuments ?? 2000
-      if (limit > 0 && damagedCount > limit) {
+      if (!KnowledgeService.shouldAutoRepairChunkless(damagedCount, limit)) {
         this.ctx.logger.warn(`knowledge: ${damagedCount} chunkless documents exceed autoRepairMaxDocuments=${limit}; skipping automatic reindex (run a manual reindex when convenient)`)
         return
       }
