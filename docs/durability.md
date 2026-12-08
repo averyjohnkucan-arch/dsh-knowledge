@@ -50,6 +50,13 @@ cause.
 
 ## Checking a live index
 
+`node scripts/verify-index.mjs [database] [baseId]` reads the SQLite file directly
+and reports documents, chunks, chunks without vectors and documents without
+chunks. It exits non-zero while any gap remains, so it can gate a release.
+During the 2026-12-08 rebuild it reported 5,695 documents, 35,432 chunks, zero
+chunks without vectors, and 5,120 documents still awaiting rebuild.
+
+
 ```
 curl -s -b <cookies> http://127.0.0.1:3095/knowledge/bases/<id>/stats
 ```
