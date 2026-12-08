@@ -83,6 +83,7 @@ export const baseConfigSchema = z.object({
   autoRetrieveWeight: z.number().int().gte(0).lte(5).optional(),
   /** Re-run interrupted imports (re-embedding the missing batches) on startup; off = mark them failed instead (Cherry's posture). */
   resumeInterruptedOnStartup: z.boolean().optional(),
+  autoRepairMaxDocuments: z.number().int().min(0).optional(),
   /** Proactive auto-retrieval on every user message. */
   autoRetrieve: z.boolean().optional(),
   autoRetrieveMode: z.enum(['first', 'every', 'manual']).optional(),
@@ -227,6 +228,7 @@ export const configOverridesSchema = z.object({
   imageCaptionBaseUrl: z.string().optional(),
   imageCaptionApiKey: z.string().optional(),
   resumeInterruptedOnStartup: z.boolean().optional(),
+  autoRepairMaxDocuments: z.number().int().min(0).optional(),
   autoRetrieve: z.boolean().optional(),
   autoRetrieveMode: z.enum(['first', 'every', 'manual']).optional(),
   acknowledgeFirst: z.boolean().optional(),
@@ -292,6 +294,7 @@ export interface ConfigOverrides {
   imageCaptionBaseUrl?: string
   imageCaptionApiKey?: string
   resumeInterruptedOnStartup?: boolean
+  autoRepairMaxDocuments?: number
   autoRetrieve?: boolean
   autoRetrieveMode?: 'first' | 'every' | 'manual'
   acknowledgeFirst?: boolean

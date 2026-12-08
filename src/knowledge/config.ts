@@ -97,6 +97,7 @@ export interface Config {
    * posture: a deliberate app quit must not re-spend the embedding API.
    */
   resumeInterruptedOnStartup: boolean
+  autoRepairMaxDocuments?: number
   /**
    * Proactive auto-retrieval: on every user message, cheaply search the
    * enabled bases and inject clearly relevant chunks as model-visible
@@ -213,6 +214,7 @@ export const Config: Schema<Config> = Schema.object({
   imageCaptionBaseUrl: Schema.string().default(''),
   imageCaptionApiKey: Schema.string().default(''),
   resumeInterruptedOnStartup: Schema.boolean().default(true),
+  autoRepairMaxDocuments: Schema.number().default(2000),
   autoRetrieve: Schema.boolean().default(true),
   autoRetrieveMode: Schema.union(['first', 'every', 'manual']).default('every'),
   acknowledgeFirst: Schema.boolean().default(true),
@@ -294,6 +296,7 @@ export function resolveConfig(config: Config, overrides: ConfigOverrides): Knowl
     imageCaptionBaseUrl: overrides.imageCaptionBaseUrl ?? config.imageCaptionBaseUrl,
     imageCaptionApiKey: overrides.imageCaptionApiKey ?? config.imageCaptionApiKey,
     resumeInterruptedOnStartup: overrides.resumeInterruptedOnStartup ?? config.resumeInterruptedOnStartup,
+    autoRepairMaxDocuments: overrides.autoRepairMaxDocuments ?? config.autoRepairMaxDocuments ?? 2000,
     autoRetrieve: overrides.autoRetrieve ?? config.autoRetrieve,
     autoRetrieveMode: overrides.autoRetrieveMode ?? config.autoRetrieveMode,
     acknowledgeFirst: overrides.acknowledgeFirst ?? config.acknowledgeFirst ?? true,
@@ -367,6 +370,7 @@ export function resolveConfigFor(config: Config, overrides: ConfigOverrides, bas
     imageCaptionBaseUrl: baseConfig.imageCaptionBaseUrl ?? resolved.imageCaptionBaseUrl,
     imageCaptionApiKey: baseConfig.imageCaptionApiKey ?? resolved.imageCaptionApiKey,
     resumeInterruptedOnStartup: baseConfig.resumeInterruptedOnStartup ?? resolved.resumeInterruptedOnStartup,
+    autoRepairMaxDocuments: baseConfig.autoRepairMaxDocuments ?? resolved.autoRepairMaxDocuments,
     autoRetrieve: baseConfig.autoRetrieve ?? resolved.autoRetrieve,
     autoRetrieveMode: baseConfig.autoRetrieveMode ?? resolved.autoRetrieveMode,
     acknowledgeFirst: baseConfig.acknowledgeFirst ?? resolved.acknowledgeFirst ?? true,

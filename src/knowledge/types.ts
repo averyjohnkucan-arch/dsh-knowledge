@@ -203,6 +203,7 @@ export interface BaseConfig {
   readonly autoRetrieveWeight?: number
   /** Whether interrupted imports in this base resume when the service starts. */
   readonly resumeInterruptedOnStartup?: boolean
+  readonly autoRepairMaxDocuments?: number
   /**
    * Whether every authenticated reader may search this base. Shared bases
    * bypass the per-document SMB ACL probe (the base is treated as read-only
@@ -521,6 +522,7 @@ export interface KnowledgeConfig {
   readonly imageCaptionApiKey: string
   /** Re-run interrupted imports on startup (off = mark them failed, Cherry's posture). */
   readonly resumeInterruptedOnStartup: boolean
+  readonly autoRepairMaxDocuments: number
   /** Proactive auto-retrieval on every user message. */
   readonly autoRetrieve: boolean
   readonly autoRetrieveMode?: 'first' | 'every' | 'manual'

@@ -506,9 +506,16 @@ export class KnowledgeService extends Service {
       if (this.getConfig().resumeInterruptedOnStartup === false) return
       const store = this.requireStore()
       const damaged = new Set<string>()
+      let damagedCount = 0
       for (const base of store.listBases()) {
         const docs = store.listDocuments(base.id).filter(doc => doc.sourceType !== 'directory' && doc.chunkCount === 0)
+        damagedCount += docs.length
         if (docs.length > 0) damaged.add(base.id)
+      }
+      const limit = this.getConfig().autoRepairMaxDocuments ?? 2000
+      if (limit > 0 && damagedCount > limit) {
+        this.ctx.logger.warn(`knowledge: ${damagedCount} chunkless documents exceed autoRepairMaxDocuments=${limit}; skipping automatic reindex (run a manual reindex when convenient)`)
+        return
       }
       for (const baseId of damaged) {
         this.ctx.logger.info(`knowledge: rebuilding chunks for damaged base ${baseId}`)

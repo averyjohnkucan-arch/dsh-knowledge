@@ -62,6 +62,7 @@ describe('resolveConfig', () => {
       injectUsagePrompt: true,
       autoRetrieveCitation: true,
       acknowledgeFirst: true,
+      autoRepairMaxDocuments: 2000,
       localEmbeddingDevice: 'cpu',
       ovModelDir: '',
       ovPython: '',
