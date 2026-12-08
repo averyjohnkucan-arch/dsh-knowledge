@@ -797,13 +797,32 @@ class DomainStore implements Store {
   }
 
   async reconcileOrphanChunks(): Promise<number> {
+    const documents = this.chunkDb.listDocumentRows()
     const known = new Set<string>()
-    for (const doc of this.chunkDb.listDocumentRows()) {
+    for (const doc of documents) {
       if (this.getBase(doc.baseId) !== undefined) known.add(doc.id)
     }
-    let removed = 0
+    const orphaned: string[] = []
     for (const docId of this.chunkDb.docIdsWithChunks()) {
-      if (known.has(docId)) continue
+      if (!known.has(docId)) orphaned.push(docId)
+    }
+    // Startup cleanup must never be the largest deleter in the database. If the
+    // document or base metadata did not load (for example a transient read
+    // failure), every chunk looks orphaned; deleting them would turn a metadata
+    // hiccup into a full index loss. Require documents to exist, and cap one
+    // cleanup pass at max(50, 10% of documents); anything larger is reported for
+    // an explicit operator decision instead.
+    if (documents.length === 0 && orphaned.length > 0) {
+      console.warn(`dsh-knowledge: refusing to remove ${orphaned.length} chunk set(s): document metadata is empty`)
+      return 0
+    }
+    const cap = Math.max(50, Math.floor(documents.length * 0.1))
+    if (orphaned.length > cap) {
+      console.warn(`dsh-knowledge: refusing to remove ${orphaned.length} orphaned chunk set(s) in one pass (limit ${cap}); run an explicit cleanup`)
+      return 0
+    }
+    let removed = 0
+    for (const docId of orphaned) {
       // deleteChunks batches the sweep, fires the FTS tombstones, and drops the
       // doc from the vector cache — the same path a normal delete takes.
       await this.chunkDb.deleteChunks(docId)

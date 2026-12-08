@@ -313,6 +313,17 @@ describe('document metadata in SQLite', () => {
     }
   })
 
+  it('refuses to delete chunks when document metadata did not load', async () => {
+    const path = await storagePath()
+    const { domain } = fakeDomain()
+    const store = await mount(path, domain)
+    stores.push(store)
+    await store.putChunks([{ id: 'c-ghost', docId: 'ghost', baseId: 'b1', index: 0, text: 'ghost' }])
+
+    expect(await store.reconcileOrphanChunks()).toBe(0)
+    expect(store.chunkStats(['b1']).count).toBe(1)
+  })
+
   it('reports documents whose chunk rows are missing, ignoring directory containers', async () => {
     const path = await storagePath()
     const { domain } = fakeDomain()
