@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.3
+
+- Security: reader-supplied base config can no longer set embedding/rerank/MinerU URLs or model paths (SSRF and local-path abuse).
+- Security: admins can no longer take ownership of a private base through `PATCH /bases/:id`.
+- Security: constant-time credential comparison, auth throttling, control-body size cap, loopback-only first-run admin setup.
+- Tests: 843 passing (3 known environment failures).
+
 ## 0.9.2
 
 - Fix: admin-created bases are shared catalog entries, not private to the admin (readers still get private bases).
