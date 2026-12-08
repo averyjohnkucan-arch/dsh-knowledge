@@ -48,7 +48,7 @@ Start DSH `0.2.2-rc.5` with Node.js 24.9.0 or newer and choose a profile. Merge 
 ```yaml
 allowBuilds:
   esbuild: true
-  onnxruntime-node: true
+  onnxruntime-node: false
   protobufjs: true
   sharp: true
   tesseract.js: false

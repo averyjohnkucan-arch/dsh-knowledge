@@ -50,7 +50,7 @@
 ```yaml
 allowBuilds:
   esbuild: true
-  onnxruntime-node: true
+  onnxruntime-node: false
   protobufjs: true
   sharp: true
   tesseract.js: false
