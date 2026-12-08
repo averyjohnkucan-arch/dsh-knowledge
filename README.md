@@ -51,9 +51,8 @@
 allowBuilds:
   esbuild: true
   onnxruntime-node: false
-  protobufjs: true
+  protobufjs: false
   sharp: true
-  tesseract.js: false
 ```
 
 安装 npm 稳定版，或指定当前 beta 版本（示例 0.9.1；以 npm 或本地 tgz 实际发布的版本为准）。把 `<profile>` 换成实际名称，选择一条命令即可。

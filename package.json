@@ -122,7 +122,6 @@
     "pdfjs-dist": "^4.10.38",
     "ppu-ocv": "^4.0.0",
     "ppu-paddle-ocr": "^6.4.0",
-    "tesseract.js": "^7.0.0",
     "turndown": "^7.2.4",
     "undici": "^7.30.1",
     "word-extractor": "^1.0.4"
@@ -149,6 +148,7 @@
     "esbuild": "^0.28.2",
     "typescript": "^5.9.0",
     "vitest": "^4.1.8",
-    "zod": "link:../dsh/packages/storage/storage-domain/node_modules/zod"
+    "zod": "link:../dsh/packages/storage/storage-domain/node_modules/zod",
+    "tesseract.js": "^7.0.0"
   }
 }
