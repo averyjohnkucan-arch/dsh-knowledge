@@ -38,8 +38,12 @@
    articles rather than in the scripted run.
 3. **Page-level OCR/PDF progress** is document-level only; true page counters
    need a streaming page protocol in the Ovis worker.
-4. **Real AD DC and live Microsoft tenant** are not available; Samba backend and
-   Graph ingestion are covered by mock/fixture tests only.
+4. **Real AD DC revalidated on this build**: a Samba AD DC was started and the
+   Kerberos/SMB path exercised end-to-end on 0.9.1 — alice (KB-Readers) listed
+   and searched her SMB-permitted base while the HR base was hidden and its
+   documents denied (`hidden: 1`); bob (KB-Admins) could search it. A live
+   Microsoft tenant for SharePoint/OneDrive remains unavailable (Graph is
+   fixture-tested).
 5. **Chunkless legacy docs**: a startup reindex was cancelled to prioritise the
    import; those documents need one reindex pass before final accept.
 6. **Session UI automation**: creating a session through DOM clicks is not
