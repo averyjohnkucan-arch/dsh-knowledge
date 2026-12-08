@@ -3573,28 +3573,39 @@ export class KnowledgeService extends Service {
     const all = store.listDocuments(baseId)
     const selected = damagedOnly ? all.filter(document => document.sourceType !== 'directory' && document.chunkCount === 0) : all
     const roots = damagedOnly ? selected.map(document => document.id) : this.outermostSelectedIds(selected.map(document => document.id))
-    for (const id of roots) {
-      if (job.cancelled) break
-      const doc = store.getDocument(id)
-      if (doc === undefined) continue
-      job.current = doc.title
-      // Manually-created folders have no live source identity. They remain
-      // organizational containers, not background-sync roots.
-      if (doc.sourceType === 'directory' && doc.sourcePath === undefined) {
-        job.skipped += 1
-        continue
-      }
-      if (this.indexing.has(doc.id)) {
-        job.skipped += 1
-        continue
-      }
-      try {
-        await this.reindexDocument(doc.id)
-        job.imported += 1
-      } catch (error) {
-        job.errors.push({ file: doc.title, error: error instanceof Error ? error.message : String(error) })
+    // Reindexing is I/O-and-parse bound more than embed bound on repaired
+    // files; overlap independent roots the same way directory import does.
+    const concurrency = Math.max(1, Math.min(8, this.getConfig().importConcurrency ?? 2))
+    let cursor = 0
+    const worker = async (): Promise<void> => {
+      for (;;) {
+        if (job.cancelled) return
+        const index = cursor
+        cursor += 1
+        const id = roots[index]
+        if (id === undefined) return
+        const doc = store.getDocument(id)
+        if (doc === undefined) continue
+        job.current = doc.title
+        // Manually-created folders have no live source identity. They remain
+        // organizational containers, not background-sync roots.
+        if (doc.sourceType === 'directory' && doc.sourcePath === undefined) {
+          job.skipped += 1
+          continue
+        }
+        if (this.indexing.has(doc.id)) {
+          job.skipped += 1
+          continue
+        }
+        try {
+          await this.reindexDocument(doc.id)
+          job.imported += 1
+        } catch (error) {
+          job.errors.push({ file: doc.title, error: error instanceof Error ? error.message : String(error) })
+        }
       }
     }
+    await Promise.all(Array.from({ length: Math.min(concurrency, roots.length) }, () => worker()))
     job.done = true
     job.current = ''
     try {
