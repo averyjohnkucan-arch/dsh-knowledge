@@ -516,14 +516,20 @@ export class KnowledgeService extends Service {
       const store = this.requireStore()
       const damaged = new Set<string>()
       let damagedCount = 0
+      let affectedDocuments = 0
       for (const base of store.listBases()) {
-        const docs = store.listDocuments(base.id).filter(doc => doc.sourceType !== 'directory' && doc.chunkCount === 0)
+        const all = store.listDocuments(base.id)
+        const docs = all.filter(doc => doc.sourceType !== 'directory' && doc.chunkCount === 0)
+        if (docs.length === 0) continue
         damagedCount += docs.length
-        if (docs.length > 0) damaged.add(base.id)
+        // Repair runs a whole-base reindex, so the ceiling must consider the
+        // base size, not just the number of damaged documents.
+        affectedDocuments += all.length
+        damaged.add(base.id)
       }
       const limit = this.getConfig().autoRepairMaxDocuments ?? 2000
-      if (!KnowledgeService.shouldAutoRepairChunkless(damagedCount, limit)) {
-        this.ctx.logger.warn(`knowledge: ${damagedCount} chunkless documents exceed autoRepairMaxDocuments=${limit}; skipping automatic reindex (run a manual reindex when convenient)`)
+      if (!KnowledgeService.shouldAutoRepairChunkless(Math.max(damagedCount, affectedDocuments), limit)) {
+        this.ctx.logger.warn(`knowledge: automatic repair would reindex ${affectedDocuments} document(s) (${damagedCount} damaged) exceeding autoRepairMaxDocuments=${limit}; skipping (run a manual reindex when convenient)`)
         return
       }
       for (const baseId of damaged) {
