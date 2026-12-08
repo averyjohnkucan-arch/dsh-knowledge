@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.2
+
+- Fix: admin-created bases are shared catalog entries, not private to the admin (readers still get private bases).
+- Build: `tesseract.js` is dev-only; installs no longer require its build script.
+- Docs: minimal `allowBuilds` (onnxruntime-node/protobufjs false) installs without interactive approval; real Samba AD validation recorded.
+- Tests: 839 passing (3 known environment failures).
+
 ## 0.9.1
 
 - **Linear document storage**: document metadata moved from the DSH domain JSON unit (whole-file rewrite per document) into SQLite (`knowledge-chunks.sqlite`), with a one-time migration. 5,000 documents now write in ~350 ms instead of growing quadratically; `knowledge.json` drops to config only (~1 KB). Recovery, staged generations and delete-by-base preserved.

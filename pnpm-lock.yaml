@@ -41,9 +41,6 @@ importers:
       ppu-paddle-ocr:
         specifier: ^6.4.0
         version: 6.4.0(onnxruntime-node@1.30.0)
-      tesseract.js:
-        specifier: ^7.0.0
-        version: 7.0.0
       turndown:
         specifier: ^7.2.4
         version: 7.2.4
@@ -93,6 +90,9 @@ importers:
       esbuild:
         specifier: ^0.28.2
         version: 0.28.2
+      tesseract.js:
+        specifier: ^7.0.0
+        version: 7.0.0
       typescript:
         specifier: ^5.9.0
         version: 5.9.3
