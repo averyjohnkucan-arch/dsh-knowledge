@@ -38,6 +38,7 @@ const STYLE_ID = 'dsh-knowledge-working-styles'
 const ROW_ATTR = 'data-kb-working-row'
 const GROUP_ATTR = 'data-kb-working-group'
 const HIDDEN_ATTR = 'data-kb-working-hidden'
+const START_ATTR = 'data-kb-working-start'
 
 /** Metadata rows the Chat client renders as top-level conversation nodes. */
 const CANDIDATE_SELECTOR = [
@@ -67,6 +68,21 @@ const OBSERVED_ATTRIBUTES = [
 
 const WORKING_CSS = `
 [${HIDDEN_ATTR}] { display: none !important; }
+[${START_ATTR}] {
+  display: flex !important;
+  align-items: center;
+  min-height: 20px;
+  margin: 2px 0;
+  color: var(--dsw-alias-label-tertiary, #8a8a8a);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 20px;
+  user-select: none;
+  pointer-events: none;
+}
+[${START_ATTR}] > * { display: none !important; }
+[${START_ATTR}]::before { content: 'Working'; display: block; }
 [${ROW_ATTR}] {
   display: flex;
   align-items: center;
@@ -255,6 +271,7 @@ function collectCandidates(flow: Element): Candidate[] {
  */
 export function installWorkingCollapse(ctx: Context, translate?: Translate): void {
   const markedHidden = new Set<HTMLElement>()
+  const markedStart = new Set<HTMLElement>()
   const flowIds = new WeakMap<Element, string>()
   const threadMemory = new Map<string, boolean>()
   let nextFlowId = 1
@@ -335,64 +352,51 @@ export function installWorkingCollapse(ctx: Context, translate?: Translate): voi
   const reconcile = (): void => {
     if (disposed) return
     const desiredHidden = new Set<HTMLElement>()
-    const liveRows = new Set<HTMLElement>()
+    const desiredStart = new Set<HTMLElement>()
     for (const flow of document.querySelectorAll('[data-chat-flow]')) {
       const id = flowIdOf(flow)
       const sessionId = sessionIdOf(flow)
       const enabled = shouldCollapseWorking(globalEnabled, readThreadShow(sessionId))
-      const container = rowsContainerOf(flow)
-      const existing = new Map<string, HTMLElement>()
-      for (const child of [...container.children]) {
-        if (!child.hasAttribute(ROW_ATTR)) continue
-        const group = child.getAttribute(GROUP_ATTR)
-        if (group === null || !isElement(child)) {
-          child.remove()
-          continue
-        }
-        existing.set(group, child)
-      }
-      if (!enabled) {
-        for (const row of existing.values()) row.remove()
-        continue
-      }
+      if (!enabled) continue
       const groups = new Map<string, HTMLElement[]>()
       for (const candidate of collectCandidates(flow)) {
         const list = groups.get(candidate.group)
         if (list === undefined) groups.set(candidate.group, [candidate.element])
         else list.push(candidate.element)
       }
-      for (const [group, rows] of groups) {
+      for (const rows of groups.values()) {
         // A turn whose process is already folded by DSH has no visible working
         // row to replace; leave it alone until it is revealed.
         if (!rows.some(isVisible)) continue
         const firstVisible = rows.find(isVisible)
         if (firstVisible === undefined) continue
-        // The collapsed row replaces the *start* of the working block, so it
-        // lands above the answer rather than after the reasoning block inside
-        // the answer step.
-        const anchor = flowChildOf(container, firstVisible)
-        // If the row shape is not one we can safely replace, hide nothing: an
-        // unmatched DOM must never leave working content invisible.
-        if (anchor === undefined || !anchor.isConnected || !container.isConnected) continue
         for (const row of rows) {
-          row.setAttribute(HIDDEN_ATTR, '')
-          desiredHidden.add(row)
+          if (row === firstVisible) {
+            // Turn the first working row itself into the inert label. DOM the
+            // client owns is never replaced, so a re-render cannot make the
+            // label flicker in and out.
+            row.removeAttribute(HIDDEN_ATTR)
+            row.setAttribute(START_ATTR, '')
+            desiredStart.add(row)
+          } else {
+            row.removeAttribute(START_ATTR)
+            row.setAttribute(HIDDEN_ATTR, '')
+            desiredHidden.add(row)
+          }
         }
-        const groupKey = `${id}:${group}`
-        let row = existing.get(groupKey)
-        if (row === undefined) row = createWorkingRow(groupKey)
-        if (row.parentElement !== container || !precedesAnchorThroughRows(row, anchor)) anchor.before(row)
-        liveRows.add(row)
-        existing.delete(groupKey)
       }
-      for (const row of existing.values()) row.remove()
     }
-    removeRows(liveRows)
+    removeRows(new Set())
     for (const element of markedHidden) {
       if (!desiredHidden.has(element) || !element.isConnected) element.removeAttribute(HIDDEN_ATTR)
     }
     markedHidden.clear()
     for (const element of desiredHidden) markedHidden.add(element)
+    for (const element of markedStart) {
+      if (!desiredStart.has(element) || !element.isConnected) element.removeAttribute(START_ATTR)
+    }
+    markedStart.clear()
+    for (const element of desiredStart) markedStart.add(element)
   }
 
   const schedule = (): void => {
