@@ -200,7 +200,11 @@ export class AuthService {
   async login(username: string, password: string, peer = ''): Promise<LoginResult> {
     const mode = this.mode()
     if (mode === 'none') throw new AuthError(400, 'auth_disabled', 'Authentication is disabled on this reader')
-    this.assertNotRateLimited(username, peer)
+    // Local mode has exactly one account and ignores the submitted username;
+    // keying the limiter on that ignored value would let a caller rotate
+    // usernames to get an unlimited password-guessing budget.
+    const throttleUser = mode === 'local' ? '' : username
+    this.assertNotRateLimited(throttleUser, peer)
     let user: SessionUser
     let maxAgeSeconds: number
     if (mode === 'local') {
@@ -209,7 +213,7 @@ export class AuthService {
         throw new AuthError(409, 'password_required', 'Set the admin password before signing in')
       }
       if (!verifyPassword(String(password ?? ''), stored)) {
-        this.recordFailure(username, peer)
+        this.recordFailure(throttleUser, peer)
         throw new AuthError(401, 'invalid_credentials', 'Incorrect password')
       }
       user = this.localAdminUser()
@@ -222,7 +226,7 @@ export class AuthService {
       try {
         result = await this.ad.login(username, password)
       } catch {
-        this.recordFailure(username, peer)
+        this.recordFailure(throttleUser, peer)
         throw new AuthError(401, 'invalid_credentials', 'Domain sign-in failed')
       }
       const ticket = result.ticket
@@ -238,7 +242,7 @@ export class AuthService {
       const permissions = permissionsFor(groups, this.policy)
       if (permissions.length === 0) {
         await this.ad.dispose(ticket).catch(() => undefined)
-        this.recordFailure(username, peer)
+        this.recordFailure(throttleUser, peer)
         throw new AuthError(403, 'no_permissions', 'Your account is not in a Knowledge group')
       }
       user = {
@@ -253,7 +257,7 @@ export class AuthService {
     }
     const ttlMs = maxAgeSeconds * 1_000
     const record = this.sessions.create(user, ttlMs)
-    this.failures.delete(attemptKey(username, peer))
+    this.failures.delete(attemptKey(throttleUser, peer))
     return { token: record.token, expiresAt: record.expiresAt, user, maxAgeSeconds }
   }
 

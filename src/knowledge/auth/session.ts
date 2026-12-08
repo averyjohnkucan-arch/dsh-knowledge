@@ -142,13 +142,16 @@ export function parseCookies(header: string | undefined): Record<string, string>
 }
 
 /** Build the Set-Cookie value. SameSite=Strict is the CSRF boundary; the
- *  cookie is HttpOnly so scripts cannot read the bearer token. */
-export function sessionCookie(token: string, maxAgeSeconds: number): string {
+ *  cookie is HttpOnly so scripts cannot read the bearer token. `Secure` is set
+ *  whenever the request arrived over TLS (directly or via a trusted local
+ *  proxy) so the bearer token is never sent back over plain HTTP. */
+export function sessionCookie(token: string, maxAgeSeconds: number, options: { secure?: boolean } = {}): string {
   const attributes = [
     `${SESSION_COOKIE}=${encodeURIComponent(token)}`,
     'Path=/knowledge',
     'HttpOnly',
     'SameSite=Strict',
+    ...(options.secure === true ? ['Secure'] : []),
     `Max-Age=${Math.max(0, Math.floor(maxAgeSeconds))}`,
   ]
   return attributes.join('; ')

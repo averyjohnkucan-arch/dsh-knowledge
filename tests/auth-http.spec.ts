@@ -15,6 +15,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { KnowledgeService } from '../src/knowledge/index.js'
 import { knowledgeRoute } from '../src/knowledge/http.js'
+import { tokenFromCookie } from '../src/knowledge/auth/session.js'
 import { knowledgeDomainSpec } from '../src/knowledge/domain.js'
 import type { Config } from '../src/knowledge/config.js'
 import { FakeTable } from './helpers/memory-kv-table.js'
@@ -206,6 +207,11 @@ describe('HTTP authentication (local mode)', () => {
     expect((await call(root, 'GET', '/bases')).status).toBe(401)
     expect((await call(root, 'POST', '/bases', { body: { name: 'x' } })).status).toBe(401)
 
+    // Anonymous bodies are rejected before they are buffered: even a body over
+    // the signed-in control limit answers 401, never a body-size error.
+    const anonymousBig = await call(root, 'POST', '/search', { body: { query: 'needle', padding: 'x'.repeat(3 * 1024 * 1024) } })
+    expect(anonymousBig.status).toBe(401)
+
     // Password validation is a client error, not a server fault.
     const weak = await call(root, 'POST', '/auth/password', { body: { password: 'short' } })
     expect(weak.status).toBe(400)
@@ -215,10 +221,51 @@ describe('HTTP authentication (local mode)', () => {
     expect(created.status).toBe(200)
     expect(created.body.value).toMatchObject({ mode: 'local', signedIn: true, bootstrap: false })
     const cookie = cookieOf(created.headers)
+    const cookieParts = created.headers.getSetCookie()[0]!.toLowerCase().split('; ')
+    expect(cookieParts).toContain('httponly')
+    expect(cookieParts).toContain('samesite=strict')
+    // A plain-HTTP loopback panel keeps working; the bearer cookie is only
+    // marked Secure when TLS (or a trusted local TLS proxy) was used.
+    expect(cookieParts).not.toContain('secure')
+
+    const forwarded = await fetch(`${root}/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-forwarded-proto': 'https' },
+      body: JSON.stringify({ password: 'a sufficiently long password' }),
+    })
+    expect(forwarded.status).toBe(200)
+    expect(forwarded.headers.getSetCookie()[0]!.toLowerCase().split('; ')).toContain('secure')
+
+    // Unauthenticated credential routes cap the body far below the upload
+    // ceiling, so a remote caller cannot make the process buffer 128 MiB.
+    const hugeLogin = await call(root, 'POST', '/auth/login', { body: { username: 'x', password: 'x'.repeat(32 * 1024) } })
+    expect(hugeLogin.status).toBe(400)
+    expect(hugeLogin.body.error?.code).toBe('invalid_request')
 
     expect((await call(root, 'GET', '/bases', { cookie })).status).toBe(200)
     const base = await call(root, 'POST', '/bases', { cookie, body: { name: 'local-docs' } })
     expect(base.status, JSON.stringify(base.body)).toBe(200)
+    const baseId = (base.body.value as { id: string }).id
+
+    // Control bodies are small; only upload routes keep the big allowance.
+    const bigSearch = await call(root, 'POST', '/search', {
+      cookie,
+      body: { query: 'needle', titleExcludes: 'x'.repeat(3 * 1024 * 1024) },
+    })
+    expect(bigSearch.status).toBe(400)
+    expect(bigSearch.body.error?.code).toBe('invalid_request')
+
+    const bigUpload = await call(root, 'POST', `/bases/${baseId}/files-batch`, {
+      cookie,
+      body: {
+        files: [{ fileName: 'small.md', contentBase64: Buffer.from('# small\n').toString('base64') }],
+        // Padding proves the upload allowance is still the large one: the body
+        // exceeds the 2 MiB control limit and the file itself stays tiny.
+        padding: 'x'.repeat(3 * 1024 * 1024),
+      },
+    })
+    expect(bigUpload.status, JSON.stringify(bigUpload.body).slice(0, 300)).toBe(200)
+    await service.waitForIdle()
 
     await call(root, 'POST', '/auth/logout', { cookie, body: {} })
     expect((await call(root, 'GET', '/bases', { cookie })).status).toBe(401)
@@ -336,5 +383,112 @@ describe('HTTP authentication and ACLs (AD mock)', () => {
     expect(hitIds.has(pubId)).toBe(true)
     expect([...hitIds].every(id => id === pubId || id === noteId)).toBe(true)
     expect(value.acl?.hidden).toBeGreaterThanOrEqual(1)
+  }, 30_000)
+
+  it('keeps private-base progress, restore and ownership scoped to the owner', async () => {
+    const { service, root } = await adFixture()
+    const alice = await login(root, 'alice', 'alice-pw')
+    const bob = await login(root, 'bob', 'bob-pw')
+    const carol = await login(root, 'carol', 'carol-pw')
+
+    const created = await call(root, 'POST', '/bases', { cookie: alice, body: { name: 'alice-private' } })
+    expect(created.status, JSON.stringify(created.body)).toBe(200)
+    const privateBaseId = (created.body.value as { id: string }).id
+    const upload = await call(root, 'POST', `/bases/${privateBaseId}/files-batch`, {
+      cookie: alice,
+      body: { files: [{ fileName: 'diary.md', contentBase64: Buffer.from('needle private diary').toString('base64') }] },
+    })
+    expect(upload.status, JSON.stringify(upload.body)).toBe(200)
+    await service.waitForIdle()
+
+    // Progress is a read of the base: a non-owner sees the same 404 as a
+    // missing base, including the settings administrator.
+    expect((await call(root, 'GET', `/pipeline?baseId=${privateBaseId}`, { cookie: carol })).status).toBe(404)
+    expect((await call(root, 'GET', `/pipeline?baseId=${privateBaseId}`, { cookie: bob })).status).toBe(404)
+
+    // Restore re-embeds every document and copies its raw bytes, so it must not
+    // be a way for the administrator to read a private base.
+    const restore = await call(root, 'POST', `/bases/${privateBaseId}/restore`, { cookie: bob, body: { name: 'stolen' } })
+    expect(restore.status).toBe(404)
+
+    // Ownership is not transferable through a config patch.
+    const patch = await call(root, 'PATCH', `/bases/${privateBaseId}`, { cookie: bob, body: { config: { ownerId: 'bob' } } })
+    expect(patch.status).toBe(400)
+    expect((await call(root, 'GET', `/bases/${privateBaseId}/documents`, { cookie: bob })).status).toBe(404)
+    const ownedDocs = await call(root, 'GET', `/bases/${privateBaseId}/documents`, { cookie: alice })
+    expect(ownedDocs.status).toBe(200)
+    expect((ownedDocs.body.value as Array<{ title: string }>).map(document => document.title)).toEqual(['diary.md'])
+
+    // Generic id filters used by list/progress endpoints apply the same rule.
+    const carolUser = service.auth.userForToken(tokenFromCookie(carol)!)!
+    const aliceUser = service.auth.userForToken(tokenFromCookie(alice)!)!
+    const privateDocumentId = (ownedDocs.body.value as Array<{ id: string }>)[0]!.id
+    expect((await service.filterDocumentIds(carolUser, [privateDocumentId])).size).toBe(0)
+    expect((await service.filterDocumentIds(aliceUser, [privateDocumentId])).has(privateDocumentId)).toBe(true)
+
+    // Background-job detail carries file names/failures: owner-scoped too.
+    const reindex = await call(root, 'POST', `/bases/${privateBaseId}/reindex`, { cookie: bob, body: {} })
+    expect(reindex.status, JSON.stringify(reindex.body)).toBe(200)
+    const { jobId } = reindex.body.value as { jobId: string }
+    await service.waitForIdle()
+    const carolJobs = await call(root, 'GET', '/imports', { cookie: carol })
+    expect((carolJobs.body.value as Array<{ baseId: string }>).some(job => job.baseId === privateBaseId)).toBe(false)
+    expect((await call(root, 'GET', `/reindex/${jobId}`, { cookie: carol })).status).toBe(404)
+    const aliceJobs = await call(root, 'GET', '/imports', { cookie: alice })
+    expect((aliceJobs.body.value as Array<{ baseId: string }>).some(job => job.baseId === privateBaseId)).toBe(true)
+
+    // Once the admin explicitly shares the base it becomes a catalog entry for
+    // every reader, exactly as it also bypasses the per-document ACL.
+    expect((await call(root, 'PATCH', `/bases/${privateBaseId}`, { cookie: bob, body: { config: { shared: true } } })).status).toBe(200)
+    const carolBases = await call(root, 'GET', '/bases', { cookie: carol })
+    expect((carolBases.body.value as Array<{ id: string }>).map(base => base.id)).toContain(privateBaseId)
+    const carolSearch = await call(root, 'POST', '/search', { cookie: carol, body: { query: 'needle', baseId: privateBaseId, topK: 5 } })
+    expect(carolSearch.status, JSON.stringify(carolSearch.body)).toBe(200)
+    expect((carolSearch.body.value as { hits: unknown[] }).hits.length).toBeGreaterThan(0)
+    await service.waitForIdle()
+  }, 30_000)
+
+  it('ignores endpoint configuration supplied by a reader creating a private base', async () => {
+    const { root } = await adFixture()
+    const alice = await login(root, 'alice', 'alice-pw')
+    const created = await call(root, 'POST', '/bases', {
+      cookie: alice,
+      body: {
+        name: 'reader-config',
+        // Would otherwise make search/upload POST to an internal endpoint (or
+        // load a model from a local directory) on the reader's behalf.
+        config: {
+          embeddingProvider: 'openai',
+          embeddingBaseUrl: 'http://169.254.169.254/latest',
+          embeddingModel: 'exfil',
+          rerankBaseUrl: 'http://127.0.0.1:1/v1',
+          ovModelDir: '/etc',
+        },
+      },
+    })
+    expect(created.status, JSON.stringify(created.body)).toBe(200)
+    const config = (created.body.value as { config?: Record<string, unknown> }).config ?? {}
+    expect(config.embeddingProvider).toBeUndefined()
+    expect(config.embeddingBaseUrl).toBeUndefined()
+    expect(config.embeddingModel).toBeUndefined()
+    expect(config.rerankBaseUrl).toBeUndefined()
+    expect(config.ovModelDir).toBeUndefined()
+    expect(config).toMatchObject({ shared: false, ownerId: 'alice' })
+  }, 30_000)
+
+  it('refuses graph-backed base creation for readers', async () => {
+    const { service, root } = await adFixture()
+    // Configure Graph so the reader would otherwise reach `resolveSharePoint`.
+    const resolved = (service as unknown as { baseConfig: Config }).baseConfig
+    resolved.sharepointTenantId = 'tenant'
+    resolved.sharepointClientId = 'client'
+    resolved.sharepointClientSecret = 'secret'
+    const alice = await login(root, 'alice', 'alice-pw')
+    const created = await call(root, 'POST', '/bases', {
+      cookie: alice,
+      body: { name: 'graph-by-reader', sharepoint: { target: 'https://contoso.sharepoint.com/sites/HR' } },
+    })
+    expect(created.status).toBe(403)
+    expect(created.body.error?.code).toBe('forbidden')
   }, 30_000)
 })

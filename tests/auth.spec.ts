@@ -10,6 +10,7 @@ import { join } from 'node:path'
 import { AuthError, AuthService } from '../src/knowledge/auth/service.js'
 import { MockAdBackend, globMatch } from '../src/knowledge/auth/ad.js'
 import { hashPassword, verifyPassword } from '../src/knowledge/auth/local.js'
+import { sessionCookie } from '../src/knowledge/auth/session.js'
 import { loadPolicy, permissionsFor, policyGroups } from '../src/knowledge/auth/policy.js'
 import { openStore } from '../src/knowledge/store.js'
 import type { Store } from '../src/knowledge/store.js'
@@ -162,6 +163,25 @@ describe('AuthService local mode', () => {
       await expect(service.login('', 'bad password')).rejects.toMatchObject({ status: 401 })
     }
     await expect(service.login('', 'bad password')).rejects.toMatchObject({ status: 429 })
+  })
+
+  it('throttles rotating usernames, which local mode ignores', async () => {
+    const { service } = await authService({ authMode: 'local' })
+    await service.setAdminPassword('a sufficiently long password')
+    for (let attempt = 0; attempt < 10; attempt++) {
+      await expect(service.login(`ignored-${attempt}`, 'bad password')).rejects.toMatchObject({ status: 401 })
+    }
+    // A fresh username must not buy a fresh guessing budget for the one account.
+    await expect(service.login('ignored-final', 'bad password')).rejects.toMatchObject({ status: 429 })
+  })
+
+  it('only marks the session cookie Secure for TLS requests', () => {
+    const plain = sessionCookie('token-value', 60)
+    expect(plain).toContain('HttpOnly')
+    expect(plain).toContain('SameSite=Strict')
+    expect(plain).not.toContain('Secure')
+    expect(sessionCookie('token-value', 60, { secure: true })).toContain('; Secure;')
+    expect(sessionCookie('token-value', 0, { secure: true })).toContain('Max-Age=0')
   })
 })
 

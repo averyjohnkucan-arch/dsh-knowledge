@@ -40,9 +40,13 @@ import type {
   UpdateBaseRequest,
 } from './types.js'
 
-/** Headroom for a base64 file upload plus envelope. */
 /** Base64 bodies inflate ~33%; 128 MiB admits ~96 MiB PDFs. */
-const MAX_BODY_BYTES = 128 * 1024 * 1024
+const UPLOAD_BODY_BYTES = 128 * 1024 * 1024
+/** Everything else is a small JSON control body; a large one is a mistake or
+ *  an attempt to exhaust the process's memory before authentication runs. */
+const JSON_BODY_BYTES = 2 * 1024 * 1024
+/** Credential routes are unauthenticated: a login body is a few hundred bytes. */
+const AUTH_BODY_BYTES = 16 * 1024
 
 export function knowledgeRoute(service: KnowledgeService): WebRoute {
   return {
@@ -72,8 +76,11 @@ async function handleRequest(service: KnowledgeService, req: IncomingMessage, re
 
     if (segments[0] === 'processors' && segments[1] === 'managed') requireLocalManagement(req, service.managementBindHost)
 
-    const body = method === 'GET' ? undefined : await readJson(req)
+    // Authenticate before buffering any body: otherwise an anonymous caller
+    // can make the process hold the largest route's payload before the 401.
+    // (The credential routes are the exception — they read their own tiny body.)
     if (segments[0] === 'auth') {
+      const body = method === 'GET' ? undefined : await readJson(req, AUTH_BODY_BYTES)
       await handleAuth(service, req, res, method, segments, body ?? {})
       return
     }
@@ -83,6 +90,7 @@ async function handleRequest(service: KnowledgeService, req: IncomingMessage, re
     if (permission !== undefined && !user.permissions.includes(permission)) {
       throw new AuthError(403, 'forbidden', `Your account lacks the "${permission}" permission`)
     }
+    const body = method === 'GET' ? undefined : await readJson(req, bodyLimitFor(segments))
     const value = await route(service, method, segments, body ?? {}, url.searchParams, user)
     if (value === undefined) {
       writeJson(res, 404, { ok: false, error: { code: 'not-found', message: `no route for ${method} ${pathname}` } })
@@ -203,7 +211,7 @@ async function handleAuth(
       password,
       req.socket.remoteAddress ?? '',
     )
-    res.setHeader('set-cookie', sessionCookie(result.token, result.maxAgeSeconds))
+    res.setHeader('set-cookie', sessionCookie(result.token, result.maxAgeSeconds, { secure: requestIsSecure(req) }))
     const status: AuthStatus = {
       mode: service.authMode,
       signedIn: true,
@@ -217,7 +225,7 @@ async function handleAuth(
   if (action === 'logout' && method === 'POST' && segments.length === 2) {
     const token = tokenFromCookie(req.headers.cookie)
     const signedOut = await service.logout(token)
-    res.setHeader('set-cookie', sessionCookie('', 0))
+    res.setHeader('set-cookie', sessionCookie('', 0, { secure: requestIsSecure(req) }))
     writeJson(res, 200, { ok: true, value: { signedOut } })
     return
   }
@@ -232,7 +240,7 @@ async function handleAuth(
       // First-run setup signs the operator in so they do not retype the new
       // password: verify it through the normal login path.
       const result = await service.login('', password, req.socket.remoteAddress ?? '')
-      res.setHeader('set-cookie', sessionCookie(result.token, result.maxAgeSeconds))
+      res.setHeader('set-cookie', sessionCookie(result.token, result.maxAgeSeconds, { secure: requestIsSecure(req) }))
       writeJson(res, 200, {
         ok: true,
         value: {
@@ -425,12 +433,23 @@ async function route(
   if (segments[0] === 'pipeline' && segments.length === 1 && method === 'GET') {
     const baseId = query.get('baseId')
     if (baseId === null || baseId === '') throw new InvalidRequestError('pipeline requires a baseId query parameter')
+    // Progress carries document titles, file names and counts: a base the
+    // caller cannot read must answer exactly like a missing one.
+    if (!(await canAccessBase(service, user, baseId))) throw new NotFoundError('knowledge base not found')
     return service.pipelineSnapshot(baseId)
   }
 
   // /imports — progress of background imports/reindexes (queue position + ETA input).
   if (segments[0] === 'imports' && segments.length === 1 && method === 'GET') {
-    return service.importJobs()
+    const jobs = service.importJobs()
+    // The panel polls this globally, but `current`/`baseId` describe other
+    // users' private bases. Readers only see jobs for bases they may read.
+    if (authModeOf(service) === 'none' || user.permissions.includes('settings')) return jobs
+    const visible = new Set<string>()
+    for (const baseId of new Set(jobs.map(job => job.baseId))) {
+      if (await canAccessBase(service, user, baseId)) visible.add(baseId)
+    }
+    return jobs.filter(job => visible.has(job.baseId))
   }
 
   // /notifications — in-app notices for the signed-in user's own long jobs.
@@ -558,7 +577,12 @@ async function route(
   // /import-directory/:jobId (status) and /import-directory/:jobId/cancel
   if (segments[0] === 'import-directory' && segments.length >= 2) {
     const jobId = segments[1]
-    if (method === 'GET') return service.directoryImportStatus(jobId)
+    if (method === 'GET') {
+      const job = service.directoryImportStatus(jobId)
+      // A job records the file names and failures of its base.
+      if (job !== undefined && !(await canAccessBase(service, user, job.baseId))) throw new NotFoundError('import job not found')
+      return job
+    }
     if (segments[2] === 'cancel' && method === 'POST') {
       service.cancelDirectoryImport(jobId)
       return { cancelled: true }
@@ -569,7 +593,11 @@ async function route(
   // /reindex/:jobId (status) and /reindex/:jobId/cancel
   if (segments[0] === 'reindex' && segments.length >= 2) {
     const jobId = segments[1]
-    if (method === 'GET') return service.reindexJobStatus(jobId)
+    if (method === 'GET') {
+      const job = service.reindexJobStatus(jobId)
+      if (job !== undefined && !(await canAccessBase(service, user, job.baseId))) throw new NotFoundError('reindex job not found')
+      return job
+    }
     if (segments[2] === 'cancel' && method === 'POST') {
       service.cancelReindexJob(jobId)
       return { cancelled: true }
@@ -649,6 +677,12 @@ async function route(
         if (typeof body.name !== 'string' || body.name.trim() === '') {
           throw new InvalidRequestError('createBase requires a non-empty "name"')
         }
+        if (!user.permissions.includes('settings') && body.sharepoint !== undefined) {
+          // Resolving a Graph target uses the tenant's app credentials; a
+          // reader must not be able to probe SharePoint sites/OneDrive users
+          // with them. The panel only offers this source to administrators.
+          throw new AuthError(403, 'forbidden', 'Only administrators can create SharePoint/OneDrive-backed bases')
+        }
         if (body.sharepoint !== undefined) {
           if (typeof body.sharepoint !== 'object' || body.sharepoint === null || Array.isArray(body.sharepoint)) {
             throw new InvalidRequestError('sharepoint must be an object with a "target"')
@@ -662,16 +696,31 @@ async function route(
           }
         }
         const raw = body as unknown as CreateBaseRequest
+        // A reader-created private base must run with the deployment's
+        // embedding/rerank/processing configuration. Honouring a caller-supplied
+        // config here would let any reader point `embeddingBaseUrl` (or
+        // `rerankBaseUrl`, `mineruApiHost`, `ovModelDir`) at an internal
+        // service or local path and drive it from a search/upload. Only the
+        // ownership fields are set for non-administrators.
         const request: CreateBaseRequest = user.permissions.includes('settings')
           ? raw
-          : { ...raw, config: { ...(raw.config ?? {}), shared: false, ownerId: user.id } }
+          : { ...raw, config: { shared: false, ownerId: user.id } }
         return service.createBaseFor(user, request)
       }
       return undefined
     }
     const baseId = segments[1]
     if (segments.length === 2) {
-      if (method === 'PATCH') return service.renameBase(baseId, body as unknown as UpdateBaseRequest)
+      if (method === 'PATCH') {
+        // Ownership is assigned at creation and is not transferable through a
+        // config patch: otherwise a settings admin could rewrite `ownerId` and
+        // read another user's private base.
+        const config = body.config
+        if (typeof config === 'object' && config !== null && (config as { ownerId?: unknown }).ownerId !== undefined) {
+          throw new InvalidRequestError('base ownership cannot be changed through an update')
+        }
+        return service.renameBase(baseId, body as unknown as UpdateBaseRequest)
+      }
       if (method === 'DELETE') return service.deleteBase(baseId).then(() => ({ deleted: true }))
       return undefined
     }
@@ -716,6 +765,10 @@ async function route(
         })
       }
       if (segments[2] === 'restore' && method === 'POST') {
+        // Restore re-embeds every document and copies its raw bytes into a new
+        // base, so it reads the source: a base the caller cannot read must not
+        // be restorable (private bases are owner-only).
+        if (!(await canAccessBase(service, user, baseId))) throw new NotFoundError('knowledge base not found')
         const config = typeof body.config === 'object' && body.config !== null
           ? body.config as BaseConfig
           : undefined
@@ -967,11 +1020,45 @@ function optionalStringList(value: unknown, name: string): string[] | undefined 
   return value
 }
 
-async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+/**
+ * Largest JSON body a route may carry. Only the two upload routes accept a
+ * base64 payload; credential routes are unauthenticated and must stay tiny so
+ * a remote caller cannot make the process buffer the upload ceiling before
+ * the first permission check.
+ */
+function bodyLimitFor(segments: string[]): number {
+  const first = segments[0] ?? ''
+  if (first === 'auth') return AUTH_BODY_BYTES
+  if (first === 'import') return UPLOAD_BODY_BYTES
+  if (first === 'bases' && (segments[2] === 'files-batch' || segments[2] === 'documents')) return UPLOAD_BODY_BYTES
+  return JSON_BODY_BYTES
+}
+
+/**
+ * Whether the session cookie must carry `Secure`. Direct TLS is always secure;
+ * a loopback peer may be a TLS-terminating reverse proxy, so its
+ * `X-Forwarded-Proto` is trusted (a remote peer's is not).
+ */
+function requestIsSecure(req: IncomingMessage): boolean {
+  if ((req.socket as { encrypted?: boolean }).encrypted === true) return true
+  const peer = req.socket?.remoteAddress ?? ''
+  if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(peer)) return false
+  const forwardedHeader = req.headers['x-forwarded-proto']
+  const forwardedValue = Array.isArray(forwardedHeader) ? forwardedHeader[0] ?? '' : forwardedHeader ?? ''
+  const forwarded = forwardedValue.split(',')[0]?.trim().toLowerCase()
+  return forwarded === 'https'
+}
+
+async function readJson(req: IncomingMessage, maxBytes: number): Promise<Record<string, unknown>> {
   const mediaType = (req.headers['content-type'] ?? '').split(';', 1)[0]?.trim().toLowerCase()
   if (mediaType === '') return {}
   if (mediaType !== 'application/json') throw new InvalidRequestError('content type must be application/json')
-  const text = await readBody(req)
+  // Refuse a declared oversized body before buffering a single chunk. A
+  // chunked request has no length; readBody enforces the same bound as it
+  // reads, so a lying/absent header cannot exceed it either.
+  const declared = Number(req.headers['content-length'])
+  if (Number.isFinite(declared) && declared > maxBytes) throw new InvalidRequestError('request body too large')
+  const text = await readBody(req, maxBytes)
   if (text.trim().length === 0) return {}
   try {
     return JSON.parse(text) as Record<string, unknown>
@@ -980,13 +1067,13 @@ async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> 
   }
 }
 
-async function readBody(req: IncomingMessage): Promise<string> {
+async function readBody(req: IncomingMessage, maxBytes: number): Promise<string> {
   let size = 0
   const chunks: Buffer[] = []
   for await (const chunk of req) {
     const buffer = chunk as Buffer
     size += buffer.byteLength
-    if (size > MAX_BODY_BYTES) throw new InvalidRequestError('request body too large')
+    if (size > maxBytes) throw new InvalidRequestError('request body too large')
     chunks.push(buffer)
   }
   return Buffer.concat(chunks).toString('utf8')

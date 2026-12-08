@@ -1158,12 +1158,13 @@ export class KnowledgeService extends Service {
     if (source === undefined) throw new Error(`knowledge base not found: ${sourceBaseId}`)
     // Cherry's restore flow rebuilds with a (possibly different) embedding
     // model: an explicit config overrides the source's (used when the user
-    // switches models), otherwise the source config carries over.
+    // switches models), otherwise the source config carries over — without its
+    // owner, which would make the rebuilt base someone else's private base.
     const base = await this.createBase({
       name: name.trim() || `${source.name} (恢复)`,
       description: source.description,
       group: source.group,
-      config: config ?? source.config,
+      config: withoutBaseOwnership(config ?? source.config),
     })
     for (const doc of store.listDocuments(sourceBaseId)) {
       if (doc.sourceType === 'directory') continue
@@ -1268,6 +1269,10 @@ export class KnowledgeService extends Service {
     const store = this.requireStore()
     const existing = store.getBase(id)
     if (existing === undefined) throw new Error(`knowledge base not found: ${id}`)
+    // A config patch may change sharing/embedding settings but never the
+    // owner: transferring ownership of a private base would hand its content
+    // to the caller (and hide it from the real owner).
+    const patch = withoutBaseOwnership(request.config)
     const next: KnowledgeBase = {
       ...existing,
       name: request.name?.trim() || existing.name,
@@ -1275,8 +1280,8 @@ export class KnowledgeService extends Service {
       ...(request.group !== undefined && request.group !== null
         ? { group: request.group.trim().length > 0 ? request.group.trim() : undefined }
         : {}),
-      ...(request.config !== undefined
-        ? { config: mergeBaseConfig(existing.config, request.config) }
+      ...(patch !== undefined
+        ? { config: mergeBaseConfig(existing.config, patch) }
         : {}),
       updatedAt: Date.now(),
     }
@@ -1292,7 +1297,6 @@ export class KnowledgeService extends Service {
     // vectors in place; switching an already-configured model invalidates every
     // stored vector and must go through rebuild (restore) — refuse the direct
     // change with that guidance instead of silently breaking retrieval.
-    const patch = request.config
     if (patch !== undefined) {
       // Shared flags and SMB coordinates change who may see this base.
       this.access.clear()
@@ -1332,7 +1336,10 @@ export class KnowledgeService extends Service {
     if (this.authMode === 'none') return new Set(all.map(base => base.id))
     return new Set(all.filter(base => {
       const owner = base.config?.ownerId
-      return owner === undefined || owner === '' || (user !== undefined && owner === user.id)
+      // `shared` is the explicit "catalog entry" flag: it must make a base
+      // visible here exactly as it bypasses the per-document ACL, otherwise a
+      // shared owned base is reachable by id but missing from list/search.
+      return base.config?.shared === true || owner === undefined || owner === '' || (user !== undefined && owner === user.id)
     }).map(base => base.id))
   }
 
@@ -1344,9 +1351,15 @@ export class KnowledgeService extends Service {
   }
 
   async createBaseFor(user: SessionUser | undefined, request: CreateBaseRequest): Promise<KnowledgeBase> {
-    const ownerId =
+    const ownedId =
       this.authMode !== 'none' && user !== undefined && !user.permissions.includes('settings') ? user.id : undefined
-    return this.createBase(ownerId === undefined ? request : { ...request, config: { ...(request.config ?? {}), ownerId } })
+    // Ownership is always decided here, never by the caller: a payload-supplied
+    // `ownerId` must not create a base owned by (or hidden from) someone else.
+    const config = withoutBaseOwnership(request.config)
+    if (ownedId === undefined) {
+      return this.createBase(config === undefined ? request : { ...request, config })
+    }
+    return this.createBase({ ...request, config: { ...(config ?? {}), ownerId: ownedId } })
   }
 
   listBases(baseIds?: readonly string[]): BaseSummary[] {
@@ -4442,17 +4455,33 @@ export class KnowledgeService extends Service {
   }
 
   async filterDocumentIds(user: SessionUser | undefined, documentIds: readonly string[]): Promise<Set<string>> {
-    if (this.authMode !== 'ad') return new Set(documentIds)
-    return this.access.allowed(user, documentIds)
+    const store = this.requireStore()
+    const candidates = new Set<string>()
+    for (const id of new Set(documentIds)) {
+      const document = store.getDocument(id)
+      if (document === undefined) continue
+      // Same private-base rule as the per-document route: a filter helper used
+      // by list/progress endpoints must not expose another owner's documents.
+      if (!this.ownerAllows(user, store.getBase(document.baseId))) continue
+      candidates.add(id)
+    }
+    if (this.authMode !== 'ad') return candidates
+    return this.access.allowed(user, [...candidates])
+  }
+
+  /** Private-base ownership: unowned bases and shared catalog entries are open. */
+  private ownerAllows(user: SessionUser | undefined, base: KnowledgeBase | undefined): boolean {
+    if (this.authMode === 'none') return true
+    const owner = base?.config?.ownerId
+    if (owner === undefined || owner === '') return true
+    return base?.config?.shared === true || (user !== undefined && user.id === owner)
   }
 
   async canAccessDocument(user: SessionUser | undefined, documentId: string): Promise<boolean> {
-    const document = this.requireStore().getDocument(documentId)
+    const store = this.requireStore()
+    const document = store.getDocument(documentId)
     if (document === undefined) return false
-    const base = this.requireStore().getBase(document.baseId)
-    if (this.authMode !== 'none' && base?.config?.ownerId !== undefined && base.config.ownerId !== '') {
-      if (base.config.shared !== true && (user === undefined || user.id !== base.config.ownerId)) return false
-    }
+    if (!this.ownerAllows(user, store.getBase(document.baseId))) return false
     if (this.authMode !== 'ad') return true
     return (await this.access.allowed(user, [documentId])).has(documentId)
   }
@@ -4460,10 +4489,7 @@ export class KnowledgeService extends Service {
   async canAccessBase(user: SessionUser | undefined, baseId: string): Promise<boolean> {
     const base = this.requireStore().getBase(baseId)
     if (base === undefined) return false
-    const owner = base.config?.ownerId
-    if (this.authMode !== 'none' && owner !== undefined && owner !== '') {
-      if (base.config?.shared !== true && (user === undefined || user.id !== owner)) return false
-    }
+    if (!this.ownerAllows(user, base)) return false
     if (this.authMode !== 'ad') return true
     return this.access.baseVisible(user, base)
   }
@@ -5280,6 +5306,17 @@ function mergeBaseConfig(existing: BaseConfig | undefined, patch: BaseConfig): B
     }
   }
   return merged as BaseConfig
+}
+
+/**
+ * Drop `ownerId` from a caller-supplied base config. Ownership is decided by
+ * `createBaseFor` from the authenticated principal; letting a patch or a
+ * restore payload carry it would transfer a private base to another account.
+ */
+function withoutBaseOwnership(config: BaseConfig | undefined): BaseConfig | undefined {
+  if (config === undefined || !('ownerId' in config)) return config
+  const { ownerId: _ownerId, ...rest } = config
+  return rest
 }
 
 function decodeBase64(value: string): Uint8Array {
