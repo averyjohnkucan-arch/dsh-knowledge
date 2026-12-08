@@ -314,10 +314,15 @@ export class ChunkDatabase implements RetrievalLane {
    */
   private readonly vectorCache = new Map<string, Array<{ id: string; docId: string; vector: Float32Array }>>()
   /** Coarse 1-bit cache for bases too large to hold full vectors. */
-  private readonly binaryCache = new Map<string, { ids: string[]; docIds: string[]; signs: Uint8Array; dims: number; dataVersion: number }>()
+  private readonly binaryCache = new Map<string, { ids: string[]; docIds: string[]; signs: Uint8Array; dims: number; dataVersion: number; builtAt: number }>()
   /** `PRAGMA data_version` observed when each base's cache was loaded, so a
    *  write from another connection invalidates it instead of being invisible. */
   private readonly vectorCacheDataVersion = new Map<string, number>()
+  private readonly vectorCacheBuiltAt = new Map<string, number>()
+  /** During an active import `data_version` changes constantly; rebuilding on
+   *  every query would cost seconds each time, so caches may be served for a
+   *  short window before being refreshed. */
+  private static readonly CACHE_MAX_STALENESS_MS = 30_000
   /** Prepared upsert reused by single-row and bulk document writes. */
   private documentUpsertStatement: ReturnType<DatabaseSync['prepare']> | undefined
   /**
@@ -1410,7 +1415,7 @@ export class ChunkDatabase implements RetrievalLane {
   private ensureBinaryCache(baseId: string): { ids: string[]; docIds: string[]; signs: Uint8Array; dims: number; dataVersion: number } {
     const dataVersion = this.readPragmaInt('data_version')
     const cached = this.binaryCache.get(baseId)
-    if (cached !== undefined && cached.dataVersion === dataVersion) return cached
+    if (cached !== undefined && (cached.dataVersion === dataVersion || Date.now() - cached.builtAt < ChunkDatabase.CACHE_MAX_STALENESS_MS)) return cached
     const rows = this.db.prepare('SELECT chunk_id, doc_id, embedding FROM chunk WHERE base_id = ? AND embedding IS NOT NULL').iterate(baseId) as Iterable<{ chunk_id: string; doc_id: string; embedding: Buffer | null }>
     const ids: string[] = []
     const docIds: string[] = []
@@ -1432,7 +1437,7 @@ export class ChunkDatabase implements RetrievalLane {
       docIds.push(row.doc_id)
     }
     const trimmed = signs.slice(0, ids.length * bytesPerRow)
-    const entry = { ids, docIds, signs: trimmed, dims, dataVersion }
+    const entry = { ids, docIds, signs: trimmed, dims, dataVersion, builtAt: Date.now() }
     this.binaryCache.set(baseId, entry)
     return entry
   }
@@ -1476,7 +1481,8 @@ export class ChunkDatabase implements RetrievalLane {
   private ensureVectorCache(baseId: string): Array<{ id: string; docId: string; vector: Float32Array }> {
     const dataVersion = this.readPragmaInt('data_version')
     const cached = this.vectorCache.get(baseId)
-    if (cached !== undefined && this.vectorCacheDataVersion.get(baseId) === dataVersion) return cached
+    const builtAt = this.vectorCacheBuiltAt.get(baseId) ?? 0
+    if (cached !== undefined && (this.vectorCacheDataVersion.get(baseId) === dataVersion || Date.now() - builtAt < ChunkDatabase.CACHE_MAX_STALENESS_MS)) return cached
     const rows = this.db.prepare(
       `SELECT ${ChunkDatabase.SELECT_COLUMNS} FROM chunk WHERE base_id = ? AND embedding IS NOT NULL`,
     ).all(baseId) as unknown as ChunkRow[]
@@ -1488,6 +1494,7 @@ export class ChunkDatabase implements RetrievalLane {
       .filter((entry): entry is { id: string; docId: string; vector: Float32Array } => entry !== undefined)
     this.vectorCache.set(baseId, entries)
     this.vectorCacheDataVersion.set(baseId, dataVersion)
+    this.vectorCacheBuiltAt.set(baseId, Date.now())
     return entries
   }
 
