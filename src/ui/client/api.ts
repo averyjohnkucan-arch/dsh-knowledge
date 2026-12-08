@@ -125,6 +125,8 @@ export interface BaseConfig {
   semanticChunkThreshold?: number
   chunkTokenLimit?: number
   conflictStrategy?: 'keep' | 'replace' | 'rename'
+  /** Documents one directory import processes at once (1–8). */
+  importConcurrency?: number
   urlRefreshHours?: number
   imageCaptionProvider?: 'off' | 'openai' | 'ollama'
   imageCaptionModel?: string
@@ -342,6 +344,8 @@ export interface KnowledgeConfig {
   semanticChunkThreshold: number
   chunkTokenLimit: number
   conflictStrategy: 'keep' | 'replace' | 'rename'
+  /** Documents one directory import processes at once (1–8, default 2). */
+  importConcurrency?: number
   urlRefreshHours: number
   imageCaptionProvider: 'off' | 'openai' | 'ollama'
   imageCaptionModel: string

@@ -266,6 +266,7 @@ export function RagConfigPanel(props: PanelProps): JSX.Element {
     embeddingBatchSize: { min: 1, max: 512, int: true },
     siblingChunks: { min: 0, max: 3, int: true },
     chunkTokenLimit: { min: 0, int: true },
+    importConcurrency: { min: 1, max: 8, int: true },
     urlRefreshHours: { min: 0, int: true },
     autoRetrieveWeight: { min: 0, max: 5, int: true },
     similarityThreshold: { min: 0, max: 1 },
@@ -464,6 +465,18 @@ export function RagConfigPanel(props: PanelProps): JSX.Element {
           )}
           <FieldRow label={t('processingTimeout')}>
             <input type="number" style={style.input} min={10000} max={7200000} step={1000} value={values.documentProcessingTimeoutMs ?? 1_800_000} onChange={e => patchNumber('documentProcessingTimeoutMs', e.target.value)} />
+          </FieldRow>
+          <FieldRow label={t('importConcurrency')} hint={t('importConcurrencyHint')}>
+            <input
+              type="number"
+              style={{ ...style.input, width: 100 }}
+              min={1}
+              max={8}
+              step={1}
+              aria-label={t('importConcurrency')}
+              value={values.importConcurrency ?? 2}
+              onChange={e => patchNumber('importConcurrency', e.target.value)}
+            />
           </FieldRow>
           <FieldRow label={t('structuredChunking')} hint={t('structuredChunkingHint')}>
             <Switch checked={values.structuredChunking ?? true} onChange={v => patch({ structuredChunking: v })} />

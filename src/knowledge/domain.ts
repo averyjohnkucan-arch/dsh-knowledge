@@ -72,6 +72,8 @@ export const baseConfigSchema = z.object({
   semanticChunkThreshold: z.number().gte(0).lte(1).optional(),
   chunkTokenLimit: z.number().int().gte(0).optional(),
   conflictStrategy: z.enum(['keep', 'replace', 'rename']).optional(),
+  /** Documents one directory import processes at once (1–8). */
+  importConcurrency: z.number().int().gte(1).lte(8).optional(),
   urlRefreshHours: z.number().int().gte(0).optional(),
   imageCaptionProvider: z.enum(['off', 'openai', 'ollama']).optional(),
   imageCaptionModel: z.string().optional(),
@@ -217,6 +219,8 @@ export const configOverridesSchema = z.object({
   semanticChunkThreshold: z.number().gte(0).lte(1).optional(),
   chunkTokenLimit: z.number().int().gte(0).optional(),
   conflictStrategy: z.enum(['keep', 'replace', 'rename']).optional(),
+  /** Documents one directory import processes at once (1–8). */
+  importConcurrency: z.number().int().gte(1).lte(8).optional(),
   urlRefreshHours: z.number().int().gte(0).optional(),
   imageCaptionProvider: z.enum(['off', 'openai', 'ollama']).optional(),
   imageCaptionModel: z.string().optional(),
@@ -280,6 +284,8 @@ export interface ConfigOverrides {
   semanticChunkThreshold?: number
   chunkTokenLimit?: number
   conflictStrategy?: 'keep' | 'replace' | 'rename'
+  /** Documents one directory import processes at once (1–8). */
+  importConcurrency?: number
   urlRefreshHours?: number
   imageCaptionProvider?: 'off' | 'openai' | 'ollama'
   imageCaptionModel?: string

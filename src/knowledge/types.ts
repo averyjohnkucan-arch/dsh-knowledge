@@ -182,6 +182,8 @@ export interface BaseConfig {
   readonly semanticChunkThreshold?: number
   readonly chunkTokenLimit?: number
   readonly conflictStrategy?: 'keep' | 'replace' | 'rename'
+  /** Documents this base's directory imports process at once (1–8, default 2). */
+  readonly importConcurrency?: number
   readonly urlRefreshHours?: number
   readonly imageCaptionProvider?: 'off' | 'openai' | 'ollama'
   readonly imageCaptionModel?: string
@@ -498,6 +500,8 @@ export interface KnowledgeConfig {
   readonly chunkTokenLimit: number
   /** Same-name conflict strategy for file imports: keep / replace / rename (Cherry's default). */
   readonly conflictStrategy: 'keep' | 'replace' | 'rename'
+  /** Documents one directory import processes at once (1–8, default 2). */
+  readonly importConcurrency: number
   /** Auto-refresh URL documents older than this many hours (0 = off). */
   readonly urlRefreshHours: number
   /** Local-model cache root; empty = `<DSH_HOME>/cache/dsh-knowledge/local-models`. */

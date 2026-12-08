@@ -66,6 +66,7 @@ describe('resolveConfig', () => {
       ovModelDir: '',
       ovPython: '',
       collapseWorking: false,
+      importConcurrency: 2,
       sharepointTenantId: '',
       sharepointClientId: '',
       sharepointClientSecret: '',
@@ -161,6 +162,20 @@ describe('resolveConfig', () => {
     expect(resolveConfigFor(base, {}, { localRerankTimeoutMs: 45_000 }).localRerankTimeoutMs).toBe(45_000)
     expect(configOverridesSchema.parse({ localRerankTimeoutMs: 45_000 })).toEqual({ localRerankTimeoutMs: 45_000 })
     expect(baseConfigSchema.parse({ localRerankTimeoutMs: 45_000 })).toEqual({ localRerankTimeoutMs: 45_000 })
+  })
+
+  it('clamps the directory-import concurrency to 1–8 and defaults it to 2', () => {
+    expect(resolveConfig(base, {}).importConcurrency).toBe(2)
+    expect(resolveConfig(base, { importConcurrency: 0 }).importConcurrency).toBe(1)
+    expect(resolveConfig(base, { importConcurrency: 99 }).importConcurrency).toBe(8)
+    expect(resolveConfig(base, { importConcurrency: 4 }).importConcurrency).toBe(4)
+    expect(resolveConfigFor(base, {}, { importConcurrency: 3 }).importConcurrency).toBe(3)
+    // The runtime override must survive the durable boundary: a missing key
+    // here is stripped on save and the panel silently snaps back to 2.
+    expect(configOverridesSchema.parse({ importConcurrency: 6 })).toEqual({ importConcurrency: 6 })
+    expect(baseConfigSchema.parse({ importConcurrency: 6 })).toEqual({ importConcurrency: 6 })
+    expect(() => configOverridesSchema.parse({ importConcurrency: 9 })).toThrow()
+    expect(() => baseConfigSchema.parse({ importConcurrency: 0 })).toThrow()
   })
 
   it('stores the worker idle timeout only as a global runtime override', () => {

@@ -84,6 +84,7 @@
     "benchmark": "npm run build --silent && node scripts/benchmark-retrieval.mjs",
     "benchmark:json": "npm run build --silent && node scripts/benchmark-retrieval.mjs --json",
     "benchmark:update-baseline": "npm run build --silent && node scripts/benchmark-retrieval.mjs --update",
+    "benchmark:import": "npm run build --silent && node scripts/benchmark-import-concurrency.mjs",
     "verify:package": "node scripts/verify-package.mjs",
     "verify:release": "node scripts/verify-release.mjs",
     "smoke:packed": "node scripts/smoke-packed-install.mjs",

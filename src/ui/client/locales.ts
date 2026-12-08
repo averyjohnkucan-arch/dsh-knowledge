@@ -8,7 +8,7 @@ export type KnowledgeKey =
   | 'mineruLocalOption' | 'mineruLocalDesc' | 'mineruLocalUrl' | 'mineruLocalKey'
   | 'mineruTier' | 'mineruFlash' | 'mineruBasic' | 'mineruStandard' | 'mineruAdvanced'
   | 'processorCheck' | 'processorChecking' | 'processorCheckSaved' | 'processorCheckSuccess'
-  | 'processingTimeout' | 'structuredChunking' | 'structuredChunkingHint'
+  | 'processingTimeout' | 'importConcurrency' | 'importConcurrencyHint' | 'structuredChunking' | 'structuredChunkingHint'
   | 'processingInfo' | 'processingComplete' | 'processingPartial' | 'processingUnknown' | 'processingReused'
   | 'reparseDocument' | 'rechunkDocument' | 'evidence' | 'evidenceEmpty' | 'evidenceNext'
   | 'pythonDetect' | 'pythonPath' | 'pythonVerify' | 'pythonChoose' | 'pythonEligible' | 'pythonMissing' | 'pythonLimited' | 'pythonHint' | 'pythonStages' | 'pythonRemembered' | 'pythonRefreshHint' | 'pythonManualHint' | 'pythonOtherDetected' | 'pythonDetectedDetails' | 'pythonSource' | 'pythonVersion' | 'pythonArchitecture' | 'pythonStepInterpreter' | 'pythonStepEnvironment' | 'pythonStepDependencies' | 'pythonStepInference' | 'pythonReasonProbe' | 'pythonReasonVersion' | 'pythonReasonImplementation' | 'pythonReasonArchitecture' | 'pythonReasonPrerelease' | 'pythonReasonThreaded' | 'pythonReasonVenv' | 'pythonReasonPip'
@@ -438,6 +438,8 @@ export const zh: Record<KnowledgeKey, string> = {
   processorCheck: '测试已保存配置', processorChecking: '正在连接…',
   processorCheckSaved: '先保存处理器配置，再测试连接。测试只检查服务能力，不上传文件。',
   processorCheckSuccess: '连接成功', processingTimeout: '文档处理总超时（毫秒）',
+  importConcurrency: '导入并发数',
+  importConcurrencyHint: '目录导入时同时解析、分块与向量化的文档数（1–8，默认 2）。并发只让不同文档的处理相互重叠：每个文档仍使用独立的生成记录与分块写入，单个文件失败不会影响其他文件；取消后不再启动新文件。',
   structuredChunking: '按文档结构切块', structuredChunkingHint: '仅对含结构信息的文档保留表格、公式和图注单元；普通文本沿用原切块方式。',
   processingInfo: '解析来源', processingComplete: '完整', processingPartial: '部分解析', processingUnknown: '完整性未知',
   processingReused: '复用了已有证据', reparseDocument: '重新解析源文件', rechunkDocument: '复用解析结果重新切块',
@@ -916,6 +918,8 @@ export const en: Record<KnowledgeKey, string> = {
   processorCheck: 'Test saved configuration', processorChecking: 'Connecting…',
   processorCheckSaved: 'Save processor changes before testing. This checks capabilities without uploading a file.',
   processorCheckSuccess: 'Connected', processingTimeout: 'Document processing timeout (ms)',
+  importConcurrency: 'Import concurrency',
+  importConcurrencyHint: 'How many documents a directory import parses, chunks and embeds at once (1–8, default 2). Concurrency only overlaps independent documents: each document keeps its own generation record and chunk writes, one failed file never aborts the others, and cancelling stops scheduling new files.',
   structuredChunking: 'Structure-aware chunking', structuredChunkingHint: 'Preserve tables, formulas and captions in structured documents; ordinary text keeps its existing chunking behavior.',
   processingInfo: 'Parsing provenance', processingComplete: 'Complete', processingPartial: 'Partially parsed', processingUnknown: 'Completeness unknown',
   processingReused: 'Existing evidence reused', reparseDocument: 'Reparse source', rechunkDocument: 'Rechunk saved parsing result',

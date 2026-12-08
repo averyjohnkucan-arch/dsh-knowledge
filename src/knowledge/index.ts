@@ -2025,22 +2025,80 @@ export class KnowledgeService extends Service {
     if (job !== undefined && !job.done) job.cancelled = true
   }
 
+  /**
+   * Run one directory-import job over independent files.
+   *
+   * Documents are independent (their own placeholder id, generation journal and
+   * chunk rows), so up to `importConcurrency` may parse, chunk and embed at the
+   * same time. That overlap is what keeps the embedding worker busy while the
+   * next document is still being parsed; the whole-document commit path stays
+   * per-document and atomic. Each file's failure is captured here and never
+   * aborts its siblings, and cancellation is checked before a new file starts
+   * (files already in flight are allowed to finish and commit, as before).
+   */
   private async runDirectoryImport(jobId: string, files: readonly string[]): Promise<void> {
     const job = this.jobs.get(jobId)
     if (job === undefined) return
-    for (const file of files) {
-      if (job.cancelled) break
-      job.current = file
-      try {
-        await this.ingestPathFile(job.baseId, file, basename(file))
-        job.imported += 1
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        // Re-importing an already-indexed file is a skip, not a failure.
-        if (/already contains identical content|duplicate document/i.test(message)) job.skipped += 1
-        else job.errors.push({ file, error: message })
+    // Resolve once per job: a config change mid-import must not resize the pool
+    // underneath the running loop (a stable bound is simpler to reason about).
+    const concurrency = clampInt(this.getConfigFor(job.baseId).importConcurrency, 1, 8, 2)
+    let cursor = 0
+    // Failures are recorded per file index and appended to `job.errors` in FILE
+    // order once the earlier files have settled. Workers finish out of order,
+    // but the final job (counts and error list) stays identical to a sequential
+    // run; counters still advance as each file settles, so one slow file cannot
+    // freeze the progress display. A hole means "not settled yet".
+    const failedByIndex: Array<string | undefined> = new Array(files.length)
+    let flushCursor = 0
+    const flushErrors = (): void => {
+      while (flushCursor < files.length && flushCursor in failedByIndex) {
+        const index = flushCursor
+        const message = failedByIndex[index]
+        if (message !== undefined) job.errors.push({ file: files[index]!, error: message })
+        flushCursor += 1
       }
     }
+    // One shared cursor per pool: each worker claims the next unstarted file.
+    // JavaScript's single-threaded turn order makes the claim atomic, so two
+    // workers can never import the same path.
+    const claim = (): { file: string; index: number } | undefined => {
+      const index = cursor
+      const file = files[index]
+      cursor += 1
+      return file === undefined ? undefined : { file, index }
+    }
+    const worker = async (): Promise<void> => {
+      for (;;) {
+        // Checked BEFORE claiming a file: cancelling stops scheduling new work
+        // while the documents already in flight still finish atomically.
+        if (job.cancelled) return
+        const claimed = claim()
+        if (claimed === undefined) return
+        const { file, index } = claimed
+        // With several files in flight, `current` shows the most recently
+        // started one (the panel has always shown a single filename).
+        job.current = file
+        try {
+          await this.ingestPathFile(job.baseId, file, basename(file))
+          job.imported += 1
+          failedByIndex[index] = undefined
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          // Re-importing an already-indexed file is a skip, not a failure.
+          if (/already contains identical content|duplicate document/i.test(message)) {
+            job.skipped += 1
+            failedByIndex[index] = undefined
+          } else {
+            failedByIndex[index] = message
+          }
+        }
+        flushErrors()
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(concurrency, files.length) }, () => worker()))
+    // Files cancelled before they were claimed stay holes; every claimed file
+    // has settled, so this appends any failure still waiting on an earlier one.
+    flushErrors()
     job.done = true
     job.current = ''
     try {

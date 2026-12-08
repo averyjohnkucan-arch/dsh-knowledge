@@ -1,0 +1,282 @@
+/**
+ * Directory imports used to run strictly sequentially, which left the
+ * out-of-process embedding worker idle between documents. `runDirectoryImport`
+ * now runs a small bounded pool of independent documents; the pool must not
+ * change the resulting chunks, must isolate per-file failures, and must stop
+ * scheduling new files once the job is cancelled.
+ */
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import type { Domain } from '@deepseek-ai/dsh-storage-domain'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { hashEmbeddingText } from '../src/knowledge/chunkdb.js'
+import { knowledgeDomainSpec } from '../src/knowledge/domain.js'
+import type { Config } from '../src/knowledge/config.js'
+import type { KnowledgeService as KnowledgeServiceType } from '../src/knowledge/index.js'
+import { KnowledgeService } from '../src/knowledge/index.js'
+import { FakeTable } from './helpers/memory-kv-table.js'
+
+function fakeDomain(): Domain<typeof knowledgeDomainSpec> {
+  const tables = { bases: new FakeTable<string, unknown>(), documents: new FakeTable<string, unknown>() }
+  let globalValue: unknown = { overrides: {}, groups: [], enabled: true, enabledBaseIds: [] }
+  return {
+    name: 'knowledge',
+    global: { get: () => globalValue, set: async (value: unknown) => { globalValue = value } },
+    table: (name: string) => tables[name as keyof typeof tables] as unknown,
+    close: async () => {},
+  } as unknown as Domain<typeof knowledgeDomainSpec>
+}
+
+/** Deterministic 4-dim vector: the same chunk text always embeds the same way. */
+function vectorFor(text: string): number[] {
+  const hex = hashEmbeddingText(text)
+  const parts = [0, 1, 2, 3].map(index => (parseInt(hex.slice(index * 2, index * 2 + 2), 16) ?? 0) / 255 + 0.1)
+  const norm = Math.sqrt(parts.reduce((sum, value) => sum + value * value, 0))
+  return parts.map(value => value / norm)
+}
+
+const TEST_CONFIG: Config = {
+  embeddingProvider: 'openai',
+  embeddingBaseUrl: 'http://embed.invalid/v1',
+  embeddingModel: 'test-embedding',
+  embeddingApiKey: 'test-key',
+  rerankModel: '',
+  rerankBaseUrl: '',
+  rerankApiKey: '',
+  localRerankTimeoutMs: 60000,
+  smartChunk: true,
+  chunkSeparator: '\n\n',
+  // Small chunks so every fixture exercises several batch writes per document.
+  chunkSize: 240,
+  chunkOverlap: 40,
+  topK: 6,
+  searchMode: 'auto',
+  similarityThreshold: 0,
+  mmrDiversity: 0,
+  rrfVectorWeight: 1,
+  embeddingBatchSize: 32,
+  siblingChunks: 1,
+  localModelCacheDir: '',
+  hfEndpoint: '',
+  chunkStorePath: '',
+  documentProcessorProvider: 'builtin',
+  mineruApiKey: '',
+  mineruApiHost: '',
+  semanticChunk: false,
+  semanticChunkThreshold: 0.75,
+  chunkTokenLimit: 0,
+  conflictStrategy: 'rename',
+  urlRefreshHours: 0,
+  imageCaptionProvider: 'off',
+  imageCaptionModel: '',
+  imageCaptionBaseUrl: '',
+  imageCaptionApiKey: '',
+  resumeInterruptedOnStartup: true,
+  autoRetrieve: true,
+  autoRetrieveWeight: 3,
+  localWorkerIdleTimeoutMs: 60000,
+}
+
+type Mounted = { service: KnowledgeServiceType }
+
+const dirs: string[] = []
+const fibers: Array<{ dispose(): Promise<void> }> = []
+
+afterEach(async () => {
+  vi.unstubAllGlobals()
+  for (const fiber of fibers.splice(0)) await fiber.dispose().catch(() => {})
+  for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }).catch(() => {})
+})
+
+async function mount(importConcurrency?: number): Promise<Mounted> {
+  const dir = await mkdtemp(join(tmpdir(), 'kb-import-concurrency-'))
+  dirs.push(dir)
+  vi.stubEnv('DSH_HOME', dir)
+  // The real OpenAI-compatible path is exercised, but the HTTP response is a
+  // deterministic local stub: no network, no model download, repeatable chunks.
+  vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init: RequestInit | undefined) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as { input?: string[] }
+    return new Response(JSON.stringify({ data: (body.input ?? []).map(text => ({ embedding: vectorFor(text) })) }))
+  }))
+  const ctx = new Context()
+  ctx.provide('webServer', { routes: [], register: () => () => {} })
+  ctx.provide('storageDomain', { open: async () => fakeDomain() })
+  const fiber = await ctx.plugin(KnowledgeService, {
+    ...TEST_CONFIG,
+    ...(importConcurrency !== undefined ? { importConcurrency } : {}),
+    chunkStorePath: join(dir, 'chunks.sqlite'),
+  })
+  fibers.push(fiber)
+  return { service: ctx.get('knowledge') as KnowledgeServiceType }
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 30_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error('timed out waiting for directory import')
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+}
+
+async function makeScanDir(name: string, files: Record<string, string>): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), `kb-import-${name}-`))
+  dirs.push(dir)
+  for (const [fileName, content] of Object.entries(files)) {
+    await writeFile(join(dir, fileName), content, 'utf8')
+  }
+  return dir
+}
+
+/** Content long enough to produce several 240-char chunks with headings. */
+function markdownFor(index: number): string {
+  const paragraphs: string[] = []
+  for (let p = 0; p < 4; p += 1) {
+    paragraphs.push(`## Section ${p + 1}\n\nDocument ${index} paragraph ${p + 1}: ` + `token${index}x${p} `.repeat(18).trim())
+  }
+  return `# Document ${index}\n\n` + paragraphs.join('\n\n')
+}
+
+function chunkSnapshot(service: KnowledgeServiceType, baseId: string): Array<{
+  fileName: string
+  status: string | undefined
+  embedded: boolean
+  chunks: Array<{ index: number; text: string; heading?: string; context?: string; embedding?: number[] }>
+}> {
+  return service.listDocuments(baseId)
+    .filter(doc => doc.sourceType === 'file')
+    .sort((left, right) => (left.fileName ?? left.title).localeCompare(right.fileName ?? right.title))
+    .map(doc => ({
+      fileName: doc.fileName ?? doc.title,
+      status: doc.status,
+      embedded: doc.embedded,
+      chunks: service.listChunks(doc.id).map(chunk => ({
+        index: chunk.index,
+        text: chunk.text,
+        ...(chunk.heading !== undefined ? { heading: chunk.heading } : {}),
+        ...(chunk.context !== undefined ? { context: chunk.context } : {}),
+        ...(chunk.embedding !== undefined ? { embedding: chunk.embedding } : {}),
+      })),
+    }))
+}
+
+describe('directory import concurrency', () => {
+  it('produces identical chunk content for concurrency 1 and 4', async () => {
+    const files = Object.fromEntries(Array.from({ length: 8 }, (_, index) => [`doc-${index}.md`, markdownFor(index)]))
+    const scanDir = await makeScanDir('equivalence', files)
+
+    const collect = async (concurrency: number) => {
+      const { service } = await mount(concurrency)
+      // Count how many documents are inside the per-document ingestion path at
+      // the same time. This is the actual pool bound, not just an outcome that
+      // could also be produced by a sequential loop.
+      const internals = service as unknown as {
+        ingestPathFile(baseId: string, sourcePath: string, fileName: string, parentDirectoryId?: string): Promise<unknown>
+      }
+      const ingestOnce = internals.ingestPathFile.bind(internals)
+      let active = 0
+      let peak = 0
+      internals.ingestPathFile = async (...args) => {
+        active += 1
+        peak = Math.max(peak, active)
+        try { return await ingestOnce(...args) } finally { active -= 1 }
+      }
+      const base = await service.createBase({ name: `c${concurrency}` })
+      const { jobId, total } = await service.importDirectory({ baseId: base.id, path: scanDir })
+      expect(total).toBe(8)
+      await waitFor(() => service.directoryImportStatus(jobId)?.done === true)
+      const job = service.directoryImportStatus(jobId)!
+      expect(job.errors).toEqual([])
+      expect(job.skipped).toBe(0)
+      expect(job.imported).toBe(8)
+      const snapshot = chunkSnapshot(service, base.id)
+      // Every document must be fully published (all chunks + all vectors).
+      expect(snapshot).toHaveLength(8)
+      for (const doc of snapshot) {
+        expect(doc.status).toBe('completed')
+        expect(doc.embedded).toBe(true)
+        expect(doc.chunks.length).toBeGreaterThan(1)
+        expect(doc.chunks.every(chunk => chunk.embedding !== undefined)).toBe(true)
+      }
+      return { snapshot, peak }
+    }
+
+    const sequential = await collect(1)
+    const concurrent = await collect(4)
+    expect(sequential.peak).toBe(1)
+    expect(concurrent.peak).toBe(4)
+    expect(concurrent.snapshot).toEqual(sequential.snapshot)
+  })
+
+  it('isolates failing files at concurrency 4 and reports them in file order', async () => {
+    const files: Record<string, string> = { '00-broken.md': '', '99-broken.md': '' }
+    for (let index = 0; index < 6; index += 1) files[`doc-${index}.md`] = markdownFor(index)
+    const scanDir = await makeScanDir('failure', files)
+
+    const { service } = await mount(4)
+    const base = await service.createBase({ name: 'isolation' })
+    const { jobId, total } = await service.importDirectory({ baseId: base.id, path: scanDir })
+    expect(total).toBe(8)
+    await waitFor(() => service.directoryImportStatus(jobId)?.done === true)
+    const job = service.directoryImportStatus(jobId)!
+
+    expect(job.imported).toBe(6)
+    expect(job.skipped).toBe(0)
+    // Workers finish out of order, but the failure ledger keeps file order.
+    expect(job.errors.map(entry => entry.file.split(/[\\/]/).pop())).toEqual(['00-broken.md', '99-broken.md'])
+    expect(job.errors.every(entry => /empty/i.test(entry.error))).toBe(true)
+    // The failed placeholders are removed and the six healthy documents are ready.
+    const snapshot = chunkSnapshot(service, base.id)
+    expect(snapshot.map(doc => doc.fileName)).toEqual(['doc-0.md', 'doc-1.md', 'doc-2.md', 'doc-3.md', 'doc-4.md', 'doc-5.md'])
+    for (const doc of snapshot) {
+      expect(doc.status).toBe('completed')
+      expect(doc.chunks.length).toBeGreaterThan(0)
+    }
+  })
+
+  it('keeps content dedupe correct when identical files import together', async () => {
+    const content = markdownFor(999)
+    const scanDir = await makeScanDir('duplicates', { 'dup-a.md': content, 'dup-b.md': content })
+
+    const { service } = await mount(4)
+    const base = await service.createBase({ name: 'duplicates' })
+    const { jobId, total } = await service.importDirectory({ baseId: base.id, path: scanDir })
+    expect(total).toBe(2)
+    await waitFor(() => service.directoryImportStatus(jobId)?.done === true)
+    const job = service.directoryImportStatus(jobId)!
+
+    // The per-base dedupe lock still admits exactly one of them; the other is a
+    // skip (not a failure) and leaves no placeholder or orphan chunks behind.
+    expect(job.imported).toBe(1)
+    expect(job.skipped).toBe(1)
+    expect(job.errors).toEqual([])
+    const docs = service.listDocuments(base.id).filter(doc => doc.sourceType === 'file')
+    expect(docs).toHaveLength(1)
+    expect(docs[0]?.status).toBe('completed')
+    expect(service.listChunks(docs[0]!.id).length).toBeGreaterThan(0)
+  })
+
+  it('stops scheduling new files when the job is cancelled', async () => {
+    const files = Object.fromEntries(Array.from({ length: 12 }, (_, index) => [`doc-${index}.md`, markdownFor(index)]))
+    const scanDir = await makeScanDir('cancel', files)
+
+    const { service } = await mount(2)
+    const base = await service.createBase({ name: 'cancel' })
+    const { jobId, total } = await service.importDirectory({ baseId: base.id, path: scanDir })
+    expect(total).toBe(12)
+    // Cancel immediately: only the files the pool already claimed may finish.
+    service.cancelDirectoryImport(jobId)
+    await waitFor(() => service.directoryImportStatus(jobId)?.done === true)
+    const job = service.directoryImportStatus(jobId)!
+
+    expect(job.cancelled).toBe(true)
+    const finished = job.imported + job.skipped + job.errors.length
+    expect(finished).toBeLessThan(total)
+    expect(finished).toBeLessThanOrEqual(2)
+    // Cancelled imports still leave the started documents fully committed, not
+    // half-written: the stored rows are exactly the imported count.
+    expect(job.imported).toBe(finished)
+    expect(service.listDocuments(base.id).filter(doc => doc.sourceType === 'file')).toHaveLength(job.imported)
+  })
+})

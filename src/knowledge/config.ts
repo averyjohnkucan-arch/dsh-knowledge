@@ -74,6 +74,13 @@ export interface Config {
   chunkTokenLimit: number
   /** Same-name conflict strategy for file imports: keep / replace / rename (Cherry's default). */
   conflictStrategy: 'keep' | 'replace' | 'rename'
+  /**
+   * How many independent documents one directory import may parse, chunk and
+   * embed at the same time (1–8, default 2). Overlapping documents keeps the
+   * embedding worker busy while another document is being parsed; each
+   * document still takes its own generation/chunk path and commits atomically.
+   */
+  importConcurrency?: number
   /** Auto-refresh URL documents older than this many hours (0 = off). */
   urlRefreshHours: number
   /** Image/table captioning: `off` / `openai` (vision chat API) / `ollama` (local VLM). */
@@ -199,6 +206,7 @@ export const Config: Schema<Config> = Schema.object({
   semanticChunkThreshold: Schema.number().default(0.75),
   chunkTokenLimit: Schema.number().default(0),
   conflictStrategy: Schema.union(['keep', 'replace', 'rename']).default('rename'),
+  importConcurrency: Schema.number().default(2),
   urlRefreshHours: Schema.number().default(0),
   imageCaptionProvider: Schema.union(['off', 'openai', 'ollama']).default('off'),
   imageCaptionModel: Schema.string().default(''),
@@ -238,6 +246,7 @@ export function resolveConfig(config: Config, overrides: ConfigOverrides): Knowl
   const chunkOverlap = clampInt(overrides.chunkOverlap ?? config.chunkOverlap, 0, chunkSize - 1, 0)
   const topK = clampInt(overrides.topK ?? config.topK, 1, 50, 6)
   const embeddingBatchSize = clampInt(overrides.embeddingBatchSize ?? config.embeddingBatchSize, 1, 512, 32)
+  const importConcurrency = clampInt(overrides.importConcurrency ?? config.importConcurrency, 1, 8, 2)
   const rrfVectorWeight = clampNumber(overrides.rrfVectorWeight ?? config.rrfVectorWeight, 0.1, 5, 1)
   const siblingChunks = clampInt(overrides.siblingChunks ?? config.siblingChunks, 0, 3, 1)
   return {
@@ -278,6 +287,7 @@ export function resolveConfig(config: Config, overrides: ConfigOverrides): Knowl
     semanticChunkThreshold: clampNumber(overrides.semanticChunkThreshold ?? config.semanticChunkThreshold, 0, 1, 0.75),
     chunkTokenLimit: clampInt(overrides.chunkTokenLimit ?? config.chunkTokenLimit, 0, 1_000_000, 0),
     conflictStrategy: overrides.conflictStrategy ?? config.conflictStrategy,
+    importConcurrency,
     urlRefreshHours: clampInt(overrides.urlRefreshHours ?? config.urlRefreshHours, 0, 24 * 365, 0),
     imageCaptionProvider: overrides.imageCaptionProvider ?? config.imageCaptionProvider,
     imageCaptionModel: overrides.imageCaptionModel ?? config.imageCaptionModel,
@@ -350,6 +360,7 @@ export function resolveConfigFor(config: Config, overrides: ConfigOverrides, bas
     semanticChunkThreshold: clampNumber(baseConfig.semanticChunkThreshold ?? resolved.semanticChunkThreshold, 0, 1, 0.75),
     chunkTokenLimit: clampInt(baseConfig.chunkTokenLimit ?? resolved.chunkTokenLimit, 0, 1_000_000, 0),
     conflictStrategy: baseConfig.conflictStrategy ?? resolved.conflictStrategy,
+    importConcurrency: clampInt(baseConfig.importConcurrency ?? resolved.importConcurrency, 1, 8, 2),
     urlRefreshHours: clampInt(baseConfig.urlRefreshHours ?? resolved.urlRefreshHours, 0, 24 * 365, 0),
     imageCaptionProvider: baseConfig.imageCaptionProvider ?? resolved.imageCaptionProvider,
     imageCaptionModel: baseConfig.imageCaptionModel ?? resolved.imageCaptionModel,
