@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.0
+
+- **Hardware-aware embeddings**: optional OpenVINO iGPU worker (`localEmbeddingDevice: igpu`, `ovModelDir`, `ovPython`), pinned to `GPU.0`; refuses the discrete GPU. Measured 6.1× on a 16-text batch with cosine 0.999981 vs CPU.
+- **Managed OvisOCR3 installer**: pinned release/manifest downloads with SHA-256 verification, private CPython/uv venv, staged install, progress/cancel/remove API (`/knowledge/ocr/install-status|install|install/cancel|remove`) and settings card; legacy installs are detected and never modified.
+- **Private bases**: any signed-in reader can create a base that only they can see; search/list/document/raw access are owner-filtered; admins cannot read private content.
+- **Admin usage analytics**: per-user storage/token/latency table, pie/bars/sparkline, `/knowledge/usage` + `/usage/timeseries`.
+- **Notifications**: in-app store and admin list; directory imports emit completion notices.
+- **Pipeline progress**: `/knowledge/pipeline` + panel bars for scan/import/extract/vectorize, current document, failures; `/knowledge/imports` job progress.
+- **Reliability**: deleting a base cancels its in-flight jobs/indexing before taking the base lock; startup rebuilds chunks for file documents left chunkless by an interrupted write; duplicate re-imports count as skipped; OCR is required for onboarding readiness.
+- **Prompts**: per-fact dual-link citations, verbatim blockquotes, DB-first retrieval, skills for document tasks, ask for a path instead of scanning unrelated folders.
+- Tests: 827 passing; known-environment failures limited to jsdom panel spec and startup-permission simulations.
+
 ## 0.8.1
 
 - **Adaptive automatic-retrieval count**: 1 passage when only one stands out, up to 6 when scores form a tight cluster (average ~3–4).
