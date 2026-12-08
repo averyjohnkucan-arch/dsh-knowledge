@@ -676,7 +676,7 @@ export class KnowledgeService extends Service {
     const resume = Promise.resolve(recovery).then(async ({ resume: resumeIds }) => {
       if (resumeIds.length === 0) return
       const resumeLimit = this.getConfig().autoRepairMaxDocuments ?? 2000
-      if (resumeLimit > 0 && resumeIds.length > resumeLimit) {
+      if (!KnowledgeService.shouldAutoRepairChunkless(resumeIds.length, resumeLimit)) {
         this.ctx.logger.warn(`knowledge: ${resumeIds.length} interrupted documents exceed autoRepairMaxDocuments=${resumeLimit}; skipping automatic resume (run a manual reindex when convenient)`)
         return
       }
