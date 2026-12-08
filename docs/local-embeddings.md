@@ -5,7 +5,7 @@ worker serves every device; `localEmbeddingDevice` controls selection.
 
 | Value | Behaviour |
 |---|---|
-| `auto` (default) | Try NPU, then Intel iGPU (`GPU.0`), then CPU. |
+| `auto` (default) | Single-text calls (search queries) use the NPU; batches use the Intel iGPU. Falls back NPU → iGPU → CPU. |
 | `npu` | Require NPU; error if unavailable. |
 | `igpu` | Require Intel iGPU; error if unavailable. |
 | `cpu` | Use the pure-Node ONNX path, no Python runtime. |
@@ -45,7 +45,8 @@ accelerated device is requested, the service logs a warning and keeps the CPU
 compiles static shapes, so the model is reshaped to one 512-token row and texts
 are embedded one at a time. iGPU and CPU keep dynamic batches.
 
-Measured on the development host (8 texts, 512-token limit): NPU 0.156 s/text
-after a 37 s compile; Intel iGPU 0.122 s/text; CPU 0.28 s/text. NPU wins on
-long single-text latency only marginally; it exists so embeddings can run
-without the GPU when the iGPU is busy with OCR.
+Measured on the development host: NPU 0.156 s/text (512-token rows, ~37 s first
+compile), Intel iGPU 0.122 s/text for 8-text batches, CPU 0.28 s/text. Bulk
+indexing therefore runs on the iGPU; single query embeddings run on the NPU,
+which keeps retrieval independent of OCR/GPU load. Forcing `npu` for bulk work
+works but is slower; `auto` is the intended setting.

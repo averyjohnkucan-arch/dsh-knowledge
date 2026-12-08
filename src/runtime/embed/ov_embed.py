@@ -5,17 +5,18 @@ Writes one JSON response per line:
     {"id": 1, "vectors": [[...]], "dims": 1024, "device": "NPU"}
 
 Device selection:
-  - "auto" (default): NPU, then Intel iGPU (GPU.0), then CPU.
-  - "npu", "igpu", "cpu": force that backend, erroring if unavailable.
+  - "auto" (default): interactive single-text requests (search queries) use the
+    NPU; batches (document indexing) use the Intel iGPU. Each falls back to the
+    next available backend: NPU, Intel iGPU (GPU.0), CPU.
+  - "npu", "igpu", "cpu": force that backend.
 The discrete GPU (GPU.1 / NVIDIA) is always rejected: embeddings never run
 there.
 
-The NPU plugin only accepts static shapes, so the model is reshaped to
-1 x 512 tokens for NPU and texts are embedded one at a time. The iGPU and
-CPU paths keep dynamic batching.
+The NPU plugin only compiles static shapes, so its graph is reshaped to one
+512-token row. The iGPU and CPU graphs keep dynamic batching.
 
-This worker talks to OpenVINO directly; it does not import PyTorch or
-optimum. The managed environment needs openvino, transformers and numpy.
+This worker talks to OpenVINO directly; it does not import PyTorch or optimum.
+The runtime needs openvino, transformers and numpy.
 """
 import json
 import sys
@@ -26,108 +27,116 @@ from transformers import AutoTokenizer
 
 MODEL_DIR = sys.argv[1]
 REQUESTED = (sys.argv[2] if len(sys.argv) > 2 else 'auto').strip().lower()
-
 MAX_LENGTH = 512
 
+core = ov.Core()
+tokenizer = AutoTokenizer.from_pretrained(MODEL_DIR)
 
-def is_discrete(name: str) -> bool:
-    return 'NVIDIA' in name.upper()
 
-
-def full_name(core: ov.Core, device: str) -> str:
+def full_name(device: str) -> str:
     try:
         return str(core.get_property(device, 'FULL_DEVICE_NAME'))
     except Exception:
         return device
 
 
-def choose_device(core: ov.Core, requested: str) -> str:
-    devices = list(core.available_devices)
-    if requested in ('npu', 'igpu', 'cpu'):
-        wanted = {'npu': 'NPU', 'igpu': 'GPU.0', 'cpu': 'CPU'}[requested]
-        if wanted not in devices:
-            raise SystemExit(f'{requested} requested but {wanted} is not available; devices={devices}')
-        if wanted == 'GPU.0' and is_discrete(full_name(core, wanted)):
-            raise SystemExit('GPU.0 reported a discrete GPU; refusing to use it')
-        return wanted
-    if requested == 'GPU.1':
-        raise SystemExit('GPU.1 is the discrete GPU; embeddings never run there')
-    order = ['NPU', 'GPU.0', 'CPU']
-    for device in order:
-        if device not in devices:
-            continue
-        if device == 'GPU.0' and is_discrete(full_name(core, device)):
-            continue
-        return device
-    raise SystemExit(f'no embedding device available; devices={devices}')
+def usable(device: str) -> bool:
+    if device not in core.available_devices:
+        return False
+    return not (device == 'GPU.0' and 'NVIDIA' in full_name(device).upper())
 
 
-core = ov.Core()
-DEVICE = choose_device(core, REQUESTED)
-tokenizer = AutoTokenizer.from_pretrained(MODEL_DIR)
-model = core.read_model(MODEL_DIR + '/openvino_model.xml')
-if DEVICE == 'NPU':
-    # The NPU plugin rejects dynamic shapes. Pin the graph to one 512-token row;
-    # each text is embedded separately below.
-    model.reshape({'input_ids': [1, MAX_LENGTH], 'attention_mask': [1, MAX_LENGTH]})
-compiled = core.compile_model(model, DEVICE)
-inputs = {port.get_any_name(): port for port in compiled.inputs}
-output = compiled.output(0)
+class Backend:
+    def __init__(self, device: str):
+        self.device = device
+        model = core.read_model(MODEL_DIR + '/openvino_model.xml')
+        if device == 'NPU':
+            model.reshape({'input_ids': [1, MAX_LENGTH], 'attention_mask': [1, MAX_LENGTH]})
+        self.compiled = core.compile_model(model, device)
+        self.inputs = {port.get_any_name(): port for port in self.compiled.inputs}
+        self.output = self.compiled.output(0)
+
+    def embed(self, texts):
+        items = [str(text) for text in texts]
+        if not items:
+            return np.zeros((0, 1024), dtype='float32')
+        if self.device == 'NPU':
+            rows = np.concatenate([self._one(text) for text in items], axis=0)
+            return normalize(rows)
+        encoded = tokenizer(items, padding=True, truncation=True, max_length=MAX_LENGTH, return_tensors='np')
+        feeds = {self.inputs[name]: encoded[name] for name in self.inputs}
+        hidden = self.compiled(feeds)[self.output]
+        last = encoded['attention_mask'].sum(axis=1) - 1
+        return normalize(hidden[np.arange(hidden.shape[0]), last])
+
+    def _one(self, text):
+        encoded = tokenizer([text], padding='max_length', truncation=True, max_length=MAX_LENGTH, return_tensors='np')
+        feeds = {self.inputs[name]: encoded[name] for name in self.inputs}
+        hidden = self.compiled(feeds)[self.output]
+        last = encoded['attention_mask'].sum(axis=1) - 1
+        return hidden[np.arange(hidden.shape[0]), last]
 
 
 def normalize(rows: np.ndarray) -> np.ndarray:
     return (rows / np.linalg.norm(rows, axis=1, keepdims=True)).astype('float32')
 
 
-def hidden_for(text: str) -> np.ndarray:
-    encoded = tokenizer(
-        [text],
-        padding='max_length' if DEVICE == 'NPU' else True,
-        truncation=True,
-        max_length=MAX_LENGTH,
-        return_tensors='np',
-    )
-    feeds = {inputs[name]: encoded[name] for name in inputs}
-    hidden = compiled(feeds)[output]
-    mask = encoded['attention_mask']
-    last = mask.sum(axis=1) - 1
-    return hidden[np.arange(hidden.shape[0]), last]
+def compile_named(name: str) -> Backend:
+    device = {'npu': 'NPU', 'igpu': 'GPU.0', 'cpu': 'CPU'}[name]
+    if not usable(device):
+        raise SystemExit(f'{name} requested but {device} is unavailable; devices={core.available_devices}')
+    return Backend(device)
 
 
-def embed(texts):
-    items = [str(text) for text in texts]
-    if DEVICE == 'NPU':
-        rows = np.concatenate([hidden_for(text) for text in items], axis=0) if items else np.zeros((0, 1024), dtype='float32')
-        return normalize(rows)
-    encoded = tokenizer(
-        items,
-        padding=True,
-        truncation=True,
-        max_length=MAX_LENGTH,
-        return_tensors='np',
-    )
-    feeds = {inputs[name]: encoded[name] for name in inputs}
-    hidden = compiled(feeds)[output]
-    mask = encoded['attention_mask']
-    last = mask.sum(axis=1) - 1
-    rows = hidden[np.arange(hidden.shape[0]), last]
-    return normalize(rows)
+def backend_list() -> list:
+    order = {'npu': ['npu'], 'igpu': ['igpu'], 'cpu': ['cpu']}
+    if REQUESTED in order:
+        return order[REQUESTED]
+    if REQUESTED == 'gpu.1':
+        raise SystemExit('GPU.1 is the discrete GPU; embeddings never run there')
+    return ['npu', 'igpu', 'cpu']
+
+
+backends = {}
+errors = {}
+for name in backend_list():
+    try:
+        backends[name] = compile_named(name)
+    except SystemExit as error:
+        errors[name] = str(error)
+    except Exception as error:  # unsupported shape/plugin, keep falling back
+        errors[name] = str(error)
+if not backends:
+    raise SystemExit(f'no embedding backend could be compiled: {errors}')
+
+
+def pick(count: int) -> tuple:
+    if REQUESTED == 'auto':
+        preferred = ['npu', 'igpu'] if count <= 1 else ['igpu', 'npu']
+        for name in preferred:
+            if name in backends:
+                return name, backends[name]
+    name = next(iter(backends))
+    return name, backends[name]
 
 
 for line in sys.stdin:
     line = line.strip()
     if not line:
         continue
+    request = None
     try:
         request = json.loads(line)
-        vectors = embed(request.get('texts') or [])
+        texts = request.get('texts') or []
+        name, backend = pick(len(texts))
+        vectors = backend.embed(texts)
         sys.stdout.write(json.dumps({
             'id': request.get('id'),
             'vectors': vectors.tolist(),
             'dims': int(vectors.shape[1]),
-            'device': DEVICE,
+            'device': backend.device,
         }) + '\n')
         sys.stdout.flush()
     except Exception as error:  # keep the worker alive for the next request
-        sys.stdout.write(json.dumps({'id': request.get('id'), 'error': str(error)}) + '\n')
+        sys.stdout.write(json.dumps({'id': request.get('id') if request else None, 'error': str(error)}) + '\n')
         sys.stdout.flush()
