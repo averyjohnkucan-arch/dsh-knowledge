@@ -175,6 +175,17 @@ export function RagConfigPanel(props: PanelProps): JSX.Element {
     return () => { cancelled = true }
   }, [api, canManageShared])
 
+  const toggleUser = (userId: string, disabled: boolean): void => {
+    if (typeof api.setUserControls !== 'function') return
+    void api.setUserControls(userId, { disabled })
+      .then(() => api.usage())
+      .then(overview => {
+        setUsageOverview(overview)
+        setUsageState('ready')
+      })
+      .catch(() => undefined)
+  }
+
   useEffect(() => {
     if (!canManageShared || typeof api.notifications !== 'function') return
     let cancelled = false
@@ -836,7 +847,7 @@ export function RagConfigPanel(props: PanelProps): JSX.Element {
           <Section title={t('usage')} hint={t('usageHint')}>
             {usageState === 'loading' && <div style={style.empty}>{t('usageLoading')}</div>}
             {usageState === 'error' && <div style={style.error}>{t('usageLoadFailed')}</div>}
-            {usageState === 'ready' && usageOverview !== null && usageBody(usageOverview, usageSeries, t)}
+            {usageState === 'ready' && usageOverview !== null && usageBody(usageOverview, usageSeries, t, toggleUser)}
             {notifications.length > 0 && (
               <div style={{ marginTop: 18 }}>
                 <h3 style={{ fontSize: 14, fontWeight: 600, margin: '0 0 8px', color: C.text }}>Notifications</h3>
@@ -1307,7 +1318,7 @@ function usageSparkline(series: UsageTimeseriesPoint[], t: Translate): JSX.Eleme
 
 /** Totals, per-user table and the three charts. A plain function (not a
  *  component) so it stays a pure projection of the two admin responses. */
-function usageBody(overview: UsageOverview, series: UsageTimeseriesPoint[], t: Translate): JSX.Element {
+function usageBody(overview: UsageOverview, series: UsageTimeseriesPoint[], t: Translate, onToggleUser: (userId: string, disabled: boolean) => void): JSX.Element {
   if (overview.users.length === 0) return <div style={style.empty}>{t('usageEmpty')}</div>
   const avgMs = overview.totals.searches === 0 ? 0 : Math.round(overview.totals.totalMs / overview.totals.searches)
   const stats: Array<{ label: string; value: string }> = [
@@ -1338,6 +1349,9 @@ function usageBody(overview: UsageOverview, series: UsageTimeseriesPoint[], t: T
               <th scope="col" style={usageTableHeadRight}>{t('usageTokens')}</th>
               <th scope="col" style={usageTableHeadRight}>{t('usageAvgLatency')}</th>
               <th scope="col" style={usageTableHeadRight}>{t('usageLastSeen')}</th>
+              <th scope="col" style={usageTableHeadRight}>Status</th>
+              <th scope="col" style={usageTableHeadRight}>Limit</th>
+              <th scope="col" style={usageTableHeadRight}>Actions</th>
             </tr>
           </thead>
           <tbody>
@@ -1353,6 +1367,18 @@ function usageBody(overview: UsageOverview, series: UsageTimeseriesPoint[], t: T
                 <td style={usageTableCellRight}>{user.tokens.toLocaleString()}</td>
                 <td style={usageTableCellRight}>{user.avgMs} ms</td>
                 <td style={usageTableCellRight}>{user.lastAt > 0 ? new Date(user.lastAt).toLocaleDateString() : '—'}</td>
+                <td style={usageTableCellRight}>{user.disabled === true ? 'Disabled' : 'Active'}</td>
+                <td style={usageTableCellRight}>{user.storageLimitBytes === undefined ? '—' : formatStorageGb(user.storageLimitBytes)}</td>
+                <td style={usageTableCellRight}>
+                  <button
+                    type="button"
+                    className="kb-ghost"
+                    onClick={() => onToggleUser(user.userId, user.disabled !== true)}
+                    style={{ fontSize: 11, padding: '2px 8px' }}
+                  >
+                    {user.disabled === true ? 'Enable' : 'Disable'}
+                  </button>
+                </td>
               </tr>
             ))}
           </tbody>

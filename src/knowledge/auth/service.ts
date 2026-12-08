@@ -157,7 +157,9 @@ export class AuthService {
   /** Resolve the caller from the session cookie (or the trusted local admin). */
   authenticate(req: { headers: { cookie?: string } }): SessionUser | undefined {
     if (this.mode() === 'none') return this.localAdminUser()
-    return this.sessions.get(tokenFromCookie(req.headers.cookie))?.user
+    const user = this.sessions.get(tokenFromCookie(req.headers.cookie))?.user
+    if (user !== undefined && this.accountDisabled(user.id)) return undefined
+    return user
   }
 
   /** Resolve a raw session token (internal callers/tests). */
@@ -245,8 +247,13 @@ export class AuthService {
         this.recordFailure(throttleUser, peer)
         throw new AuthError(403, 'no_permissions', 'Your account is not in a Knowledge group')
       }
+      const accountId = result.principal.toLowerCase()
+      if (this.accountDisabled(accountId)) {
+        await this.ad.dispose(ticket).catch(() => undefined)
+        throw new AuthError(403, 'account_disabled', 'Your account is disabled by an administrator')
+      }
       user = {
-        id: result.principal.toLowerCase(),
+        id: accountId,
         name: result.principal,
         kind: 'ad',
         groups,
@@ -259,6 +266,11 @@ export class AuthService {
     const record = this.sessions.create(user, ttlMs)
     this.failures.delete(attemptKey(throttleUser, peer))
     return { token: record.token, expiresAt: record.expiresAt, user, maxAgeSeconds }
+  }
+
+  /** A disabled account loses its sessions and cannot sign in again. */
+  private accountDisabled(userId: string): boolean {
+    return this.deps.store()?.managedUser(userId)?.disabled === true
   }
 
   /** Invalidate one session and its Kerberos ticket cache. */

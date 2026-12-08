@@ -4667,8 +4667,19 @@ export class KnowledgeService extends Service {
         user.storageBytes += document.charCount + document.chunkCount * (1024 * 4 + 256) + 512
       }
     }
+    const managed = new Map(store.listManagedUsers().map(entry => [entry.userId, entry]))
+    for (const userId of managed.keys()) entry(userId)
     const users = [...stat.entries()]
-      .map(([userId, value]) => ({ userId, ...value, avgMs: value.searches === 0 ? 0 : Math.round(value.totalMs / value.searches) }))
+      .map(([userId, value]) => {
+        const controls = managed.get(userId)
+        return {
+          userId,
+          ...value,
+          avgMs: value.searches === 0 ? 0 : Math.round(value.totalMs / value.searches),
+          disabled: controls?.disabled ?? false,
+          ...(controls?.storageLimitBytes === undefined ? {} : { storageLimitBytes: controls.storageLimitBytes }),
+        }
+      })
       .sort((a, b) => b.storageBytes - a.storageBytes || b.lastAt - a.lastAt)
     const totals = users.reduce((acc, user) => ({
       users: acc.users + 1,
@@ -4681,6 +4692,69 @@ export class KnowledgeService extends Service {
       chunks: acc.chunks + user.chunks,
     }), { users: 0, searches: 0, tokens: 0, totalMs: 0, storageBytes: 0, bases: 0, documents: 0, chunks: 0 })
     return { users, totals }
+  }
+
+  /** Admin view of accounts: metered usage plus explicit enable/disable and quota controls. */
+  adminUsers(): Array<{
+    userId: string
+    searches: number
+    tokens: number
+    totalMs: number
+    avgMs: number
+    lastAt: number
+    storageBytes: number
+    bases: number
+    documents: number
+    chunks: number
+    disabled: boolean
+    storageLimitBytes?: number
+  }> {
+    const store = this.requireStore()
+    const overview = this.usageOverview()
+    const managed = new Map(store.listManagedUsers().map(entry => [entry.userId, entry]))
+    const ids = new Set<string>([...overview.users.map(user => user.userId), ...managed.keys()])
+    return [...ids].map(userId => {
+      const usage = overview.users.find(user => user.userId === userId)
+      const controls = managed.get(userId)
+      return {
+        userId,
+        searches: usage?.searches ?? 0,
+        tokens: usage?.tokens ?? 0,
+        totalMs: usage?.totalMs ?? 0,
+        avgMs: usage?.avgMs ?? 0,
+        lastAt: usage?.lastAt ?? 0,
+        storageBytes: usage?.storageBytes ?? 0,
+        bases: usage?.bases ?? 0,
+        documents: usage?.documents ?? 0,
+        chunks: usage?.chunks ?? 0,
+        disabled: controls?.disabled ?? false,
+        ...(controls?.storageLimitBytes === undefined ? {} : { storageLimitBytes: controls.storageLimitBytes }),
+      }
+    }).sort((a, b) => b.storageBytes - a.storageBytes || b.lastAt - a.lastAt)
+  }
+
+  /** Admin action: disable an account or pin a storage ceiling for it. */
+  setUserControls(userId: string, controls: { disabled?: boolean; storageLimitBytes?: number | null }, actor?: SessionUser): void {
+    const id = String(userId ?? '').trim()
+    if (id === '') throw new Error('a user id is required')
+    const disabled = controls.disabled
+    const limit = controls.storageLimitBytes
+    if (disabled === undefined && limit === undefined) {
+      throw new Error('nothing to update: pass disabled and/or storageLimitBytes')
+    }
+    if (limit !== undefined && limit !== null) {
+      if (!Number.isFinite(limit) || limit < 0) throw new Error('storageLimitBytes must be zero or a positive number')
+    }
+    this.requireStore().setManagedUser(id, {
+      ...(disabled === undefined ? {} : { disabled }),
+      ...(limit === undefined ? {} : { storageLimitBytes: limit }),
+    })
+    this.ctx.logger.info(`knowledge: user controls changed for ${id} by ${actor?.id ?? 'system'} disabled=${String(disabled ?? 'unchanged')} limit=${limit === undefined ? 'unchanged' : limit === null ? 'none' : limit}`)
+  }
+
+  /** Storage ceiling for one user, if an admin pinned one. */
+  storageLimitFor(userId: string): number | undefined {
+    return this.requireStore().managedUser(userId)?.storageLimitBytes
   }
 
   /** Base list visible to one principal (AD hides unreachable SMB bases). */

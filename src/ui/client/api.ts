@@ -492,6 +492,8 @@ export interface UsageOverviewUser {
   bases: number
   documents: number
   chunks: number
+  disabled?: boolean
+  storageLimitBytes?: number
 }
 
 export interface UsageOverviewTotals {
@@ -886,6 +888,10 @@ export class KnowledgeApi {
 
   usage(): Promise<UsageOverview> {
     return this.call('GET', '/usage')
+  }
+
+  setUserControls(userId: string, controls: { disabled?: boolean; storageLimitBytes?: number | null }): Promise<unknown> {
+    return this.call('PATCH', `/admin/users/${encodeURIComponent(userId)}`, controls)
   }
 
   /** Admin daily search buckets for the last `days` UTC days. */

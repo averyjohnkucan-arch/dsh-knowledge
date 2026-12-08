@@ -463,6 +463,7 @@ export class ChunkDatabase implements RetrievalLane {
     this.db.exec('CREATE TABLE IF NOT EXISTS usage_event (user_id TEXT NOT NULL, kind TEXT NOT NULL, at INTEGER NOT NULL, tokens INTEGER NOT NULL DEFAULT 0, ms INTEGER NOT NULL DEFAULT 0)')
     this.db.exec('CREATE INDEX IF NOT EXISTS usage_event_user ON usage_event(user_id, at)')
     this.db.exec('CREATE TABLE IF NOT EXISTS notification (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, at INTEGER NOT NULL, read INTEGER NOT NULL DEFAULT 0)')
+    this.db.exec('CREATE TABLE IF NOT EXISTS managed_user (user_id TEXT PRIMARY KEY, disabled INTEGER NOT NULL DEFAULT 0, storage_limit_bytes INTEGER, updated_at INTEGER NOT NULL)')
     this.db.exec('CREATE INDEX IF NOT EXISTS notification_user ON notification(user_id, at)')
     if (this.readMeta('fts_rowid_migrated') === '1') return
 
@@ -551,6 +552,41 @@ export class ChunkDatabase implements RetrievalLane {
       buckets.push(byDate.get(date) ?? { date, searches: 0, tokens: 0, totalMs: 0 })
     }
     return buckets
+  }
+
+  managedUser(userId: string): { userId: string; disabled: boolean; storageLimitBytes?: number } | undefined {
+    const row = this.db.prepare('SELECT user_id, disabled, storage_limit_bytes FROM managed_user WHERE user_id = ?').get(userId) as
+      | { user_id: string; disabled: number; storage_limit_bytes: number | null }
+      | undefined
+    if (row === undefined) return undefined
+    return {
+      userId: row.user_id,
+      disabled: row.disabled !== 0,
+      ...(row.storage_limit_bytes === null ? {} : { storageLimitBytes: row.storage_limit_bytes }),
+    }
+  }
+
+  listManagedUsers(): Array<{ userId: string; disabled: boolean; storageLimitBytes?: number }> {
+    const rows = this.db.prepare('SELECT user_id, disabled, storage_limit_bytes FROM managed_user ORDER BY user_id').all() as Array<{
+      user_id: string
+      disabled: number
+      storage_limit_bytes: number | null
+    }>
+    return rows.map(row => ({
+      userId: row.user_id,
+      disabled: row.disabled !== 0,
+      ...(row.storage_limit_bytes === null ? {} : { storageLimitBytes: row.storage_limit_bytes }),
+    }))
+  }
+
+  setManagedUser(userId: string, controls: { disabled?: boolean; storageLimitBytes?: number | null }): void {
+    const existing = this.managedUser(userId)
+    const disabled = controls.disabled ?? existing?.disabled ?? false
+    const limit = controls.storageLimitBytes === undefined ? existing?.storageLimitBytes ?? null : controls.storageLimitBytes
+    const normalizedLimit = limit === null || !Number.isFinite(limit) ? null : Math.max(0, Math.floor(limit))
+    this.db.prepare(
+      'INSERT INTO managed_user (user_id, disabled, storage_limit_bytes, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET disabled = excluded.disabled, storage_limit_bytes = excluded.storage_limit_bytes, updated_at = excluded.updated_at',
+    ).run(userId, disabled ? 1 : 0, normalizedLimit, Date.now())
   }
 
   addNotification(notification: { id: string; userId: string; kind: string; title: string; body: string; at: number }): void {

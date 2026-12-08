@@ -200,6 +200,9 @@ export interface Store {
   chunkCountsByDoc(baseIds: readonly string[]): Map<string, number>
   recordUsage(userId: string, kind: string, tokens: number, ms: number): void
   usageSummary(): Array<{ userId: string; kind: string; count: number; tokens: number; totalMs: number; lastAt: number }>
+  managedUser(userId: string): { userId: string; disabled: boolean; storageLimitBytes?: number } | undefined
+  listManagedUsers(): Array<{ userId: string; disabled: boolean; storageLimitBytes?: number }>
+  setManagedUser(userId: string, controls: { disabled?: boolean; storageLimitBytes?: number | null }): void
   addNotification(notification: { id: string; userId: string; kind: string; title: string; body: string; at: number }): void
   listNotifications(userId: string, limit?: number): Array<{ id: string; userId: string; kind: string; title: string; body: string; at: number; read: boolean }>
   markNotificationRead(id: string, userId: string): void
@@ -671,6 +674,18 @@ class DomainStore implements Store {
     return this.chunkDb.usageSummary()
   }
 
+  managedUser(userId: string): { userId: string; disabled: boolean; storageLimitBytes?: number } | undefined {
+    return this.chunkDb.managedUser(userId)
+  }
+
+  listManagedUsers(): Array<{ userId: string; disabled: boolean; storageLimitBytes?: number }> {
+    return this.chunkDb.listManagedUsers()
+  }
+
+  setManagedUser(userId: string, controls: { disabled?: boolean; storageLimitBytes?: number | null }): void {
+    this.chunkDb.setManagedUser(userId, controls)
+  }
+
   addNotification(notification: { id: string; userId: string; kind: string; title: string; body: string; at: number }): void {
     this.chunkDb.addNotification(notification)
   }
@@ -1135,6 +1150,23 @@ class MemoryStore implements Store {
 
   usageSummary(): Array<{ userId: string; kind: string; count: number; tokens: number; totalMs: number; lastAt: number }> {
     return []
+  }
+
+  private readonly managedUsers = new Map<string, { userId: string; disabled: boolean; storageLimitBytes?: number }>()
+
+  managedUser(userId: string): { userId: string; disabled: boolean; storageLimitBytes?: number } | undefined {
+    return this.managedUsers.get(userId)
+  }
+
+  listManagedUsers(): Array<{ userId: string; disabled: boolean; storageLimitBytes?: number }> {
+    return [...this.managedUsers.values()]
+  }
+
+  setManagedUser(userId: string, controls: { disabled?: boolean; storageLimitBytes?: number | null }): void {
+    const existing = this.managedUsers.get(userId)
+    const disabled = controls.disabled ?? existing?.disabled ?? false
+    const limit = controls.storageLimitBytes === undefined ? existing?.storageLimitBytes : controls.storageLimitBytes ?? undefined
+    this.managedUsers.set(userId, { userId, disabled, ...(limit === undefined ? {} : { storageLimitBytes: limit }) })
   }
 
   addNotification(_notification: { id: string; userId: string; kind: string; title: string; body: string; at: number }): void {}

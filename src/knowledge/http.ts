@@ -432,6 +432,36 @@ async function route(
     return undefined
   }
 
+  // /admin/users — account controls (enable/disable, storage ceiling).
+  if (segments[0] === 'admin' && segments[1] === 'users') {
+    if (!user.permissions.includes('settings')) {
+      throw new AuthError(403, 'forbidden', 'User administration requires the settings permission')
+    }
+    if (segments.length === 2 && method === 'GET') return service.adminUsers()
+    if (segments.length === 3 && method === 'PATCH') {
+      const target = String(segments[2] ?? '').trim()
+      if (target === '') throw new InvalidRequestError('a user id is required')
+      if (typeof body !== 'object' || body === null) throw new InvalidRequestError('a JSON object is required')
+      const raw = body as { disabled?: unknown; storageLimitBytes?: unknown }
+      const controls: { disabled?: boolean; storageLimitBytes?: number | null } = {}
+      if (raw.disabled !== undefined) {
+        if (typeof raw.disabled !== 'boolean') throw new InvalidRequestError('disabled must be a boolean')
+        controls.disabled = raw.disabled
+      }
+      if (raw.storageLimitBytes !== undefined) {
+        if (raw.storageLimitBytes === null) controls.storageLimitBytes = null
+        else if (typeof raw.storageLimitBytes === 'number' && Number.isFinite(raw.storageLimitBytes) && raw.storageLimitBytes >= 0) controls.storageLimitBytes = Math.floor(raw.storageLimitBytes)
+        else throw new InvalidRequestError('storageLimitBytes must be a non-negative number or null')
+      }
+      if (controls.disabled === undefined && controls.storageLimitBytes === undefined) {
+        throw new InvalidRequestError('pass disabled and/or storageLimitBytes')
+      }
+      service.setUserControls(target, controls, user)
+      return { userId: target, disabled: controls.disabled, storageLimitBytes: controls.storageLimitBytes }
+    }
+    return undefined
+  }
+
   // /pipeline — richer per-base progress for the review page.
   if (segments[0] === 'pipeline' && segments.length === 1 && method === 'GET') {
     const baseId = query.get('baseId')
@@ -754,6 +784,24 @@ async function route(
         // caller looking for the wrong problem.
         if (!Array.isArray(bodyRequest.files)) {
           throw new InvalidRequestError('files-batch requires a "files" array')
+        }
+        // Quota applies to the owner's own private files. The estimate uses the
+        // same accounting as the admin dashboard, so the number the admin sees
+        // is the number that is enforced.
+        if (!user.permissions.includes('settings') && service.baseOwnedBy(user, baseId)) {
+          const limit = service.storageLimitFor(user.id)
+          if (limit !== undefined) {
+            const incoming = bodyRequest.files.reduce((total, file) => {
+              const encoded = typeof file === 'object' && file !== null && typeof (file as AddFilesItem).contentBase64 === 'string'
+                ? (file as AddFilesItem).contentBase64!.length
+                : 0
+              return total + Math.ceil(encoded * 0.75)
+            }, 0)
+            const used = service.usageOverview().users.find(entry => entry.userId === user.id)?.storageBytes ?? 0
+            if (used + incoming > limit) {
+              throw new AuthError(413, 'storage_quota_exceeded', `This account's storage limit does not allow ${incoming} more bytes`)
+            }
+          }
         }
         return service.addFiles({
           baseId,
