@@ -346,6 +346,14 @@ export class ChunkDatabase implements RetrievalLane {
     this.db.exec('PRAGMA journal_mode = WAL')
     this.db.exec('PRAGMA synchronous = NORMAL')
     this.db.exec('PRAGMA foreign_keys = OFF')
+    // Surface a damaged database before any write path touches it. A failed
+    // quick_check is repair work for an operator, never something to fix by
+    // rewriting indexes over possibly corrupt pages.
+    const quickCheck = this.db.prepare('PRAGMA quick_check').get() as Record<string, unknown> | undefined
+    const quickCheckValue = quickCheck === undefined ? 'ok' : String(Object.values(quickCheck)[0] ?? 'ok')
+    if (quickCheckValue !== 'ok') {
+      console.warn(`dsh-knowledge: SQLite quick_check reported ${quickCheckValue}; run an integrity check before relying on this store`)
+    }
     // Abort long synchronous scans from inside SQLite itself. AbortSignal
     // timers cannot fire while DatabaseSync blocks the JS event loop, so the
     // non-deterministic row guard checks the absolute deadline during VM
