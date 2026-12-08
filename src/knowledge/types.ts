@@ -153,7 +153,7 @@ export interface BaseConfig {
   readonly rerankBaseUrl?: string
   readonly rerankApiKey?: string
   /** Total local rerank budget, including queue wait (10–300 seconds). */
-  readonly localEmbeddingDevice?: 'cpu' | 'igpu'
+  readonly localEmbeddingDevice?: 'auto' | 'npu' | 'igpu' | 'cpu'
   readonly ovModelDir?: string
   readonly ovPython?: string
   readonly localRerankTimeoutMs?: number
@@ -462,7 +462,7 @@ export interface KnowledgeConfig {
   readonly rerankBaseUrl: string
   readonly rerankApiKey: string
   /** Total local rerank budget, including queue wait (10–300 seconds). */
-  readonly localEmbeddingDevice?: 'cpu' | 'igpu'
+  readonly localEmbeddingDevice?: 'auto' | 'npu' | 'igpu' | 'cpu'
   readonly ovModelDir?: string
   readonly ovPython?: string
   readonly localRerankTimeoutMs: number

@@ -44,7 +44,7 @@ import {
   setLocalWorkerIdleTimeoutMs,
   setLocalEmbedOverride,
 } from './embed.js'
-import { IgpuEmbedder, defaultIgpuWorkerPath, resolveIgpuModelDir } from './igpu-embed.js'
+import { IgpuEmbedder, defaultIgpuWorkerPath, resolveIgpuModelDir, resolveIgpuPython } from './igpu-embed.js'
 import type { LocalModelStatus } from './embed.js'
 import { cancelLocalModelDownload, deleteLocalModel, downloadLocalModel, hasActiveLocalRerankDownload, listLocalModels, LOCAL_MODELS, registerCustomLocalReranker, selfTestLocalModel } from './localModels.js'
 import type { LocalModelSummary } from './localModels.js'
@@ -473,27 +473,27 @@ export class KnowledgeService extends Service {
   /** Route local embeddings through the Intel iGPU when configured. */
   private configureIgpuEmbedding(): void {
     const config = this.getConfig()
-    if (config.embeddingProvider !== 'local' || config.localEmbeddingDevice !== 'igpu') {
+    if (config.embeddingProvider !== 'local' || config.localEmbeddingDevice === 'cpu' || config.localEmbeddingDevice === undefined) {
       setLocalEmbedOverride(null)
       return
     }
     const modelDir = resolveIgpuModelDir(config.ovModelDir ?? '')
     if (modelDir === undefined) {
-      this.ctx.logger.warn('knowledge: iGPU embeddings requested but no OpenVINO model directory is configured; using CPU')
+      this.ctx.logger.warn('knowledge: iGPU embeddings requested but no OpenVINO model was found (set ovModelDir or place one under <DSH_HOME>/storages/knowledge-igpu/model); using CPU')
       return
     }
     const embedder = new IgpuEmbedder({
-      python: (config.ovPython ?? '').trim() || '/tmp/ov/bin/python',
+      python: resolveIgpuPython(config.ovPython ?? ''),
       modelDir,
       workerPath: defaultIgpuWorkerPath(),
-      device: 'GPU.0',
+      device: config.localEmbeddingDevice,
     })
     setLocalEmbedOverride(texts => embedder.embed(texts))
     this.ctx.effect(() => () => {
       setLocalEmbedOverride(null)
       void embedder.dispose()
     }, 'knowledge: iGPU embed worker')
-    this.ctx.logger.info('knowledge: embeddings accelerated on Intel iGPU (GPU.0)')
+    this.ctx.logger.info(`knowledge: local embeddings accelerated on OpenVINO (${config.localEmbeddingDevice})`)
   }
 
   /**

@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { existsSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -126,7 +127,30 @@ export function defaultIgpuWorkerPath(): string {
   return join(root, 'lib', 'runtime', 'embed', 'ov_embed.py')
 }
 
+/** Managed location for the OpenVINO model and its virtual environment. */
+function managedIgpuRoot(): string {
+  const home = process.env.DSH_HOME?.trim() !== undefined && process.env.DSH_HOME?.trim() !== ''
+    ? process.env.DSH_HOME.trim()
+    : join(homedir(), '.dsh')
+  return join(home, 'storages', 'knowledge-igpu')
+}
+
 export function resolveIgpuModelDir(configured: string): string | undefined {
-  if (configured !== '' && existsSync(join(configured, 'openvino_model.xml'))) return configured
+  const candidates: string[] = []
+  if (configured !== '') candidates.push(configured)
+  candidates.push(join(managedIgpuRoot(), 'model'))
+  for (const directory of candidates) {
+    if (existsSync(join(directory, 'openvino_model.xml'))) return directory
+  }
   return undefined
+}
+
+export function resolveIgpuPython(configured: string): string {
+  const candidates: string[] = []
+  if (configured.trim() !== '') candidates.push(configured.trim())
+  candidates.push(join(managedIgpuRoot(), 'venv', 'bin', 'python'), '/tmp/ov/bin/python')
+  for (const executable of candidates) {
+    if (existsSync(executable)) return executable
+  }
+  return candidates[0] ?? '/tmp/ov/bin/python'
 }

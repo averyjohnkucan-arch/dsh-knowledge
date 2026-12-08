@@ -23,7 +23,7 @@ export interface Config {
   rerankBaseUrl: string
   rerankApiKey: string
   /** Total local rerank budget, including queue wait (10–300 seconds). */
-  localEmbeddingDevice?: 'cpu' | 'igpu'
+  localEmbeddingDevice?: 'auto' | 'npu' | 'igpu' | 'cpu'
   ovModelDir?: string
   ovPython?: string
   localRerankTimeoutMs: number
@@ -175,7 +175,7 @@ export const Config: Schema<Config> = Schema.object({
   rerankCandidates: Schema.number().default(0),
   rerankBaseUrl: Schema.string().default(''),
   rerankApiKey: Schema.string().default(''),
-  localEmbeddingDevice: Schema.union(['cpu', 'igpu']).default('cpu'),
+  localEmbeddingDevice: Schema.union(['auto', 'npu', 'igpu', 'cpu']).default('auto'),
   ovModelDir: Schema.string().default(''),
   ovPython: Schema.string().default(''),
   localRerankTimeoutMs: Schema.number().default(60000),
@@ -260,7 +260,7 @@ export function resolveConfig(config: Config, overrides: ConfigOverrides): Knowl
     rerankCandidates: overrides.rerankCandidates ?? config.rerankCandidates,
     rerankBaseUrl: overrides.rerankBaseUrl ?? config.rerankBaseUrl,
     rerankApiKey,
-    localEmbeddingDevice: overrides.localEmbeddingDevice ?? config.localEmbeddingDevice ?? 'cpu',
+    localEmbeddingDevice: overrides.localEmbeddingDevice ?? config.localEmbeddingDevice ?? 'auto',
     ovModelDir: overrides.ovModelDir ?? config.ovModelDir ?? '',
     ovPython: overrides.ovPython ?? config.ovPython ?? '',
     localRerankTimeoutMs: clampInt(overrides.localRerankTimeoutMs ?? config.localRerankTimeoutMs, 10_000, 300_000, 60_000),
@@ -336,7 +336,7 @@ export function resolveConfigFor(config: Config, overrides: ConfigOverrides, bas
     rerankCandidates: baseConfig.rerankCandidates ?? resolved.rerankCandidates,
     rerankBaseUrl: baseConfig.rerankBaseUrl ?? resolved.rerankBaseUrl,
     rerankApiKey: baseConfig.rerankApiKey ?? resolved.rerankApiKey,
-    localEmbeddingDevice: baseConfig.localEmbeddingDevice ?? resolved.localEmbeddingDevice ?? 'cpu',
+    localEmbeddingDevice: baseConfig.localEmbeddingDevice ?? resolved.localEmbeddingDevice ?? 'auto',
     ovModelDir: baseConfig.ovModelDir ?? resolved.ovModelDir ?? '',
     ovPython: baseConfig.ovPython ?? resolved.ovPython ?? '',
     localRerankTimeoutMs: clampInt(baseConfig.localRerankTimeoutMs ?? resolved.localRerankTimeoutMs, 10_000, 300_000, 60_000),
