@@ -4213,11 +4213,11 @@ export class KnowledgeService extends Service {
   }
 
   notifications(userId: string, limit = 50): Array<{ id: string; userId: string; kind: string; title: string; body: string; at: number; read: boolean }> {
-    return this.requireStore().listNotifications(userId, limit)
+    return this.requireStore().listNotifications(this.authMode === 'none' ? 'public' : userId, limit)
   }
 
   markNotificationRead(id: string, userId: string): void {
-    this.requireStore().markNotificationRead(id, userId)
+    this.requireStore().markNotificationRead(id, this.authMode === 'none' ? 'public' : userId)
   }
 
   /** Admin usage summary (per user/kind counts, tokens, total ms). */

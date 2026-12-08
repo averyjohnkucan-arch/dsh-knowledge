@@ -410,6 +410,16 @@ async function route(
     return undefined
   }
 
+  // /notifications — in-app notices for the signed-in user's own long jobs.
+  if (segments[0] === 'notifications') {
+    if (segments.length === 1 && method === 'GET') return service.notifications(user?.id ?? 'public')
+    if (segments.length === 3 && segments[2] === 'read' && method === 'POST') {
+      service.markNotificationRead(segments[1]!, user?.id ?? 'public')
+      return { read: true }
+    }
+    return undefined
+  }
+
   // /local-model-status?model=...
   if (segments[0] === 'local-model-status' && method === 'GET') {
     return service.getLocalModelStatus(query.get('model') ?? undefined)
