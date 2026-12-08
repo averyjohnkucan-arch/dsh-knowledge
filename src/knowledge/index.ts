@@ -386,7 +386,7 @@ export class KnowledgeService extends Service {
     message => this.warn(message),
   )
   private artifacts = new ArtifactRepository()
-  private readonly processingQueue = new ProcessingQueue()
+  private processingQueue = new ProcessingQueue()
   private readonly processingProgress = new Map<string, ProcessingProgress>()
   private readonly processingControllers = new Map<string, AbortController>()
   /** Authentication/session authority for the HTTP panel. */
@@ -563,6 +563,7 @@ export class KnowledgeService extends Service {
     // Terminate the local-model inference worker on teardown so a loaded
     // ~600MB model can never outlive the plugin (Cherry: lifecycle-managed worker).
     this.ctx.effect(() => () => disposeLocalModelWorker(), 'knowledge: dispose local model worker')
+    this.processingQueue = new ProcessingQueue(Math.min(8, this.getConfig().importConcurrency ?? 2))
     void this.autoProvisionLocalModels()
     this.configureIgpuEmbedding()
     void this.repairChunklessDocuments()
