@@ -23,6 +23,9 @@ export interface Config {
   rerankBaseUrl: string
   rerankApiKey: string
   /** Total local rerank budget, including queue wait (10–300 seconds). */
+  localEmbeddingDevice?: 'cpu' | 'igpu'
+  ovModelDir?: string
+  ovPython?: string
   localRerankTimeoutMs: number
   smartChunk: boolean
   chunkSeparator: string
@@ -157,6 +160,9 @@ export const Config: Schema<Config> = Schema.object({
   rerankCandidates: Schema.number().default(0),
   rerankBaseUrl: Schema.string().default(''),
   rerankApiKey: Schema.string().default(''),
+  localEmbeddingDevice: Schema.union(['cpu', 'igpu']).default('cpu'),
+  ovModelDir: Schema.string().default(''),
+  ovPython: Schema.string().default(''),
   localRerankTimeoutMs: Schema.number().default(60000),
   smartChunk: Schema.boolean().default(true),
   chunkSeparator: Schema.string().default('\n\n'),
@@ -235,6 +241,9 @@ export function resolveConfig(config: Config, overrides: ConfigOverrides): Knowl
     rerankCandidates: overrides.rerankCandidates ?? config.rerankCandidates,
     rerankBaseUrl: overrides.rerankBaseUrl ?? config.rerankBaseUrl,
     rerankApiKey,
+    localEmbeddingDevice: overrides.localEmbeddingDevice ?? config.localEmbeddingDevice ?? 'cpu',
+    ovModelDir: overrides.ovModelDir ?? config.ovModelDir ?? '',
+    ovPython: overrides.ovPython ?? config.ovPython ?? '',
     localRerankTimeoutMs: clampInt(overrides.localRerankTimeoutMs ?? config.localRerankTimeoutMs, 10_000, 300_000, 60_000),
     smartChunk: overrides.smartChunk ?? config.smartChunk,
     chunkSeparator: overrides.chunkSeparator ?? config.chunkSeparator,
@@ -305,6 +314,9 @@ export function resolveConfigFor(config: Config, overrides: ConfigOverrides, bas
     rerankCandidates: baseConfig.rerankCandidates ?? resolved.rerankCandidates,
     rerankBaseUrl: baseConfig.rerankBaseUrl ?? resolved.rerankBaseUrl,
     rerankApiKey: baseConfig.rerankApiKey ?? resolved.rerankApiKey,
+    localEmbeddingDevice: baseConfig.localEmbeddingDevice ?? resolved.localEmbeddingDevice ?? 'cpu',
+    ovModelDir: baseConfig.ovModelDir ?? resolved.ovModelDir ?? '',
+    ovPython: baseConfig.ovPython ?? resolved.ovPython ?? '',
     localRerankTimeoutMs: clampInt(baseConfig.localRerankTimeoutMs ?? resolved.localRerankTimeoutMs, 10_000, 300_000, 60_000),
     smartChunk: baseConfig.smartChunk ?? resolved.smartChunk,
     chunkSeparator: baseConfig.chunkSeparator ?? resolved.chunkSeparator,

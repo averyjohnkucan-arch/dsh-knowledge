@@ -42,7 +42,9 @@ import {
   setHfEndpoint,
   setLocalModelCacheDir,
   setLocalWorkerIdleTimeoutMs,
+  setLocalEmbedOverride,
 } from './embed.js'
+import { IgpuEmbedder, defaultIgpuWorkerPath, resolveIgpuModelDir } from './igpu-embed.js'
 import type { LocalModelStatus } from './embed.js'
 import { cancelLocalModelDownload, deleteLocalModel, downloadLocalModel, hasActiveLocalRerankDownload, listLocalModels, LOCAL_MODELS, registerCustomLocalReranker, selfTestLocalModel } from './localModels.js'
 import type { LocalModelSummary } from './localModels.js'
@@ -456,6 +458,32 @@ export class KnowledgeService extends Service {
     return authSession.tokenFromCookie(req.headers.cookie)
   }
 
+  /** Route local embeddings through the Intel iGPU when configured. */
+  private configureIgpuEmbedding(): void {
+    const config = this.getConfig()
+    if (config.embeddingProvider !== 'local' || config.localEmbeddingDevice !== 'igpu') {
+      setLocalEmbedOverride(null)
+      return
+    }
+    const modelDir = resolveIgpuModelDir(config.ovModelDir ?? '')
+    if (modelDir === undefined) {
+      this.ctx.logger.warn('knowledge: iGPU embeddings requested but no OpenVINO model directory is configured; using CPU')
+      return
+    }
+    const embedder = new IgpuEmbedder({
+      python: (config.ovPython ?? '').trim() || '/tmp/ov/bin/python',
+      modelDir,
+      workerPath: defaultIgpuWorkerPath(),
+      device: 'GPU.0',
+    })
+    setLocalEmbedOverride(texts => embedder.embed(texts))
+    this.ctx.effect(() => () => {
+      setLocalEmbedOverride(null)
+      void embedder.dispose()
+    }, 'knowledge: iGPU embed worker')
+    this.ctx.logger.info('knowledge: embeddings accelerated on Intel iGPU (GPU.0)')
+  }
+
   /**
    * Recover documents whose chunks/vectors were lost to an interrupted write
    * (for example a hard reboot during an import). Their source text still lives
@@ -465,7 +493,7 @@ export class KnowledgeService extends Service {
    */
   private async repairChunklessDocuments(): Promise<void> {
     try {
-      if (this.baseConfig.resumeInterruptedOnStartup === false) return
+      if (this.getConfig().resumeInterruptedOnStartup === false) return
       const store = this.requireStore()
       const damaged = new Set<string>()
       for (const base of store.listBases()) {
@@ -527,6 +555,7 @@ export class KnowledgeService extends Service {
     // ~600MB model can never outlive the plugin (Cherry: lifecycle-managed worker).
     this.ctx.effect(() => () => disposeLocalModelWorker(), 'knowledge: dispose local model worker')
     void this.autoProvisionLocalModels()
+    this.configureIgpuEmbedding()
     void this.repairChunklessDocuments()
     this.ctx.effect(() => () => disposeLocalRerankProcess(), 'knowledge: dispose local rerank process')
     this.ctx.effect(() => () => disposeOcrWorker(), 'knowledge: dispose OCR worker')

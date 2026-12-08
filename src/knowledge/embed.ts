@@ -82,6 +82,13 @@ export function localModelCacheDir(): string {
   return join(home, 'cache', 'dsh-knowledge', 'local-models')
 }
 
+let localEmbedOverride: ((texts: readonly string[]) => Promise<number[][]>) | null = null
+
+/** Route local embeddings through an external accelerator (iGPU worker). */
+export function setLocalEmbedOverride(run: ((texts: readonly string[]) => Promise<number[][]>) | null): void {
+  localEmbedOverride = run
+}
+
 /** Embed many texts into normalized vectors. Throws when the provider is `none` or the call fails. */
 export async function embedTexts(
   provider: EmbeddingProvider,
@@ -96,6 +103,7 @@ export async function embedTexts(
   if (provider === 'none') throw new Error('embedding provider is "none" — configure an endpoint or a local model, or keep lexical search')
   const safeTexts = texts.map(ensureWellFormed)
   if (provider === 'local') {
+    if (localEmbedOverride !== null) return await withAbortSignal(localEmbedOverride(safeTexts), signal)
     // The owning search can stop waiting immediately while the isolated child
     // finishes its current job; only a hard fault terminates that child.
     return await withAbortSignal(embedLocal(model.trim() === '' ? DEFAULT_LOCAL_MODEL : model, safeTexts), signal)

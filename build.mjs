@@ -128,6 +128,8 @@ for (const [entry, outfile] of hostEntries) {
 // checkouts resolve the `src/runtime/` copy instead.
 mkdirSync('lib/runtime/ad', { recursive: true })
 copyFileSync('src/runtime/ad/check_access.py', 'lib/runtime/ad/check_access.py')
+mkdirSync('lib/runtime/embed', { recursive: true })
+copyFileSync('src/runtime/embed/ov_embed.py', 'lib/runtime/embed/ov_embed.py')
 
 // Client: the platform modules the shell shares into the frozen module table.
 const clientExternal = [

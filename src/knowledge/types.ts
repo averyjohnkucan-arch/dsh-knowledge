@@ -153,6 +153,9 @@ export interface BaseConfig {
   readonly rerankBaseUrl?: string
   readonly rerankApiKey?: string
   /** Total local rerank budget, including queue wait (10–300 seconds). */
+  readonly localEmbeddingDevice?: 'cpu' | 'igpu'
+  readonly ovModelDir?: string
+  readonly ovPython?: string
   readonly localRerankTimeoutMs?: number
   readonly smartChunk?: boolean
   readonly chunkSeparator?: string
@@ -454,6 +457,9 @@ export interface KnowledgeConfig {
   readonly rerankBaseUrl: string
   readonly rerankApiKey: string
   /** Total local rerank budget, including queue wait (10–300 seconds). */
+  readonly localEmbeddingDevice?: 'cpu' | 'igpu'
+  readonly ovModelDir?: string
+  readonly ovPython?: string
   readonly localRerankTimeoutMs: number
   /** Heading-aware chunking (Cherry Studio's 智能分段); off = delimiter-only. */
   readonly smartChunk: boolean

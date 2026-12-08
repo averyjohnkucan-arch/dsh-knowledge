@@ -43,6 +43,9 @@ export const baseConfigSchema = z.object({
   rerankCandidates: z.number().int().min(0).optional(),
   rerankBaseUrl: z.string().optional(),
   rerankApiKey: z.string().optional(),
+  localEmbeddingDevice: z.enum(['cpu', 'igpu']).optional(),
+  ovModelDir: z.string().optional(),
+  ovPython: z.string().optional(),
   localRerankTimeoutMs: z.number().int().gte(10_000).lte(300_000).optional(),
   smartChunk: z.boolean().optional(),
   chunkSeparator: z.string().optional(),
@@ -185,6 +188,9 @@ export const configOverridesSchema = z.object({
   rerankCandidates: z.number().int().gte(0).optional(),
   rerankBaseUrl: z.string().optional(),
   rerankApiKey: z.string().optional(),
+  localEmbeddingDevice: z.enum(['cpu', 'igpu']).optional(),
+  ovModelDir: z.string().optional(),
+  ovPython: z.string().optional(),
   localRerankTimeoutMs: z.number().int().gte(10_000).lte(300_000).optional(),
   smartChunk: z.boolean().optional(),
   chunkSeparator: z.string().optional(),
@@ -244,6 +250,9 @@ export interface ConfigOverrides {
   rerankCandidates?: number
   rerankBaseUrl?: string
   rerankApiKey?: string
+  localEmbeddingDevice?: 'cpu' | 'igpu'
+  ovModelDir?: string
+  ovPython?: string
   localRerankTimeoutMs?: number
   smartChunk?: boolean
   chunkSeparator?: string
