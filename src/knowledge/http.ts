@@ -289,7 +289,7 @@ function requiredPermission(method: string, segments: string[]): Permission | un
   const first = segments[0] ?? ''
   const isReadOnlyGet = method === 'GET' && [
     'config', 'groups', 'stats', 'indexing-status', 'knowledge-toggle', 'default-base', 'setup-status',
-    'bases', 'documents', 'import-directory', 'reindex', 'local-model-status', 'notifications', 'imports',
+    'bases', 'documents', 'import-directory', 'reindex', 'local-model-status', 'notifications', 'imports', 'pipeline',
   ].includes(first)
   if (isReadOnlyGet) return 'read'
   if (method === 'POST' && first === 'search' && segments.length === 1) return 'read'
@@ -408,6 +408,13 @@ async function route(
       return service.usageTimeseries(days)
     }
     return undefined
+  }
+
+  // /pipeline — richer per-base progress for the review page.
+  if (segments[0] === 'pipeline' && segments.length === 1 && method === 'GET') {
+    const baseId = query.get('baseId')
+    if (baseId === null || baseId === '') throw new InvalidRequestError('pipeline requires a baseId query parameter')
+    return service.pipelineSnapshot(baseId)
   }
 
   // /imports — progress of background imports/reindexes (queue position + ETA input).

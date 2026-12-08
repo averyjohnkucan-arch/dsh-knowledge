@@ -1939,6 +1939,28 @@ export class KnowledgeService extends Service {
     return { jobId, total: files.length }
   }
 
+  /** Pipeline snapshot for the review page: scan, import, embed, active docs, failures. */
+  pipelineSnapshot(baseId: string): unknown {
+    const store = this.requireStore()
+    const stats = this.stats(baseId)
+    const docs = store.listDocuments(baseId)
+    const byId = new Map(docs.map(doc => [doc.id, doc]))
+    const job = [...this.jobs.values()].filter(candidate => candidate.baseId === baseId).sort((a, b) => Number(a.done) - Number(b.done)).pop()
+    const active = [...this.processingProgress.entries()]
+      .filter(([docId]) => byId.has(docId))
+      .map(([docId, progress]) => ({ documentId: docId, title: byId.get(docId)?.title ?? docId, stage: progress.stage, progress: (progress as { progress?: number }).progress ?? 0 }))
+    return {
+      baseId,
+      scanning: { total: job?.total ?? docs.length, done: job !== undefined || docs.length > 0 },
+      import: job === undefined ? null : {
+        imported: job.imported, skipped: job.skipped, total: job.total, current: job.current, done: job.done, cancelled: job.cancelled,
+        errors: job.errors.slice(0, 50),
+      },
+      embedding: { documents: stats.documentCount, chunks: stats.chunkCount, embedded: stats.embedded, dimensions: stats.embeddingDimensions },
+      active,
+    }
+  }
+
   /** Active and recently finished background imports/reindexes, for progress UI. */
   importJobs(): Array<{ jobId: string; baseId: string; kind: string; imported: number; skipped: number; total: number; current: string; errors: number; done: boolean; cancelled: boolean }> {
     return [...this.jobs.entries()].map(([jobId, job]) => ({

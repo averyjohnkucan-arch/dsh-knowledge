@@ -1,0 +1,82 @@
+import { useEffect, useState } from 'react'
+import type { JSX } from 'react'
+
+interface PipelineSnapshot {
+  scanning: { total: number; done: boolean }
+  import: null | { imported: number; skipped: number; total: number; current: string; done: boolean; cancelled: boolean; errors: Array<{ file: string; error: string }> }
+  embedding: { documents: number; chunks: number; embedded: boolean; dimensions?: number }
+  active: Array<{ documentId: string; title: string; stage: string; progress: number }>
+}
+
+const bar = (value: number, color: string): JSX.Element => (
+  <div style={{ height: 7, borderRadius: 4, background: 'rgba(0,0,0,.08)', overflow: 'hidden' }}>
+    <div style={{ height: '100%', width: `${Math.max(0, Math.min(100, value))}%`, background: color, transition: 'width .3s ease' }} />
+  </div>
+)
+
+const Line = ({ label, detail, value, color }: { label: string; detail: string; value: number; color: string }): JSX.Element => (
+  <div style={{ marginBottom: 8 }}>
+    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11.5, color: '#4b5563', marginBottom: 3 }}>
+      <span>{label}</span><span>{detail}</span>
+    </div>
+    {bar(value, color)}
+  </div>
+)
+
+/** Live scan → import → embed → OCR pipeline bars for the selected base. */
+export function BasePipelinePanel({ baseId }: { baseId: string }): JSX.Element | null {
+  const [snapshot, setSnapshot] = useState<PipelineSnapshot | null>(null)
+  const [failed, setFailed] = useState(false)
+
+  useEffect(() => {
+    let cancelled = false
+    const load = async (): Promise<void> => {
+      try {
+        const response = await fetch(`/knowledge/pipeline?baseId=${encodeURIComponent(baseId)}`, { credentials: 'same-origin' })
+        const envelope = await response.json() as { ok: boolean; value?: PipelineSnapshot }
+        if (!cancelled && envelope.ok && envelope.value) { setSnapshot(envelope.value); setFailed(false) }
+        else if (!cancelled) setFailed(true)
+      } catch { if (!cancelled) setFailed(true) }
+    }
+    void load()
+    const timer = setInterval(() => { void load() }, 2000)
+    return () => { cancelled = true; clearInterval(timer) }
+  }, [baseId])
+
+  if (failed || snapshot === null) return null
+  const job = snapshot.import
+  const scanningPct = job !== null ? 100 : (snapshot.scanning.total > 0 ? 100 : 0)
+  const importPct = job === null ? (snapshot.scanning.total > 0 ? 100 : 0) : job.total === 0 ? 0 : (job.imported + job.skipped) / job.total * 100
+  const embeddingActive = snapshot.active.filter(item => item.stage === 'embedding')
+  const parsingActive = snapshot.active.filter(item => item.stage === 'parsing' || item.stage === 'checking' || item.stage === 'normalizing')
+  const embedPct = snapshot.embedding.embedded && embeddingActive.length === 0 ? 100
+    : embeddingActive.length > 0 ? embeddingActive.reduce((sum, item) => sum + item.progress, 0) / embeddingActive.length : 0
+  const parsePct = parsingActive.length > 0 ? parsingActive.reduce((sum, item) => sum + (item.progress || 0), 0) / parsingActive.length : (job?.done ? 100 : 0)
+  const current = snapshot.active[0] ?? null
+  const failures = job?.errors ?? []
+
+  return (
+    <div style={{ border: '1px solid #e5e7eb', borderRadius: 10, padding: '10px 12px', margin: '10px 0 12px', background: '#fbfcfe' }}>
+      <div style={{ fontSize: 12, fontWeight: 600, color: '#111827', marginBottom: 8 }}>Pipeline</div>
+      <Line label="Scanning folders" detail={`${snapshot.scanning.total} files${job?.done ? ' · done' : ''}`} value={scanningPct} color="#6366f1" />
+      <Line label="Importing documents" detail={job === null ? 'idle' : `${job.imported + job.skipped}/${job.total}`} value={importPct} color="#2563eb" />
+      <Line label="Extracting / OCR pages" detail={parsingActive.length > 0 ? `${parsingActive.length} active` : (job?.done ? 'idle' : 'waiting')} value={parsePct} color="#f59e0b" />
+      <Line label="Vectorizing chunks" detail={`${snapshot.embedding.chunks} chunks${snapshot.embedding.embedded ? ' · embedded' : ''}`} value={embedPct} color="#10b981" />
+      {current !== null && (
+        <div style={{ fontSize: 11.5, color: '#374151', marginTop: 2 }}>
+          Now: <strong>{current.title}</strong> — {current.stage}{current.progress > 0 ? ` ${Math.round(current.progress)}%` : ''}
+        </div>
+      )}
+      {failures.length > 0 && (
+        <div style={{ marginTop: 8, fontSize: 11.5, color: '#b91c1c' }}>
+          <strong>{failures.length} failure{failures.length === 1 ? '' : 's'}</strong> — retried on the next sync
+          {failures.slice(0, 3).map(item => (
+            <div key={item.file} title={item.error} style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {item.file}: {item.error}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}

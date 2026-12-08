@@ -15,6 +15,7 @@ import { serializeContextWindow } from '../../knowledge/context.js'
 import { KnowledgeApi } from './api.js'
 import { getTitlebarInset, subscribeTitlebarInset } from './titlebar-safe-area.js'
 import { EvidenceInspector, ProcessingSummary, SourceReferences, processingStageLabel } from './processing-evidence.js'
+import { BasePipelinePanel } from './BasePipelinePanel.js'
 import type {
   AuthStatus,
   BaseSourceInfo,
@@ -1979,6 +1980,8 @@ function KnowledgeWorkspace(props: {
                       )}
                     </div>
                   )}
+
+                  <BasePipelinePanel baseId={selectedBase.id} />
 
                   {stats !== null && stats.documentCount > 0 && !stats.embedded
                     && globalConfig !== null
