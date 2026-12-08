@@ -68,7 +68,9 @@
     "benchmarks",
     "scripts",
     "pnpm-workspace.yaml",
-    "docs"
+    "docs/*.md",
+    "docs/releases",
+    "docs/screenshots"
   ],
   "scripts": {
     "build": "node build.mjs",
