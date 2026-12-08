@@ -2101,9 +2101,11 @@ export class KnowledgeService extends Service {
     // run; counters still advance as each file settles, so one slow file cannot
     // freeze the progress display. A hole means "not settled yet".
     const store = this.requireStore()
-    const known = new Map<string, KnowledgeDocument>()
+    interface KnownFile { id: string; chunkCount: number; fileSize?: number; fileMtime?: number }
+    const known = new Map<string, KnownFile>()
     for (const doc of store.listDocuments(job.baseId)) {
-      if (doc.sourcePath !== undefined && doc.chunkCount > 0) known.set(doc.sourcePath, doc)
+      if (doc.sourcePath === undefined || doc.chunkCount === 0) continue
+      known.set(doc.sourcePath, { id: doc.id, chunkCount: doc.chunkCount, fileSize: doc.fileSize, fileMtime: doc.fileMtime })
     }
     const failedByIndex: Array<string | undefined> = new Array(files.length)
     let flushCursor = 0
@@ -2154,7 +2156,7 @@ export class KnowledgeService extends Service {
         }
         try {
           const ingested = await this.ingestPathFile(job.baseId, file, basename(file))
-          known.set(file, ingested)
+          known.set(file, { id: ingested.id, chunkCount: ingested.chunkCount, fileSize: ingested.fileSize, fileMtime: ingested.fileMtime })
           job.imported += 1
           failedByIndex[index] = undefined
         } catch (error) {
@@ -2167,9 +2169,13 @@ export class KnowledgeService extends Service {
             if (duplicate !== undefined) {
               try {
                 const info = await stat(file)
-                const stamped = { ...duplicate, fileSize: info.size, fileMtime: Math.floor(info.mtimeMs) }
-                await store.putDocument(stamped)
-                known.set(file, stamped)
+                const current = store.getDocument(duplicate.id)
+                if (current !== undefined) {
+                  const stamped = { ...current, fileSize: info.size, fileMtime: Math.floor(info.mtimeMs) }
+                  await store.putDocument(stamped)
+                }
+                duplicate.fileSize = info.size
+                duplicate.fileMtime = Math.floor(info.mtimeMs)
               } catch {
                 // backfill is best-effort
               }

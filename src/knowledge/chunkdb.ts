@@ -319,6 +319,7 @@ export class ChunkDatabase implements RetrievalLane {
    * leave stale metadata behind. Our own writes update it in place.
    */
   private readonly documentCache = new Map<string, KnowledgeDocument>()
+  private static readonly DOCUMENT_CACHE_LIMIT = 1000
   private documentCacheDataVersion: number | undefined
 
   private static readonly SELECT_COLUMNS = 'chunk_id, doc_id, base_id, idx, text, heading, context, embedding, embedding_model, source_spans, processing_revision'
@@ -717,14 +718,24 @@ export class ChunkDatabase implements RetrievalLane {
   putDocumentRow(doc: KnowledgeDocument): void {
     this.syncDocumentCache()
     this.runDocumentUpsert(doc)
+    this.documentCache.delete(doc.id)
     this.documentCache.set(doc.id, doc)
+    while (this.documentCache.size > ChunkDatabase.DOCUMENT_CACHE_LIMIT) {
+      const oldest = this.documentCache.keys().next().value
+      if (oldest === undefined) break
+      this.documentCache.delete(oldest)
+    }
   }
 
   /** Read one document row by id (payload decoded from JSON). */
   getDocumentRow(id: string): KnowledgeDocument | undefined {
     this.syncDocumentCache()
     const cached = this.documentCache.get(id)
-    if (cached !== undefined) return cached
+    if (cached !== undefined) {
+      this.documentCache.delete(id)
+      this.documentCache.set(id, cached)
+      return cached
+    }
     const row = this.db.prepare('SELECT payload FROM document WHERE id = ?').get(id) as { payload?: string } | undefined
     if (row?.payload === undefined) return undefined
     const doc = JSON.parse(row.payload) as KnowledgeDocument
