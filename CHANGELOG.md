@@ -1,3 +1,10 @@
+## 0.9.7
+- Perf: bases above 400k chunks use a 1-bit coarse vector cache (Hamming candidates + exact rescan), keeping 50k-document libraries memory-bounded.
+- Memory: vector cache stores ids and vectors only; document cache capped at 1,000 entries.
+- Perf: vector caches tolerate 30 s of import writes before rebuilding, so interactive search stays usable during bulk indexing.
+- Fix: plugin manifest and packaged release notes match the package version.
+- Tests: 846 passing (3 known environment failures).
+
 # Changelog
 
 ## 0.9.6
