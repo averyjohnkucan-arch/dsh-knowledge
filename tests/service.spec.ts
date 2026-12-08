@@ -1842,15 +1842,15 @@ describe('KnowledgeService', () => {
     }
   })
 
-  it('reports setup ready when only the optional Ovis OCR pipeline is missing', async () => {
+  it('reports setup incomplete when the Ovis OCR pipeline is missing', async () => {
     const service = await mountService()
+    vi.spyOn(service, 'getOcrStatus').mockReturnValue({ status: 'idle', progress: 0, message: 'not installed' })
     const setup = await service.setupStatus()
-    expect(setup.ready).toBe(true)
+    expect(setup.ready).toBe(false)
     const ocr = setup.steps.find(step => step.id === 'ocr')
-    expect(ocr).toMatchObject({ optional: true })
-    expect(['ready', 'pending']).toContain(ocr?.state)
-    // A missing optional step must not keep the browser banner polling forever.
-    expect(setup.steps.every(step => step.optional === true || step.state === 'ready')).toBe(true)
+    expect(ocr?.optional).toBeUndefined()
+    expect(ocr?.state).toBe('pending')
+    expect(setup.steps.every(step => step.state === 'ready')).toBe(false)
   })
 
   it('keeps setup not-ready while a configured local embedding model is not downloaded', async () => {

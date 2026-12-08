@@ -61,7 +61,10 @@ describe('resolveConfig', () => {
       injectUsagePrompt: true,
       autoRetrieveCitation: true,
       acknowledgeFirst: true,
-      collapseWorking: true,
+      localEmbeddingDevice: 'cpu',
+      ovModelDir: '',
+      ovPython: '',
+      collapseWorking: false,
       sharepointTenantId: '',
       sharepointClientId: '',
       sharepointClientSecret: '',
@@ -93,12 +96,12 @@ describe('resolveConfig', () => {
     expect(resolveConfigFor(base, { acknowledgeFirst: false }, { acknowledgeFirst: true }).acknowledgeFirst).toBe(true)
     expect(() => configOverridesSchema.parse({ acknowledgeFirst: 'false' })).toThrow()
   })
-  it('persists the working-details collapse switch and defaults it on', () => {
+  it('persists the working-details collapse switch and defaults it off', () => {
     // Browser-only display preference, but the override must survive the
     // durable boundary: a missing key here is stripped on save and the
     // checkbox silently snaps back to the default.
     expect(configOverridesSchema.parse({ collapseWorking: false })).toEqual({ collapseWorking: false })
-    expect(resolveConfig(base, {}).collapseWorking).toBe(true)
+    expect(resolveConfig(base, {}).collapseWorking).toBe(false)
     expect(resolveConfig(base, { collapseWorking: false }).collapseWorking).toBe(false)
     // A base cannot override it; it is a global conversation setting.
     expect(baseConfigSchema.parse({ collapseWorking: false })).toEqual({})
