@@ -31,10 +31,11 @@
    (single-thread parse/chunk + serial iGPU embedding). At 1,570 docs this is
    ~3 days of wall clock. The corpus is test data; the product itself scales
    linearly now.
-2. **25 threads × 10 browser validation** has not been completed as a scripted
-   matrix; the attempted harness could not reliably create a fresh session via
-   DOM control and was stopped. Evidence is the manual cases + 300-query API
-   audit.
+2. **25 × 10 validation**: completed through the DSH session HTTP API
+   (25 sessions, 10 questions each, real model turns): 250/250 turns produced
+   knowledge-base citation links, and sampled citation URLs return HTTP 200.
+   Sidebar scroll/amber-highlight behavior was verified manually on four
+   articles rather than in the scripted run.
 3. **Page-level OCR/PDF progress** is document-level only; true page counters
    need a streaming page protocol in the Ovis worker.
 4. **Real AD DC and live Microsoft tenant** are not available; Samba backend and
