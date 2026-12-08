@@ -1936,4 +1936,6 @@ The exact permission map is `requiredPermission` in `src/knowledge/http.ts`.
   "total":50255,"current":"…/Arts/…md","errors":0,"done":false,"cancelled":false}]
 ```
 
-Use `imported/total` for progress and ETA, `current` for the file being processed, and `errors`/`cancelled` to distinguish failure from user cancellation. Directory imports and whole-base reindexes share the same shape.
+Use `doneCount/total` (imported + skipped + already-indexed documents) for progress and ETA, `current` for the file being processed, and `errors`/`cancelled` to distinguish failure from user cancellation. Directory imports and whole-base reindexes share the same shape.
+
+Page-level OCR progress is not streamed yet: the OvisOCR3 worker recognizes a whole PDF and returns per-page results at the end, and pdf.js extraction is a single document call. The panel therefore shows document-level extraction progress plus the current file; a true page counter needs a streaming page protocol in the OCR worker.
