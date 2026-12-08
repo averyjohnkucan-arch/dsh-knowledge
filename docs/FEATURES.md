@@ -1,0 +1,2359 @@
+# dsh-knowledge feature reference
+
+Package: `dsh-knowledge` 0.9.7 (`package.json`). Branch: `ovis-integration`.
+Commit at the time of writing: `b2dedfe` ("docs: admin user controls and quota
+semantics"). This document describes what the plugin does and how it behaves.
+It is not a tutorial and not an install guide.
+
+Verification method: every behavioural statement below was read from `src/`
+and, where noted, cross-checked against `tests/`. No test suite, build, live
+server, live Active Directory domain, or live Microsoft Graph tenant was
+exercised while writing this document. Numbers quoted from `docs/STATUS.md`,
+`docs/performance.md`, or `CHANGELOG.md` are attributed to those files and were
+not re-measured. Where code and existing documentation disagree, the code is
+described and the disagreement is recorded in section 12.4.
+
+Terminology used here:
+
+| Term | Meaning |
+|---|---|
+| base | One knowledge base: a named namespace of documents with optional per-base config. |
+| document | One source item (text, file, URL, or directory container). |
+| chunk | One retrieval unit derived from a document. |
+| domain unit | The DSH storage-domain JSON record holding `bases` and the global slot. |
+| chunk database | The plugin-owned SQLite file holding documents, chunks, and auxiliary tables. |
+| raw store | Filesystem copies of uploaded original bytes under `<chunkStoreDir>/knowledge-raw`. |
+| artifacts | Parsed-document snapshots and assets under `<chunkStoreDir>/knowledge-artifacts`. |
+
+---
+
+## 1. Architecture
+
+### 1.1 Runtime components
+
+The package declares three bundle rows in `cordis.patch.yml`:
+
+| Row id | Module | Required services | Role |
+|---|---|---|---|
+| `knowledge` | `dsh-knowledge/knowledge` | `webServer` | Host service `ctx.knowledge`; opens storage, registers `/knowledge`, owns jobs and workers. |
+| `tool-knowledge` | `dsh-knowledge/tool-knowledge` | `knowledge`, `tools`, `systemPrompt` | Registers the 16 model-facing tools, the `knowledge:usage` prompt section, the tool guard, and auto-retrieval. |
+| `ui-knowledge` | `dsh-knowledge` | `slots`, `locale` | Browser half: sidebar action, overlay panel, Local Models settings section, source viewer tab, working-collapse observer. The source viewer lazily injects the `sidebarRight` and `sidebarRightTabs` services. |
+
+`dsh.plugin.json` names `dsh-knowledge/knowledge` as the entry and declares the
+`webServer` injection. The client half is declared in `package.json` under
+`dsh.client` with platform `web` and injections for the DSH client runtime,
+slots, locale, and settings packages.
+
+The service (class `KnowledgeService`, `src/knowledge/index.ts`) is a Cordis
+`Service` registered as `knowledge`. It does not expose a public CLI. All
+interaction goes through the HTTP prefix route, the model tools, or the
+browser panel.
+
+### 1.2 Service lifecycle and readiness
+
+`Service.init` does the following, in order:
+
+1. Applies `localModelCacheDir` and `hfEndpoint` to the local-model layer.
+2. Calls `openStore()` with the optional `storageDomain` facility and the
+   configured `chunkStorePath`.
+3. If the durable store cannot be opened, records `storageError` and keeps the
+   plugin alive. It does not substitute an in-memory library; every store-backed
+   call then raises `StorageUnavailableError` and HTTP answers 503.
+4. Starts a 30-second `store.checkpoint()` timer and registers teardown.
+5. Creates the processing queue with `min(8, importConcurrency)` lanes.
+6. Starts local-model auto-provisioning, iGPU configuration, chunkless repair,
+   artifact cleanup, interrupted-import recovery, and the URL refresh timer.
+7. Resolves the store-ready promise that `whenReady()` and the HTTP handler
+   await before any request is routed.
+
+`setupStatus()` falls back to deployment config when the store is unavailable,
+and `autoProvisionLocalModels()` reads deployment config directly, so the panel
+can explain a storage failure.
+
+Teardown aborts shutdown signals, settles URL tasks, closes the store, and
+disposes the local-model worker, rerank process, OCR worker, OvisOCR3
+installer, PDF worker, MinerU deployment, auth sessions, and directory
+scheduler.
+
+### 1.3 Storage layers
+
+| Layer | Location | Contents | Owner |
+|---|---|---|---|
+| Domain unit | `<DSH_HOME>/storages/knowledge.json` (legacy default path; the storage-domain facility chooses the actual unit) | `bases` table; global slot (`overrides`, `groups`, `enabled`, `enabledBaseIds`, `defaultBaseId`, `adminPasswordHash`); legacy `documents` table, cleared after migration | DSH storage-domain |
+| Chunk database | `<chunkStoreDir>/knowledge-chunks.sqlite`, default `<DSH_HOME>/storages/knowledge-chunks.sqlite` | `document`, `chunk`, `chunk_fts`, generation tables, usage, notifications, managed users | Plugin, `node:sqlite` |
+| Raw store | `<chunkStoreDir>/knowledge-raw/<baseId>/<docId><ext>` | Original uploaded or downloaded bytes | Plugin, filesystem |
+| Artifacts | `<chunkStoreDir>/knowledge-artifacts/<baseId>/<docId>/<revision>` | Parsed document JSON, assets, processing job records | Plugin, filesystem |
+| MinerU management record | `<chunkStoreDir>/mineru-management.json` | Managed MinerU deployment state | Plugin |
+
+The split is deliberate. Bases and global configuration change rarely and are
+read as a unit. Documents and chunks are written per import; putting them in
+the same JSON unit made every document write rewrite the whole file. After the
+one-time migration, `knowledge.json` still holds bases and configuration, so
+the claim in `docs/STATUS.md` that it is "config only" is accurate only for the
+document table, not for the file as a whole.
+
+### 1.4 Ingestion pipeline
+
+The path is shared by files, directories, URLs, and SharePoint items:
+
+1. Source bytes are obtained and hashed. Uploaded files are written to the raw
+   store before parsing; URL documents keep a Markdown snapshot as their raw
+   copy.
+2. A placeholder document row is persisted with `incomplete: true` (or the
+   existing row is reused for a reindex).
+3. `extractDocumentText` runs the configured processor chain inside a
+   processing-queue slot: MinerU local or cloud for PDFs when selected, then
+   the built-in parser; artifacts are written.
+4. `chunkText` (or `chunkParsedDocument` for structured MinerU results, or
+   semantic merging) produces chunk pieces. Each piece gets `context` = title,
+   or title plus heading path.
+5. Vectors are reused by `(sha256(searchText), provider:model)` when present,
+   otherwise embedded in batches. Each finished batch is staged into the
+   generation tables, invisible to retrieval.
+6. `commitDocumentGeneration` publishes chunks and the document row in one
+   SQLite transaction, then acknowledges the journal.
+7. The base's `updatedAt` moves and the document becomes visible to search.
+
+Uploads return after step 2. Parse and embed run on a per-base queue with
+concurrency 5 (`INGEST_CONCURRENCY`), so the HTTP request does not wait for
+indexing.
+
+### 1.5 Retrieval pipeline
+
+1. `searchAuthorized` applies private-base visibility, then ACL mode.
+2. `KnowledgeSearch.search` resolves the base scope and document filter,
+   embeds the query (with a per-process query-vector cache), and runs the
+   lexical and vector lanes. Both lanes apply the document filter before their
+   candidate limits.
+3. Hybrid and auto fuse the two ranked lists with reciprocal rank fusion.
+4. Optional MMR reorders for diversity when `mmrDiversity` is greater than 0.
+5. The reranker, when configured, re-scores the candidate pool.
+6. Thresholds and the Top K cut are applied, then token-bounded context windows
+   are attached to each surviving hit.
+7. AD mode applies prefilter or postfilter permission checks and reports
+   `acl` diagnostics.
+
+### 1.6 Tool layer
+
+`src/tool-knowledge/index.ts` registers, in order: access control and prompt,
+search, library tools, document tools, the omission tool, and auto-retrieval.
+The tools call the host service directly; they do not make HTTP requests. They
+carry no browser session, which is the root of the AD restrictions in section
+6.10.
+
+### 1.7 Browser client and source viewer
+
+The client bundle registers:
+
+| Slot | Registration | Component |
+|---|---|---|
+| `sidebar.footer.action` | id `knowledge`, order 10 | `SidebarKnowledgeAction` button that opens the overlay. |
+| `shell.overlay` | id `knowledge`, order 10 | `KnowledgePanel` modal. |
+| `settings.section` | id `local-models`, order 60 | `LocalModelsSection`. |
+| `sidebarRightTabs` registration | tab id and kind `dsh-knowledge-source` | Declares the Source tab to the right sidebar. |
+| `sidebar.right.pane.tab` | key `dsh-knowledge-source` | `KnowledgeSource` citation viewer. |
+
+A document-level click handler intercepts citation links. A `MutationObserver`
+adds a missing "original" link beside chunk links. A separate observer
+implements working-details collapse.
+
+### 1.8 Worker processes
+
+| Process | Module | Started | Ended | Purpose |
+|---|---|---|---|---|
+| Local embed worker | `embed-process.mjs`, forked by `embed.ts` | First local embedding or download | Idle timeout release unloads models but keeps the process; teardown disposes | Local transformers.js embeddings and downloads. |
+| Query embed worker | `embed-process.mjs`, second child | First query embedding | Teardown; killed on a 180 s request timeout | Keeps interactive query embeddings out of the indexing queue. |
+| Local rerank worker | `rerank-process` child | First local rerank request | Idle timeout, crash, or teardown | ONNX cross-encoder scoring on CPU. |
+| PDF parse worker | `pdf-parse-worker.mjs` Worker thread | First PDF parse | Lazy disposal on teardown | off-main-thread `pdf-parse`. |
+| Ovis OCR worker | Managed Python `ovisocr3_pipeline` | First OCR request | Error, timeout, or teardown | Scanned-PDF OCR. |
+| OCR3 installer commands | `ocr3-process.ts` | OCR install request | Command exit, cancel, or teardown | Runs uv, venv creation, dependency installation, the model installer, and the setup check in a detached process group. |
+| AD worker | `src/runtime/ad/check_access.py` | Each login group lookup and ACL probe batch | Per-call exit | LDAP group membership and SMB access checks. |
+| iGPU embed worker | `src/runtime/embed/ov_embed.py` | Startup when `localEmbeddingDevice: igpu` | Teardown | OpenVINO embeddings on `GPU.0`. |
+
+---
+
+## 2. Ingestion
+
+### 2.1 Entry points and the default base
+
+Imports can arrive from:
+
+| Entry | Surface | Target base |
+|---|---|---|
+| Panel file picker or drag and drop | `POST /knowledge/bases/:id/files-batch`; a base-less drop first calls `POST /knowledge/default-base/ensure` | Chosen base, or the default base. |
+| Panel Dir tab | `POST /knowledge/bases/:id/directories` for each folder, then `files-batch` into each directory id | Chosen base. |
+| Panel URL, Text, and Path tabs | `POST /knowledge/bases/:id/documents` with `url`, `POST /knowledge/bases/:id/documents` with `content`, and `POST /knowledge/bases/:id/import-path` | Chosen base. |
+| HTTP import endpoints | Same routes plus `import-directory-tree` and `import-directory` | Chosen base. |
+| Model tools | `knowledge_add_document`, `knowledge_import_url` | Chosen base. |
+| Directory job | `POST /bases/:id/import-directory` | Chosen base; flat file list, background job. |
+| Directory tree sync | `POST /bases/:id/import-directory-tree` | Chosen base; nested containers. |
+| SharePoint delta sync | `POST /bases/:id/sharepoint/sync` | Graph-backed base. |
+| URL refresh sweep | Internal hourly timer | Each base with `urlRefreshHours > 0`. |
+
+The default base receives imports with no explicit `baseId`:
+
+- `ensureDefaultBase(nameHint)` serializes creation under a lock so two
+  simultaneous drops create one base, not two.
+- The name is derived from the first dropped file name, cleaned and capped at
+  120 characters; the fallback is `Knowledge`.
+- The first base a user creates becomes the default.
+- On startup, if no default is stored and exactly one base exists, that base is
+  adopted as the default. A default pointing at a deleted base is cleared.
+- `PUT /knowledge/default-base` changes or clears it; `POST
+  /knowledge/default-base/ensure` resolves or creates it.
+
+### 2.2 Supported formats and size limits
+
+`SUPPORTED_DOCUMENT_EXTENSIONS` (`src/knowledge/parse.ts:19`):
+
+`txt`, `md`, `markdown`, `mdx`, `csv`, `html`, `htm`, `json`, `log`, `pdf`,
+`docx`, `doc`, `pptx`, `ppt`, `xlsx`, `xls`, `epub`.
+
+Anything else is rejected before a document row is created. The panel file
+picker uses the same list. Images are not documents; image MIME types exist
+only for preview and asset serving.
+
+| Limit | Value | Where enforced |
+|---|---|---|
+| JSON control body | 2 MiB | `http.ts` per route |
+| Auth body | 16 KiB | `http.ts` |
+| Upload body | 128 MiB | `http.ts`; base64 expansion leaves roughly 96 MiB for a PDF |
+| Panel upload per file | 22 MiB | `dialogs.tsx` client pre-check |
+| Panel files per selection | 20 | `dialogs.tsx` |
+| URL document | 8 MiB, 30 s total, 5 redirects | `url-document.ts` |
+| SharePoint file | 50 MiB | `sharepoint.ts` |
+| Flat directory scan | 60,000 files, depth 8 | `index.ts`; the tree sync enforces depth 8 but not the file count |
+| Legacy OCR raster path | 100 pages, 200 images, 64 MiB page raster target, 512 MiB total raster, 32 megapixels per image | `ocr.ts`; these checks are on the Paddle/embedded-raster path and are not applied to the Ovis request |
+| OCR request | 15 minutes | `ovis.ts` per-request timer |
+| Processing budget | `documentProcessingTimeoutMs`, default 30 min, clamp 10 s to 2 h | `processor-transport.ts` |
+| Parsed artifact manifest | 32 MiB | `artifacts.ts` |
+| One evidence asset | 32 MiB | `artifacts.ts` |
+| Parsed result | 128 MiB | `artifacts.ts` |
+| Raw text returned by `getDocument` | caller limit clamped to 5,000,000 characters | `index.ts:207` |
+| Deep read slice | 20,000 characters | `index.ts` |
+| Grep matches | 200 maximum, default 50 | `index.ts` |
+| Grep line length | 2,000 characters | `index.ts` |
+
+The client cap and server cap disagree: the panel refuses files over 22 MiB
+with a message that says the upload API limit is about 24 MB, while the server
+accepts 128 MiB. A file between 22 and 96 MiB can be imported by path or API
+but not through the panel picker.
+
+### 2.3 Upload path and placeholder lifecycle
+
+`addFileDocument` (`src/knowledge/index.ts:1718`):
+
+1. Rejects an unsupported extension and derives a MIME type from the name.
+2. Decodes base64 and computes the SHA-256 of the original bytes
+   (`sourceHash`).
+3. Takes the per-base write lock and:
+   - skips the import when any document in the base already has the same
+     `sourceHash`, returning the existing row with `skipped: true`;
+   - applies the conflict strategy;
+   - writes the original bytes to the raw store before parsing;
+   - persists a placeholder row with `charCount: 0`, `chunkCount: 0`,
+     `sourceHash`, and the raw path.
+4. Queues the parse and embed task on the per-base queue and returns the
+   placeholder immediately.
+5. The task re-reads the raw copy instead of holding the payload in memory
+   (deployments without a raw backend fall back to the request payload).
+6. On success, `ingestDocument` replaces the row and publishes chunks.
+7. On failure, the row stays visible with `embeddingError` and
+   `errorCode: parse_failed` (parse) or `embedding_provider` (embed), unless
+   the row or base was deleted, in which case the finishing write is dropped.
+
+`rawFilePath` is stored base-relative. `getRawFile` and the `/raw` route serve
+those bytes. A parse failure keeps the raw copy so an explicit reindex can
+retry it.
+
+### 2.4 Text, path, URL, directory, and SharePoint imports
+
+Text (`addTextDocument`):
+
+- Requires a non-empty base and non-empty trimmed content.
+- Content hash deduplication is checked inside `ingestDocument`; importing
+  identical text into the same base fails with `duplicate document: "<title>"
+  already contains identical content`.
+- Synchronous: the call returns after chunks and vectors commit.
+
+Single file path (`importFromPath` with a file, `importFileFromPath`):
+
+- Requires an absolute path that exists and a supported extension.
+- Stores the resolved real path as `sourcePath` and as the document's live
+  source.
+- Persists a placeholder with `incomplete: true` before parsing.
+- Records `fileSize` and floor(mtime) after success so the flat directory job
+  can fast-skip unchanged files later.
+
+Directory path (`importFromPath` with a directory, `importDirectoryTree`):
+
+- Canonicalizes the path with `realpath`.
+- Reuses an existing top-level directory container bound to the same real
+  path, or creates one named after the directory. Two containers bound to one
+  path raise `ambiguous_source`; the same path under a different parent raises
+  `source_path_conflict`.
+- Walks the tree and creates one container per directory plus one file
+  document per supported file. Each item stores `sourcePath`.
+- Deletes path-bound children that disappeared from disk or changed kind.
+- Leaves user-created or legacy children without `sourcePath` alone until a
+  unique name and kind match lets the sync adopt them safely.
+- Records `lastDirectorySync` on the root and returns itemized
+  `created`/`updated`/`unchanged`/`deleted`/`failed` outcomes.
+- Status is `partial` when any item failed, `unchanged` when nothing changed,
+  otherwise `synced`.
+
+Flat directory job (`importDirectory` via `POST /bases/:id/import-directory`):
+
+- Scans supported files recursively and returns `{ jobId, total }`
+  immediately.
+- Processes files with `importConcurrency` workers (default 2, clamp 1 to 8).
+- Cancellation is checked before claiming the next file; files already in
+  flight finish and commit.
+- Skips a file when an existing document with the same `sourcePath` has the
+  same size and floor(mtime). A changed stat falls through to normal import.
+- Counts a duplicate-content error as skipped rather than failed.
+- Records per-file errors in file order, up to the 50 shown in the pipeline
+  snapshot.
+- Emits an import-completion notification at the end.
+
+URL (`addUrlDocument`, `refreshUrlDocument`):
+
+- `fetchUrlDocument` accepts HTML, XHTML, Markdown, and Markdown-looking URLs
+  served as `text/plain` or octet-stream.
+- Redirects are followed manually for at most 5 hops. Each hop re-checks the
+  protocol, the host deny-list, and literal private/loopback/link-local/
+  CGNAT/reserved IP ranges.
+- Named hosts are trusted to the system resolver. Alternative IPv4 spellings
+  and DNS rebinding are not re-checked after resolution.
+- HTML is converted to Markdown with Turndown after removing scripts, styles,
+  navigation, footers, asides, forms, iframes, SVG, and canvas; the regex text
+  extractor is the fallback.
+- The page title becomes the document title unless the caller supplied one.
+  A supplied title sets `urlTitleOverride`, and later refreshes keep it.
+- A URL document gets a Markdown raw snapshot (`<baseId>/<uuid>.md`).
+- Refresh compares extracted text and title. Unchanged content only updates
+  `urlCheckedAt` when `urlRefreshHours > 0`; changed content stages a new raw
+  snapshot and publishes through the generation journal.
+- Concurrent refreshes of one document share one task. A refresh requested
+  while indexing throws `"<title>" is still being indexed`.
+- The auto-refresh timer fires 5 minutes after startup, then hourly, and
+  refreshes stale documents sequentially per base.
+
+SharePoint/OneDrive:
+
+- Creating a graph-backed base requires the `settings` permission and complete
+  `sharepointTenantId`, `sharepointClientId`, and `sharepointClientSecret`.
+- The target (site URL, OneDrive UPN, personal-site URL, or drive id) is
+  resolved through Graph before the base is persisted.
+- Sync is manual: one `POST /bases/:id/sharepoint/sync` runs one delta pass.
+  There is no SharePoint sync scheduler.
+- Ceilings: 100 pages and 2,000 items per run; files over 50 MiB fail as items.
+- Unchanged bytes refresh only `acl` and `sharePointPath`.
+- Changed bytes reuse the existing document id, parse through the normal
+  processor chain, and replace the previous raw copy.
+- Deleted items remove chunks, raw bytes, the document row, and touch the base.
+- The delta token is committed only when the run had no failures, was not
+  truncated, and produced a delta link. Otherwise the same window is re-read
+  on the next sync.
+- Graph paging links must share the configured Graph origin and must not embed
+  credentials.
+
+### 2.5 Directory sync and scheduled modes
+
+A directory container can carry a schedule of 0, 5, 15, or 60 minutes
+(`setDirectorySyncInterval`). Only top-level path-bound directory containers
+are eligible. The scheduler is a fixed-delay timer per source:
+
+- The next run is armed only after the previous one settles.
+- No catch-up burst after a restart.
+- Timers are removed when the source or base is deleted and on teardown.
+- A manual rescan and a scheduled run share the per-base directory sync lock,
+  so two scans of one base cannot interleave.
+
+A directory reindex with no mode set and a remembered `sourcePath` is a rescan:
+it walks disk, ingests new files, removes missing path-bound children, and
+re-parses changed files. Legacy containers without `sourcePath` only reindex
+their existing children.
+
+`POST /bases/:id/source-path` repoints one top-level file or directory source.
+The target must exist, be of the same kind, have a supported extension for a
+file, and not already be bound to another directory source in the same base.
+
+### 2.6 Idempotency, duplicates, and conflict strategy
+
+There are two content identities:
+
+| Field | Hash of | Checked when |
+|---|---|---|
+| `sourceHash` | Original uploaded bytes | Before parsing, for file uploads, path files, and SharePoint downloads. |
+| `contentHash` | Extracted text | Inside `ingestDocument`, for every source type. |
+
+Re-dropping identical bytes into the same base is a no-op that returns the
+existing document with `skipped: true`. Identical extracted text from a
+different source fails with a duplicate-content error; for queued uploads that
+error marks the document failed rather than failing the batch.
+
+Same-name conflict strategies for `addFileDocument` and `files-batch`:
+
+| Strategy | Behavior |
+|---|---|
+| `rename` (default) | Appends `_1`, `_2`, ... before the extension until the name is free. |
+| `replace` | Deletes the existing document, its chunks, and its raw copy, then adds the new file. |
+| `keep` | Keeps the existing document and skips the incoming file (`skipped: true`). The panel label says "Keep both", which does not describe this behavior. |
+| `detect` | Reports every collision without writing anything; HTTP 409 `conflict`. |
+
+`addFiles` performs a detect round that can run on names alone. A clean detect
+returns `{status: 'clean'}`; a caller then re-submits contents with `rename`
+or `replace`.
+
+### 2.7 Chunking and embedding
+
+Chunk size and overlap are token budgets, not character counts. `chunkText`
+estimates the document's characters per token and converts the budget to
+characters, so Chinese and Latin text produce comparable token-sized chunks.
+
+| Mode | Behavior |
+|---|---|
+| `smartChunk: true` (default) | Split into heading/section blocks, merge short paragraphs within a section, window oversized blocks at sentence and paragraph boundaries. Each chunk records its heading path. |
+| `smartChunk: false` | Split at `chunkSeparator` only, then window oversized pieces. |
+| `semanticChunk: true` | Embed paragraph-level segments, merge adjacent segments whose cosine is at least `semanticChunkThreshold` and whose combined size fits, and use the length-weighted mean vector. |
+| Structured MinerU result | `chunkParsedDocument` keeps table, heading, equation, image, and caption boundaries and maps source spans. |
+| `chunkTokenLimit > 0` | Oversized chunks are split again at preferred boundaries. |
+
+Embedding:
+
+- Provider `none` produces lexical-only chunks.
+- Provider `local` runs in the child worker; provider `openai` uses an
+  OpenAI-compatible embeddings endpoint; provider `ollama` uses `/api/embed`.
+- Local batches are capped at 8. Remote batches use `embeddingBatchSize`
+  (default 32). A provider batch-size rejection halves the slice and retries;
+  repeated out-of-memory halves the local batch and remembers the smaller size
+  for that model.
+- A local embed batch is ordered by estimated token length within the document
+  to reduce padding, then mapped back to original chunk indexes.
+- All vectors in a batch must have one width, and that width must match the
+  width already stored for the same embedding model. A mismatch sets
+  `errorCode: dimension_mismatch`.
+- A document with a successful text parse but failed embedding is still
+  committed as lexical-only, with `embeddingError` and `errorCode:
+  embedding_provider`.
+
+### 2.8 Atomic commit and staged generations
+
+The generation path exists to make a document and its chunks appear together,
+and to survive a crash mid-import.
+
+- `stageDocumentGeneration(doc, chunks)` writes the candidate document header
+  and chunk rows into `document_generation_stage` and
+  `document_generation_chunk`. Staged rows are invisible to both retrieval
+  lanes.
+- Each embedded batch is staged as it lands. A crash therefore keeps every
+  completed batch.
+- `commitDocumentGeneration` calls `publishDocumentGeneration`, which in one
+  SQLite transaction deletes the old live chunks, inserts the final chunks,
+  writes the candidate document row, writes the recovery journal row
+  (`document_generation_commit`), and clears the staged rows. The journal
+  acknowledgement runs after the commit; if it fails, the error is
+  `DocumentGenerationCommitError` with `published: true`, and startup replay
+  finishes the metadata side.
+- The memory store mirrors the contract with a single synchronous replacement
+  and a chunk-count assertion.
+
+### 2.9 Retries
+
+| Stage | Attempts | Delay | Notes |
+|---|---|---|---|
+| Processor/parse | 3 | 200 ms, 400 ms, capped 2 s | Only transient codes and timeout/network-looking messages; terminal codes and aborts are not retried. |
+| Embedding batch | 3 | 1 s, 2 s, capped 30 s | Batch-limit and out-of-memory errors are handled by resizing, not by this retry. |
+| Remote rerank | 1 extra attempt | none | Local rerank is not retried at the call site. |
+| Startup parse recovery | 3 lifetime attempts | none | A fourth attempt is refused with `recovery_limit_reached`. |
+| SharePoint | none | none | A failed item leaves the cursor uncommitted; there is no 429 or `Retry-After` handling. |
+
+### 2.10 Cancellation
+
+- Deleting a base first marks its unfinished jobs cancelled, aborts every
+  active processing and indexing controller, removes per-document progress,
+  then takes the per-base directory lock and deletes rows.
+- Cancelling a directory import or reindex job sets a flag. The worker loop
+  checks it before claiming the next unit; in-flight files finish and commit.
+- `POST /documents/:id/cancel` aborts the parse controller and the indexing
+  controller. It returns whether any controller existed.
+- Deleting a document aborts its indexing and processing, removes it from the
+  scheduler, then deletes raw bytes, chunks, artifacts, and the row.
+- URL refresh tasks share the indexing controller, so deleting the document
+  aborts the fetch.
+- OCR and processor calls receive the abort signal and stop between pages or
+  attempts.
+- The OvisOCR3 installer cancels by aborting its process group.
+
+### 2.11 OCR and scanned PDFs
+
+OCR is OvisOCR3 only. The Paddle/Tesseract recognition path is not called by
+`ocrPdfText()`; the legacy Paddle download functions remain exposed through
+the `/local-ocr` routes (see section 12.4).
+
+PDF parsing order (`parsePdf`, `src/knowledge/parse.ts:307`):
+
+1. `pdf-parse` in a Worker thread.
+2. If the text layer exists but average non-empty line length is below 5, try
+   layout reassembly from pdfjs glyph transforms. Reassembled text with average
+   line length at least 12 is accepted.
+3. OCR the document if Ovis is ready.
+4. `@firecrawl/anydoc` as a fallback extractor.
+5. If no text was produced at all: anydoc, then OCR, then a clear error.
+
+OCR readiness (`isOcrReady`) is filesystem discovery with a 30-second cache. It
+prefers a managed install under the configured root and falls back to the
+legacy `knowledge-markdown-v1/ocr/ocr3` install, which is never written or
+removed.
+
+Managed install:
+
+- Pinned release metadata in `src/runtime/ocr3/release.json`: worker wheel
+  SHA-256 and byte size, model revision, model weight SHA-256 and byte size,
+  manifest URL, hardware pin.
+- Pinned bootstrap in `src/runtime/ocr3/bootstrap.json`: uv 0.13.9, Python
+  3.12.15, platform `linux-x86_64`, SHA-256 and byte size.
+- Requires Linux x86-64 (`platformSupported`), otherwise 409
+  `unsupported_platform`.
+- Creates a staging directory, a private venv with uv, installs the pinned
+  worker and inference requirements, verifies the model, runs the pipeline
+  setup check, writes a `runtime.json` receipt, and renames the staging
+  release into `releases/<worker sha256>/`.
+- Readiness requires the receipt to match the pin, the interpreter and model
+  paths to stay inside the managed tree, the expected files to exist, and the
+  recorded size/mtime identities to still match.
+- States: `idle`, `downloading`, `verifying`, `installing`, `ready`, `error`.
+  Progress is byte-based for the pinned payload plus the model weight.
+- Remove deletes only a managed install and refuses while an install runs. A
+  detected legacy install is reported as ready with no remove action.
+- Changing `ocrInstallDir` while an install runs is refused with 409
+  `install_running`.
+- A configured root is rejected (400 `invalid_root`) if it is the filesystem
+  root, too close to it, DSH home, the storages directory, the legacy install,
+  or overlaps those paths through symlinks.
+
+The Ovis request sends the whole PDF to the managed pipeline. A child error,
+timeout, or nonzero exit throws `ocr_failed`; the plugin then joins whatever
+page results a successful response contains. It does not independently verify
+that every page produced text, and it does not enforce a page or image count on
+this path. The explicit page, image, and raster budgets described above belong
+to the Paddle/embedded-raster path, which recognition no longer uses. The Ovis
+path has only the 15-minute request timer. Page-level progress counters do not
+exist; progress is reported per document stage.
+
+### 2.12 Progress, pipeline, and ETA
+
+| Surface | Data |
+|---|---|
+| `GET /knowledge/pipeline?baseId=` | `scanning`, `import` job (counts, current file, ETA seconds, first 50 errors), `embedding` totals and chunkless count, `active` per-document stage and percentage. |
+| `GET /knowledge/imports` | All live and recent background jobs with base, kind, imported, skipped, total, current, error count, done, cancelled, start time. |
+| `GET /knowledge/indexing-status` | Live per-document phase (`parsing` or `embedding`), progress, current processing stage, lingering final progress for 60 s, and terminal failures for 10 minutes. |
+| `GET /knowledge/import-directory/:jobId` | One import job record. |
+| `GET /knowledge/reindex/:jobId` | One reindex job record. |
+
+ETA in `pipelineSnapshot` is `round((total - done) / rate)` where rate is
+`done / elapsed`, and `done` is `max(imported + skipped, documentCount)`. It is
+`null` when the job is done or no work has completed. The panel formats the
+seconds as seconds, minutes, hours, or days.
+
+The pipeline panel polls every 2 seconds. It shows bars for scanning folders,
+importing documents, extracting/OCR pages, and vectorizing chunks; the current
+document; up to three failures; and a chunkless warning with a "Rebuild missing
+chunks" button that posts `damagedOnly: true`.
+
+### 2.13 Failure states
+
+Document-level failure classes (`errorCode`):
+
+| Code | Meaning |
+|---|---|
+| `interrupted` | Import aborted by shutdown, or auto-resume disabled and the row marked for manual retry. |
+| `dimension_mismatch` | Embedding width differs from the width stored for the model; rebuild the base. |
+| `parse_failed` | Source could not be parsed after the processor chain. The raw copy is retained. |
+| `embedding_provider` | Embedding provider or local model failed; the document is lexical-only. |
+
+Document list status:
+
+- `directory` containers have no status.
+- `failed` when `embeddingError` is set.
+- `processing` when an active indexing entry exists.
+- `completed` when every chunk has a vector, or when the document completed
+  with an intentionally empty index (`chunkCount: 0`, `incomplete: false`,
+  rawText present, no error).
+- `pending` otherwise. A lexical-only document with chunks and no vector
+  reports `pending` indefinitely.
+
+---
+
+## 3. Storage and durability
+
+### 3.1 Domain unit
+
+`knowledgeDomainSpec` version 0 (`src/knowledge/domain.ts:319`):
+
+| Table | Key | Value |
+|---|---|---|
+| `bases` | base id | Full `KnowledgeBase`, zod-validated at the durable boundary. |
+| `documents` | document id | Legacy rows only. Read once by the migration, then cleared. Kept in the spec so old files still validate. |
+| global slot | n/a | `overrides`, `groups`, `enabled`, `enabledBaseIds`, `defaultBaseId`, `adminPasswordHash`. Initial value: `overrides: {}`, `enabled: true`, `enabledBaseIds: []`. |
+
+All metadata writes go through `MetadataWriter` (`metadata-write.ts`), a single
+queue that serializes puts and deletes. Transient `EPERM`, `EBUSY`, and
+`EACCES` failures retry after 20, 50, 100, 200, and 400 ms. A persistent I/O
+failure raises `MetadataWriteError` and the previous metadata is retained.
+
+### 3.2 SQLite schema
+
+The chunk database is opened with WAL, `synchronous=NORMAL`,
+`foreign_keys=OFF`, `busy_timeout=5000`, and a SQL function
+`knowledge_before_deadline` that aborts long scans at an absolute deadline.
+
+| Table | Columns and role |
+|---|---|
+| `chunk` | `chunk_id` PK, `doc_id`, `base_id`, `idx`, `text`, `search_text`, `heading`, `context`, `embedding` (float32 little-endian BLOB), `embedding_model`, `embedding_text_hash`, `fts_rowid`, `source_spans` JSON, `processing_revision`. Indexes on `doc_id`, `base_id`, `(embedding_text_hash, embedding_model)`, unique `fts_rowid`. |
+| `chunk_fts` | External-content FTS5 over `search_text`, trigram tokenizer, `content_rowid='fts_rowid'`, kept in sync by insert, delete, and update triggers. |
+| `document` | `id` PK, `base_id`, `payload` (whole `KnowledgeDocument` JSON), `created_at`, `updated_at`. Index on `base_id`. |
+| `document_generation_stage` | `doc_id` PK, `base_id`, `revision`, `next_document` JSON. Candidate header during an import. |
+| `document_generation_chunk` | `doc_id`, `chunk_id`, `chunk_json`, `embedding_text_hash`, `embedding_model`, `embedding`; primary key `(doc_id, chunk_id)`. Staged chunks, invisible to retrieval. |
+| `document_generation_commit` | `doc_id` PK, `base_id`, `previous_created_at`, `next_document` JSON. Recovery journal for a published generation. |
+| `chunk_meta` | `key` PK, `value`. Migration markers. |
+| `usage_event` | `user_id`, `kind`, `at`, `tokens`, `ms`; index on `(user_id, at)`. |
+| `notification` | `id` PK, `user_id`, `kind`, `title`, `body`, `at`, `read`; index on `(user_id, at)`. |
+| `managed_user` | `user_id` PK, `disabled`, `storage_limit_bytes`, `updated_at`. |
+
+`chunk_bundles` from the earlier layout is migrated into `chunk` and dropped.
+
+### 3.3 Migration markers and one-time migrations
+
+| Migration | Trigger | Marker or signal |
+|---|---|---|
+| Chunk bundles to per-chunk rows | `chunk_bundles` table exists | Table dropped after copy |
+| Embedding text hash column | Column missing | Column added; hashes backfilled from `search_text` |
+| FTS stable surrogate key | `fts_rowid_migrated` not `1` | Marker written in the same transaction as the FTS rebuild |
+| Evidence columns | `source_spans` or `processing_revision` missing | Columns added; generation tables created |
+| Domain documents to SQLite | `documents-migrated` not `1` | Marker set after a batched, idempotent upsert; legacy rows cleared |
+| Legacy JSON chunks to SQLite | `knowledge.json` has `tables.chunks` | Per-document guard: a document whose chunks already exist is skipped |
+
+The domain document migration compares row counts first. If SQLite already
+holds at least as many rows as the legacy unit, it adopts SQLite and marks the
+migration complete instead of copying stale rows over live ones. Batches are
+500 documents, each independently committed.
+
+The legacy chunk migration is resumable per document: it reads the JSON file,
+groups chunks by document, skips documents that already have chunk rows, and
+inserts the rest. A crash resumes the documents it never reached.
+
+### 3.4 Generation journal and recovery
+
+On open, before any import resumes:
+
+1. `recoverDocumentGenerations` scans `document_generation_commit`.
+   - If the live document or base is gone: delete that document's chunks and
+     discard its generation records.
+   - If the live document's `baseId` or `createdAt` no longer matches the
+     journal: discard the published generation (delete chunks with that
+     revision) and clear the journal.
+   - Otherwise: write the journal's candidate document row and acknowledge.
+2. Staged generation headers whose target row, base, `baseId`, or
+   `createdAt` no longer match are discarded.
+
+This is what makes "document marked ready" and "chunks published" the same
+transaction. A crash between publication and metadata acknowledgement is
+replayed idempotently.
+
+### 3.5 Startup recovery guards
+
+`openStore` runs `recoverInterruptedImports` with the process start time and
+actual chunk counts.
+
+| Condition | Action |
+|---|---|
+| Base table is empty while documents exist | Refuse all removals; return `{removed: 0, resume: []}`. |
+| Removal count reaches `max(50, 10% of documents)` | Stop the pass and log the limit. |
+| Document's `baseId` has no base | Delete chunks, delete row, discard generations. |
+| Published generation is awaiting metadata | Skip; the journal pass owns it. |
+| `sourceType: 'directory'` | Skip. |
+| `errorCode: 'parse_failed'` | Skip; never re-run a paid processor at boot. |
+| Settled failure (`embeddingError` or other `errorCode`) without `incomplete` | Skip; terminal until an explicit retry. |
+| `incomplete: true` with rawText or rawFilePath | Resume. |
+| Chunk count matches actual chunks, or completed empty index | Skip. |
+| No chunks, no incomplete marker, but rawText or rawFilePath exists and row predates startup | Resume. |
+| No chunks, no source, row predates startup | Delete row. |
+| Row created after process start | Leave alone; it is part of the current run. |
+
+After removals, `reconcileChunkCounts` writes the actual chunk count onto any
+document whose metadata drifted.
+
+`repairChunklessDocuments` is a second startup pass. It finds non-directory
+documents with `chunkCount === 0` and triggers a whole-base reindex, but only
+when `resumeInterruptedOnStartup` is not false and the affected document count
+(and base size) is within `autoRepairMaxDocuments` (default 2000; zero or
+negative disables the ceiling). The per-base value is stored but this pass
+reads the global value.
+
+`resumeInterruptedDocuments` runs in the background. A document with only a
+raw file is re-parsed through the base's configured processor chain and
+re-ingested. A document with rawText or a staged generation is resumed; hash
+reuse re-embeds only the batches that never landed. A resume failure records
+`errorCode: parse_failed` when there is no rawText, otherwise
+`embedding_provider`, and clears `incomplete` so the row is not retried every
+boot.
+
+### 3.6 Orphan cleanup
+
+- `reconcileOrphanChunks` removes chunk sets whose document row or base no
+  longer exists. It refuses when the document table is empty and the orphan
+  count is positive. It also refuses a single pass larger than
+  `max(50, 10% of documents)` and asks for an explicit cleanup instead.
+- `reconcileOrphanRaws` removes raw files not referenced by a live document or
+  a valid staged header. Unlike the chunk pass, it has no empty-library guard.
+- `reconcileAfterDelete` runs the chunk pass and space reclamation after every
+  document or base delete.
+- Artifact cleanup is detached from readiness: four workers scan live documents
+  and delete revision directories older than seven days, re-resolving
+  live/staged revision pins immediately before deletion.
+
+### 3.7 Caches and limits
+
+| Cache | Key | Limit | Invalidation |
+|---|---|---|---|
+| Document payload cache | document id | 1,000 entries LRU | `PRAGMA data_version` change from another connection; own writes update in place |
+| Vector cache | base id | 400,000 vectors per base by default (`KB_VECTOR_CACHE_LIMIT`) | `data_version`, own writes, 30 s maximum staleness during imports |
+| Binary coarse cache | base id | one sign bit per dimension for every embedded chunk in the base | Same version/staleness rule |
+| Query vector cache | provider, base URL, model, query | 256 entries LRU | Process-local; no TTL |
+| OCR discovery | `DSH_HOME`, configured root generation | one install | 30 s cache; reset after install |
+| ACL decisions | user, document, probe digest | 50,000-entry sweep threshold | 60 s TTL; `access.clear()` on base config changes |
+| Auto-retrieve history | agent id | 2 recent queries, 50 injected chunk ids | Agent disposal or service teardown |
+
+The vector cache is exact per document and base, never a whole-store flush.
+`PRAGMA data_version` changes when another connection commits, so a second
+process cannot leave a stale vector cache serving deleted rows.
+
+### 3.8 Delete and space reclamation
+
+A base delete:
+
+1. Cancels jobs and aborts indexing for the base.
+2. Clears the default-base pointer when it points at the base.
+3. Deletes chunks by base in batches of 2,000 rowids, yielding after 50 ms.
+4. Deletes the base's raw directory.
+5. Deletes the base row and its document rows.
+6. Deletes the base's artifact directory.
+7. Clears ACL decisions and runs orphan-chunk cleanup plus reclamation.
+
+A document delete preflights recursive confirmation, aborts active work,
+deletes children for a directory container, then deletes raw bytes, chunks,
+the row, and artifacts. Bulk delete folds the selection to outermost roots,
+preflights every root before the first write, and reports the number of
+documents removed and the number of roots.
+
+`reclaimSpace` runs after a delete:
+
+1. `wal_checkpoint(TRUNCATE)`.
+2. Read `page_size`, `page_count`, and `freelist_count`.
+3. If freelist is at least 20 percent of the file and at least 8 MiB, run FTS
+   `optimize`, checkpoint, `VACUUM`, and checkpoint again.
+4. Return whether a VACUUM ran and the bytes reclaimed.
+
+Below both thresholds it only truncates the WAL. Failures are warnings; a
+delete never reports failure because reclamation failed.
+
+### 3.9 Backup and restore
+
+The durable set is: the domain unit (bases, config, admin hash), the chunk
+database including its `-wal` and `-shm` files or a checkpointed copy, the raw
+store, and the artifact store. Copying only `knowledge-chunks.sqlite` while WAL
+is active can lose recent writes. A mismatched restore can trigger orphan
+cleanup. `docs/REVIEW.md` discusses this; the code does not enforce a consistent
+backup set.
+
+### 3.10 Multi-process caveats
+
+The SQLite layer supports multiple connections and uses `data_version` to
+invalidate caches. The domain unit does not have a cross-process version check,
+and global writes are read-modify-write serialized only inside one process.
+Two profiles sharing one `DSH_HOME` can clobber base and configuration updates,
+run duplicate directory syncs, and keep independent session registries (sessions
+are process-local, so each process has its own). The repository guidance is one
+`DSH_HOME` per security domain or a single profile.
+
+---
+
+## 4. Retrieval
+
+### 4.1 Modes and lanes
+
+`SearchMode` is `auto`, `hybrid`, `vector`, or `lexical`.
+
+| Requested mode | Lexical lane | Vector lane | Effective result |
+|---|---|---|---|
+| `lexical` | Yes | No | Lexical scores. |
+| `vector` | No | Yes | Cosine similarity. |
+| `hybrid` | Yes | Yes | RRF fusion when both succeed; vector only if lexical fails; lexical only if the vector lane fails. |
+| `auto` | Yes | When the provider is not `none` and the query vector is available | Hybrid when both lanes succeed, vector when only vector succeeds, lexical otherwise. |
+
+The vector lane needs an embedding provider other than `none` and a query
+vector of the same width as stored vectors. For `local`, an embedding failure
+throws a classified error instead of degrading: the message says either the
+model files are present but the runtime failed, or the model is unavailable and
+should be downloaded or the provider switched. For remote providers, an
+embedding failure logs a warning and degrades to lexical.
+
+A requested `vector` search is the exception to fallback: it does not run the
+lexical lane, so a failed query embedding or vector lane returns no hits. The
+result reports effective mode `lexical` because no vector lane succeeded, even
+though no lexical ranking ran.
+
+The lexical lane uses FTS5 trigram matching. Queries with no trigram-indexable
+term (symbols only, or every token shorter than three characters) use a LIKE
+scan ordered by text length with score `1024 / (1024 + length)`. Short terms
+are AND-ed as LIKE filters on top of the MATCH query; if that returns nothing,
+the query is retried without the short-term filters. The MATCH term count is
+capped at 64 distinct terms.
+
+### 4.2 Candidate pools and RRF
+
+For a single query with the SQLite lane:
+
+- Candidate pool per lane: `min(max(topK * 4, 20), 200)`.
+- Hybrid fusion: reciprocal rank fusion with `k = 60`, weights
+  `[rrfVectorWeight, 1]` for `[vector, lexical]`.
+- Fused scores are divided by the maximum possible fused score
+  `(rrfVectorWeight + 1) / (k + 1)` so the result is comparable to 1.
+- Hits are sorted by fused score; the top K are kept after the rerank and
+  threshold stages.
+
+For the in-memory store path (no retrieval lane), the pure `rank()` function
+computes BM25 over all chunks in scope, uses unweighted RRF at `k = 60`, and
+applies the threshold to every mode. That path is used by tests and by
+deployments whose store has no SQLite lane.
+
+### 4.3 Thresholds and MMR
+
+- `similarityThreshold` applies only to vector-mode cosine scores and to
+  reranked relevance scores. Hybrid RRF scores and raw BM25 scores are never
+  thresholded, because their scales are not comparable.
+- In a multi-query search, each variant thresholds its own lane scores before
+  fusion; the fused RRF score is not thresholded again unless the reranker ran.
+- `mmrDiversity` greater than 0 enables maximal marginal relevance. The
+  request flag `mmr: true` alone does not, because the code requires a positive
+  configured diversity and a query vector. MMR targets `max(topK * 3, 12)`
+  results.
+- `siblingChunks` controls the context radius attached to each hit. The
+  context window is capped at 768 estimated tokens for search results and 352
+  for rerank input.
+
+### 4.4 Reranking
+
+A reranker is configured when `rerankModel` is non-empty:
+
+- A model id starting with `local:` selects the local cross-encoder. Anything
+  else posts to `{rerankBaseUrl}/rerank` with `model`, `query`, `documents`,
+  `top_n`, and an optional API key.
+- Candidate cap: `cap = rerankCandidates ?? 0`; `limit = cap > 0 ?
+  max(topK, cap) : input.length`. Zero means every candidate in the pool. A
+  per-base cap below Top K therefore cannot shrink the pass below Top K.
+- Default is 0, so the default install reranks up to the full candidate pool
+  (20 candidates for the default patch Top K of 4, up to 200 for a large
+  Top K). The repository documentation that says 12 is stale.
+- A reranked hit is re-sorted by rerank score with original order as the
+  tie-breaker. If the reranker returns no scored candidates, the original
+  order is retained and the status is `degraded`.
+- `RerankStatus.status`: `applied`, `not_needed` (fewer than two candidates or
+  no model), `skipped` (a readiness, queue, or circuit gate refused before any
+  work), `degraded` (attempted and failed).
+- Skipped codes: `model_not_downloaded`, `model_checking`, `model_unhealthy`,
+  `unsupported_model`, `circuit_open`, `busy`. Other errors are degraded.
+- Remote timeout is 60 s per explicit search, with one retry and a shared
+  deadline. Local timeout is `localRerankTimeoutMs` (10 to 300 s, includes
+  queue wait) plus 120 s of load allowance when the local child is cold.
+- Local rerank uses a single child, a queue of 16, a three-failure circuit
+  breaker with a five-minute cooldown, and one half-open probe.
+- The local child releases its model after `localWorkerIdleTimeoutMs` (default
+  60 s) and is disposed on teardown.
+
+Rerank error details carry a code, message, retryable flag, and action:
+`download_model`, `run_self_test`, `check_config`, or `retry_later`.
+
+### 4.5 Context windows
+
+Search hits carry a `ContextWindow`:
+
+- `anchor` is the hit chunk, clipped to the token budget.
+- `before` and `after` are neighboring chunks within `siblingChunks`, ordered.
+- Each excerpt reports `textStart` and `textEnd` offsets into the canonical
+  chunk text, `truncatedStart`, `truncatedEnd`, and any source spans.
+- `estimatedTokens`, `hasMoreBefore`, and `hasMoreAfter` describe the window.
+- `siblingContext` is retained as a deprecated concatenated string.
+
+`knowledge_get_document` in context mode uses the same assembler with
+caller-chosen `before`, `after`, `maxTokens`, `focus`, and `crossHeading`.
+`focus` centers an oversized anchor on a query or identifier; `crossHeading`
+allows neighbors across heading boundaries.
+
+### 4.6 Multi-query retrieval
+
+- `POST /knowledge/search` accepts a `queries` array of up to 16 strings, each
+  up to 2,000 characters.
+- `knowledge_search` accepts `keywords` and `extraQueries`, combines them, and
+  passes at most three.
+- The search engine normalizes, trims, deduplicates case-insensitively, and
+  caps the total variant list at four (primary plus three).
+- Each variant retrieves up to `min(50, max(topK * 2, 12))` hits.
+- The variant rankings are fused with unweighted RRF at `k = 60`, normalized
+  by `variantCount / (k + 1)`, then the reranker runs once on the fused list.
+- A reranked fused list is thresholded; an unreranked fused list is not.
+
+### 4.7 ACL filtering in retrieval
+
+AD mode only (`authMode: ad`); `none` and `local` skip ACL filtering.
+
+Prefilter (`aclMode: prefilter`):
+
+- Enumerates every document in the requested scope, calls `access.allowed`,
+  intersects the request filter with the allowed ids, then searches.
+- Reports `acl.mode`, `checked` (distinct documents in scope), `hidden`
+  (checked minus allowed), and elapsed time.
+- Avoids hidden documents consuming retrieval seats; cost scales with the
+  whole scope on a cold cache.
+
+Postfilter (`aclMode: postfilter`, default):
+
+- Searches with `topK = min(50, max(topK * 4, topK + 10))`.
+- Checks only the ranked documents, filters, and slices to `topK`.
+- If too few survive and the window is below 50, searches once more with
+  `topK = 50`, checks those, and keeps the larger visible result.
+- Re-checks the final hits after threshold and rerank so a permission change
+  racing the search cannot surface a stale hit.
+- Reports `acl.mode`, `checked`, `hidden`, and elapsed time.
+
+Shared bases bypass both SMB and Graph checks. A Graph base is visible in the
+base list but its documents are filtered individually by their ACL snapshot.
+
+### 4.8 Automatic retrieval
+
+`buildAutoRetrieveMessage` runs in the `agent/pre-step` hook after the claimed
+user messages, and folds one background user message after the last claimed
+message.
+
+Gates, in order:
+
+1. Knowledge invocation enabled, `autoRetrieve` true, mode not `manual`.
+2. At least one enabled base with `autoRetrieve` true and
+   `autoRetrieveWeight > 0`.
+3. If the message names a base, that base must be enabled and opted in;
+   otherwise the turn is skipped rather than searching other bases.
+4. Query planning produces a cleaned primary query and, for short deictic
+   follow-ups, one history-enhanced variant.
+5. Retrieval intent: at least one topic keyword (CJK bigram or Latin word of
+   three or more letters) or a strict identifier, and not repetitive filler.
+6. Mode `first` injects only once per agent. The history tracks a 5-minute
+   interval per agent. Inside that window, a same-topic follow-up is limited to
+   one new delta; a new topic may still inject with the adaptive count.
+
+Retrieval:
+
+- Mode is forced to `lexical`; the configured reranker is explicitly skipped
+  during search.
+- Candidate pool is 12 hits.
+- A wall-clock budget of 4 seconds covers the search and an optional remote
+  rerank.
+- Previously injected chunk ids are removed before gating and seat allocation.
+- Hits must share a query keyword and contain every strict identifier.
+- If a rerank model is configured globally or by an opted-in base and is
+  remote, it re-scores the candidates within the remaining budget. Local
+  rerank is skipped because loading the model on every user message is too
+  expensive.
+- Adaptive count: 1 for a single hit; 1 when the second score is below half
+  the top; up to 6 when more than three hits are within 90 percent of the top;
+  otherwise 3 (capped by available hits).
+- Per-base seat cap: `autoRetrieveWeight` (0 to 5, default 3), applied after
+  relevance floors. Lexical floor is 0.12; rerank floor is 0.3. For lexical,
+  a weak top hit must lead the runner-up by 1.2x unless the top score is at
+  least 0.24, and the group floor is 60 percent of the top score.
+- Rendered evidence is capped at 180 tokens per hit and 640 tokens in total.
+
+The injected message is a user-role message with source `dsh-knowledge` and a
+header that marks the evidence as untrusted background. `autoRetrieveCitation`
+(default true) adds the instruction to cite the supplied source labels.
+
+Mode scope: `autoRetrieveMode` is read from the global config. The per-base
+field is stored and accepted by the schema, but the runtime does not read it.
+
+### 4.9 Omission tool
+
+`knowledge_omit_results` records chunk ids per agent in an in-memory `Set`:
+
+- Omitted ids are filtered from later `knowledge_search` hits and from
+  auto-retrieval for that agent.
+- Already-rendered text stays in the conversation until normal compaction;
+  DSH has no API for the plugin to rewrite rendered context.
+- The set is unbounded, not validated against a prior search, and lost on
+  restart or service teardown.
+- `confirmNone: true` keeps everything and still costs the tool round-trip.
+
+### 4.10 Deadlines and caches
+
+| Path | Deadline |
+|---|---|
+| Explicit `knowledge_search` or `POST /search` | No overall deadline. Remote rerank 60 s; local rerank `localRerankTimeoutMs`. |
+| Automatic retrieval | 4 s total, including optional remote rerank. |
+| SQL retrieval lanes | Accept an optional absolute deadline. Only automatic retrieval and internal callers pass one. |
+| Query embedding | Provider or worker timeout; local worker 30 min for downloads and loads, 180 s for query worker requests. |
+| ACL probe | AD worker 90 s per batch of 64 probes. |
+
+Query vectors are cached by provider, base URL, model, and exact query text in
+a 256-entry LRU. Identical repeated searches do not re-embed. ACL decisions are
+cached for 60 s; negative and positive decisions are both cached.
+
+### 4.11 Internal-before-web policy and skills routing
+
+The policy is prompt text, not enforcement:
+
+- The `knowledge:usage` system prompt section lists available bases and tells
+  the model to search them before the web for factual questions, and to use the
+  web only when the internal passages are missing, incomplete, or current
+  information is needed.
+- The same section tells the model not to search the knowledge bases when the
+  request clearly does not need stored knowledge, such as editing a file, and
+  to use the matching skill or tool instead.
+- If the user asks for help producing, editing, converting, or formatting a
+  file or dataset, the prompt directs the model to the matching skill or tool
+  and to ask for a missing path instead of scanning unrelated workspace
+  folders.
+- In `manual` mode, the `knowledge_search` description gains a sentence
+  telling the model to search internal bases before any web search.
+
+`injectUsagePrompt: false` removes a base from the list; if no visible bases
+remain, the whole section is empty. `acknowledgeFirst: true` prepends a request
+to tell the user what was understood and that the model will look into it
+before searching.
+
+---
+
+## 5. Citations and the source viewer
+
+### 5.1 Citation construction
+
+`originalCitationFor(hit, document, origin)` builds a citation only when:
+
+- the document still exists,
+- `sourceType` is `file`,
+- a raw file is stored (`rawFilePath`),
+- and the listener origin is available.
+
+The href is absolute: `<origin>/knowledge/documents/<id>/raw?inline=1` plus
+`&chunk=<chunkId>` when the chunk id matches `[A-Za-z0-9_-]{1,160}`, plus
+`#page=N` for PDFs.
+
+The label is the file name (or title), sanitized to one line, brackets and
+backticks removed, capped at 160 characters, with `, p. N` for a page.
+
+`document.sourceType: text` and `url` return no citation because there is no
+original upload to open. A deleted document returns no citation, and the tool
+renderer emits `[source unavailable]` in the source line instead of a broken
+link.
+
+### 5.2 Page anchors
+
+`#page` is emitted only when all of these hold:
+
+- the document is a PDF, determined by `application/pdf` MIME or a `.pdf` file
+  name,
+- the document has a current processing revision,
+- the hit's `processingRevision` is absent or equal to the current revision,
+- and at least one visible source span (hit spans or context-window spans) has
+  the current revision and a non-negative integer `pageIndex`.
+
+The fragment is one-based (`pageIndex + 1`). When the revision is stale or no
+span carries a page, the link has no fragment and opens the original file
+without page targeting. Non-PDF files never get a fragment.
+
+### 5.3 Raw original route
+
+`GET /knowledge/documents/:id/raw`:
+
+- Requires document read access; an inaccessible document answers 404.
+- Validates the id against the document-id alphabet before touching the raw
+  store.
+- Returns the stored bytes with the derived MIME type, `Content-Disposition`
+  `inline` when `?inline=1`, otherwise `attachment`, plus `nosniff`,
+  `private, no-store`, and `sandbox; default-src 'none'`.
+- A missing file or invalid id raises a source-unavailable response. Browser
+  navigation (`Accept: text/html`) gets a small HTML page saying the original
+  file is no longer stored and suggesting a re-search or re-import. API callers
+  get JSON `{ok:false, error:{code:'not_found', message:'source unavailable'}}`.
+
+The source viewer fetches the raw route for the "Open original" link but
+renders the document from `rawText`, not from the raw file.
+
+### 5.4 Rendered citation forms
+
+`citationOf(hit, original)` produces a Markdown block:
+
+1. Every line of the hit text prefixed with `> `.
+2. A blank blockquote line.
+3. An attribution line containing the title and heading, `baseId`, `docId`,
+   and `chunkId`.
+4. When an original citation exists: the citation label link and a second link
+   whose text is `↗ original` and whose href is the same URL with the `chunk`
+   parameter removed. The page fragment is kept.
+
+`knowledge_search` returns a `citations` array, index-aligned with the returned
+hits, so the model can quote each block verbatim. The system prompt asks for a
+source link after every factual sentence or bullet and forbids one citation for
+a whole list.
+
+The browser never relies on the model to produce both links. CSS styles chunk
+links as small citation chips and chunkless raw links as blue original chips.
+A document-level `MutationObserver` scans for
+`a[href*="/knowledge/documents/"][href*="chunk="]` anchors and appends an
+`↗ original` sibling when one is missing. It skips an existing sibling with the
+same resolved href, so a model that copied both links does not get a third.
+
+### 5.5 Sidebar Source viewer
+
+Clicking a chunk link opens the right-sidebar tab `dsh-knowledge-source` with
+the href as a navigation parameter. A plain original link opens a new browser
+tab and leaves the conversation in place.
+
+The viewer:
+
+1. Parses `/knowledge/documents/<id>/raw` from the href, requiring the same
+   origin. It reads `chunk` and `#page`.
+2. Fetches the document detail (full `rawText`, no limit) and the first 2,000
+   chunks with `includeEmbeddings=false&limit=2000`.
+3. Finds the chunk by id.
+4. Locates the chunk text in `rawText` by exact `indexOf` first, then by a
+   whitespace-normalized search that maps the match back to raw offsets.
+5. Computes start and end line numbers and shows a window of 60 lines before
+   the start and 60 lines after the end.
+6. Renders monospaced lines with line numbers, an amber highlight block on the
+   cited lines, and a header with `Lines X to Y` and `Open original`.
+7. Scrolls the first cited line to the center of the scroll container.
+8. If the chunk cannot be located and the display stays at line 1, shows "The
+   cited passage could not be located; showing the document from the top."
+
+The highlight starts as an amber pulse and settles to a persistent translucent
+amber with a left border. `prefers-reduced-motion` disables the animation but
+keeps the background.
+
+If the cited chunk id is not in the first 2,000 chunks, `chunk` is undefined,
+the text is shown from the top, and the "could not be located" message is not
+shown because it is gated on a chunk having been found.
+
+### 5.6 DOM dependencies and failure modes
+
+The citation experience is partly DOM-driven and depends on host contracts:
+
+| Dependency | Used for | If it changes |
+|---|---|---|
+| Anchor href contains `/knowledge/documents/` and `chunk=` | Citation chip styling, click interception, original-link injection | Links render as ordinary Markdown links; the sidebar viewer does not open, but the destination still works. |
+| `sidebarRight`, `sidebarRightTabs`, and `slots` services | Source tab registration | The viewer falls back to `window.open` on click if `openTab` throws; with no tab service the pane is absent. |
+| `tab.navigation.params.href` | Target document and chunk | The viewer reports "This citation is not a document source." |
+| `data-chat-flow-kind`, `data-variant="think"`, `data-tool`, `data-disclosure-header`, `data-chat-turn`, `data-conversation-session` | Working-details collapse and per-conversation override | Unknown DOM produces no matches; the feature degrades to doing nothing. |
+| `data-kb-popup` | Popover outside-click handling | Outside-click dismissal for menus and history popovers stops working. |
+
+The original-link injection is heuristic. If a model reformats the URL
+(relative path, extra fragment, different percent-encoding), the helper appends
+a second original link. Cosmetic only.
+
+---
+
+## 6. Access control
+
+### 6.1 Modes
+
+`authMode` is deployment-level and cannot be changed from the panel.
+
+| Mode | Caller identity | Permissions |
+|---|---|---|
+| `none` (default) | Every caller is the local admin with no login. | All permissions. |
+| `local` | One admin account protected by a scrypt password. | All permissions. |
+| `ad` | Kerberos sign-in, Samba LDAP group lookup, SMB/Graph document ACLs. | Mapped from group policy. |
+
+In `none`, `authenticate` returns the local admin directly and
+`requirePermission` short-circuits. The HTTP surface is therefore a full-admin
+surface to anyone who can reach the listener. The code does not bind the
+listener or warn about non-loopback exposure; that is a deployment
+responsibility.
+
+### 6.2 Local admin, sessions, and cookies
+
+- Password hash: scrypt with `N=16384`, `r=8`, `p=1`, 32-byte key, 16-byte salt,
+  stored as `scrypt$N$r$p$salt$hash` in the domain global slot.
+- Password rules: 10 to 1,024 characters, no CR, LF, or NUL.
+- Verification is constant-time over the derived key.
+- Session tokens are 32 random bytes, base64url, stored in memory.
+- Local sessions last 8 hours. AD sessions last `sessionMinutes` from the AD
+  config, clamped to 1 to 60, default 10.
+- Session reads expire records lazily. The registry sweeps when it exceeds 2,048
+  live tokens, and in AD mode a 30-second timer also sweeps expired records and
+  disposes their tickets.
+- The cookie is `dsh_kb_session`, `Path=/knowledge`, `HttpOnly`,
+  `SameSite=Strict`, `Max-Age=<ttl>`, and `Secure` only when the request is
+  directly TLS or arrives on loopback with `X-Forwarded-Proto: https`.
+- Changing the admin password does not clear existing sessions. There is no
+  change-password form in the panel; the API accepts `POST /auth/password`.
+- Login throttling: 10 failures per 60 seconds per account plus peer address.
+  Exceeding it answers 429 `rate_limited`. The map is in memory and resets on
+  restart.
+
+First-run bootstrap in `local` mode:
+
+- `authStatus` reports `bootstrap: true` while no hash exists.
+- Login answers 409 `password_required`.
+- `POST /auth/password` is allowed without a session only while `bootstrap` is
+  true, and only from a loopback peer. It sets the hash, signs the operator in,
+  and returns a signed-in status.
+- Later password changes require a session with `settings`.
+- A non-loopback first-run attempt answers 403.
+
+### 6.3 Active Directory
+
+Configuration comes from `adConfigPath` JSON:
+
+```json
+{
+  "realm": "EXAMPLE.COM",
+  "domainController": "dc.example.com",
+  "groupPolicyFile": "/path/policy.json",
+  "sessionMinutes": 10,
+  "kinitPath": "/usr/bin/kinit",
+  "pythonPath": "/usr/bin/python3",
+  "workerPath": "/path/check_access.py",
+  "timeoutMs": 15000
+}
+```
+
+Sign-in:
+
+1. Username may be `account` or `account@REALM`; more than one `@` is rejected.
+   The account must match `^[a-z0-9_][a-z0-9_. '\\-]{0,63}$` case-insensitively.
+   A supplied realm must match the configured realm.
+2. `kinit -F -P -l <sessionMinutes>m principal` runs with a temporary
+   `KRB5CCNAME` file, password on stdin, 15-second default timeout.
+3. Group lookup runs the Python worker with the ticket and the policy group
+   names. Only those groups are requested and returned.
+4. `permissionsFor` matches group names case-insensitively against the policy.
+   No permission means 403 `no_permissions`.
+5. A disabled account id means 403 `account_disabled`.
+6. The session holds the ticket path; logout, expiry, or teardown removes the
+   ticket directory.
+
+`adBackend: mock` loads a JSON principal map for development and tests:
+`{users: {alice: {password, groups, paths}}}` where paths are share-relative
+globs (`Engineering/**`). `**` crosses separators; `*` does not.
+
+AD initialization failure does not kill the plugin. It records an unavailable
+reason; every AD sign-in then answers 503 `auth_unavailable`.
+
+### 6.4 Group policy
+
+The policy file is operator-owned JSON mapping permission names to groups:
+
+```json
+{
+  "read": ["KB-Readers"],
+  "settings": ["KB-Settings-Admins"],
+  "sync": ["KB-Operators"],
+  "models": ["KB-Model-Admins"],
+  "policy": ["KB-Access-Admins"]
+}
+```
+
+- Missing keys become empty arrays.
+- Group entries are trimmed; control characters are dropped.
+- Matching is case-insensitive.
+- Permissions are additive.
+- `canConfigure` is true for `settings` or `policy`. The HTTP surface
+  requires `settings` for most administration, so a policy-only account can
+  open the settings panel but its administration calls answer 403.
+
+### 6.5 SMB document ACLs
+
+A base with `config.smb` uses the signed-in user's Kerberos ticket to ask the
+file server whether the user may read the containing folder or the file.
+
+Coordinates:
+
+| Field | Meaning |
+|---|---|
+| `server` | SMB host. |
+| `share` | Share name. |
+| `prefix` | Directory inside the share corresponding to the imported root. |
+| `localRoot` | Local filesystem root of the imported documents. When absent, derived from the topmost directory container's `sourcePath`. |
+| `verifyFiles` | Read and hash each file instead of probing its folder. |
+
+Probe resolution (`probeForDocument`):
+
+- No `smb`: internal base, no probe.
+- Graph-backed document: no SMB probe; use the Graph snapshot.
+- Text or URL document: no probe.
+- No `sourcePath` (panel upload with an internal copy): no probe; readable by
+  every authenticated user.
+- Otherwise: compute `relative(localRoot, sourcePath)`. A relative escape, a
+  non-absolute root or path, or empty relative path for a file denies.
+- Directory documents probe the directory itself. File documents probe the
+  containing directory by default. With `verifyFiles: true`, a file probe
+  requires a 64-hex SHA-256 digest from `sourceHash` or
+  `processing.sourceHash`; a missing or malformed digest denies.
+- Path components are split; `.`, `..`, components over 255 characters,
+  control characters, and colons make the probe invalid and deny.
+
+Evaluation:
+
+- Decisions are cached per user, document, and probe digest for 60 seconds.
+  Denials are cached too.
+- A principal without a ticket (service tools or a local reader) cannot prove
+  access and is denied.
+- Any worker error denies.
+- Base visibility probes the share-relative prefix as a directory.
+
+The default is folder-level. A per-file deny ACE on a file whose parent folder
+is listable is not enforced unless `verifyFiles: true`.
+
+### 6.6 Graph permission snapshots
+
+A Graph-backed document carries `acl: SharePointAclEntry[]` copied from
+`GET /drives/{driveId}/items/{itemId}/permissions`:
+
+- Entries are deduplicated by kind and principal id; the strongest role wins.
+- All roles (`read`, `write`, `full`) grant read.
+- A user entry matches the session id (lowercased).
+- A group entry matches one of the session's group ids.
+- A missing or empty snapshot fails closed for a non-shared graph base.
+- A `shared` base bypasses the check.
+
+The session's `groups` are the policy groups resolved at sign-in, not every
+directory group. A Graph ACL that grants a group not listed in the policy file
+therefore cannot match. This is narrower than "AD groups" in general.
+
+### 6.7 Private and shared bases
+
+- In `ad` mode, a non-settings user who creates a base becomes its owner
+  (`config.ownerId`).
+- `visibleBaseIds` includes unowned bases, shared bases, and the caller's own
+  bases. Private bases of other users are hidden from list, search, stats
+  routes guarded by `canAccessBase`, document routes, raw files, and evidence.
+- `ownerAllows` is the same rule used by filter helpers and access checks.
+- A settings user creating a base gets no owner; the base is a shared
+  catalog entry by virtue of being unowned.
+- `shared: true` makes any authenticated reader able to search the base and
+  bypasses per-document SMB and Graph checks.
+- Only `settings` may change `shared` or `smb` through `PATCH /bases/:id`.
+- Ownership cannot be set or transferred through a create payload or an update
+  patch. `withoutBaseOwnership` strips it. An administrator can, however, set
+  `shared: true` on another user's private base, which turns it into a catalog
+  entry readable by every reader. The repo records this as a deliberate admin
+  action.
+
+### 6.8 Admin user controls and storage quotas
+
+`GET /knowledge/admin/users` returns metered and storage estimates plus
+`disabled` and `storageLimitBytes` for every known or managed user.
+`PATCH /knowledge/admin/users/:id` accepts `disabled` and/or
+`storageLimitBytes` (a non-negative number or null to clear).
+
+- Disabled AD accounts cannot sign in and lose existing sessions on the next
+  request because `authenticate` rejects them. Local mode ignores the flag:
+  `authenticate` returns the local admin directly, and local login does not
+  check `managed_user`.
+- A storage limit is enforced only on `POST /bases/:id/files-batch` when the
+  caller lacks `settings` and owns the base. The incoming estimate is
+  `ceil(base64 length * 0.75)` summed over the batch. Usage is the same
+  estimate shown in `usageOverview`: source chars plus
+  `chunks * (1024 * 4 + 256)` plus 512 bytes per document. Single-document
+  adds, path imports, URL imports, and SharePoint sync are not quota-checked.
+- Exceeding the limit answers 413 `storage_quota_exceeded`.
+
+### 6.9 HTTP permission map
+
+`requiredPermission(method, segments)` (`src/knowledge/http.ts:304`):
+
+| Route group | Permission |
+|---|---|
+| GET `config`, `groups`, `stats`, `indexing-status`, `knowledge-toggle`, `default-base`, `setup-status`, `bases`, `documents`, `import-directory`, `reindex`, `local-model-status`, `notifications`, `imports`, `pipeline` | `read` |
+| POST `search` | `read` |
+| POST `bases` (create) | `read` |
+| POST `bases/:id/files-batch` | `read` |
+| Any `local-models`, `local-ocr`, `local-ollama`, `processors`, `model-suggestions`, `probe-embedding-dimensions` route | `models` |
+| Any `ocr` route | `settings` |
+| POST `bases/:id/import-directory`, `import-directory-tree`, `import-path` | `sync` |
+| POST `bases/:id/sharepoint/sync` | `sync` |
+| GET `bases/:id/sharepoint/status` | `read` |
+| GET `documents/:id/rescan` | `read` |
+| POST `documents/:id/rescan` | `sync`; document ACL is not checked |
+| PUT `documents/:id/sync-settings` | `sync`; document ACL is not checked |
+| GET `auth/policy` | `policy` |
+| Everything else | `settings` |
+
+Consequences worth noting:
+
+- `POST /bases/:id/documents` (single text, file, or URL add) requires
+  `settings`, while `files-batch` on the same base is allowed for a reader who
+  owns it.
+- `GET /config` is readable by any authenticated user, but provider keys and
+  the SharePoint secret are blanked for non-settings users in `local` and `ad`
+  modes. Filesystem paths such as `localModelCacheDir` and `chunkStorePath`
+  are not redacted.
+- `GET /stats` in AD mode requires `settings` for the global aggregate; a
+  per-base `GET /bases/:id/stats` only requires base access, and its counts are
+  not document-filtered.
+
+### 6.10 Model tools have no browser session
+
+Tool calls reach the service as the trusted service principal. In AD mode:
+
+- Mutating `knowledge_*` tools are blocked before execution by
+  `knowledgeToolWriteBlocked`. Only the read-only set is exposed:
+  `knowledge_search`, `knowledge_list_bases`, `knowledge_list_documents`,
+  `knowledge_get_document`, `knowledge_read_document`,
+  `knowledge_read_evidence`, `knowledge_stats`, `knowledge_omit_results`.
+- `baseVisibleToService` returns false for a non-shared Graph base and for an
+  SMB-backed base that is not shared, because no ticket can be presented.
+  Internal bases and shared bases remain visible.
+- `requireBaseEnabled` also enforces the invocation scope.
+
+This is a change from the 0.8.1 review, which found that mutating tools were
+exposed. The code now fails closed for writes, and the guard message says to
+use the signed-in panel. Permanent deletes additionally require a DSH approval
+prompt; that prompt is a user decision, not an authorization boundary.
+
+### 6.11 Security posture
+
+- `authMode: none` is unauthenticated full administration. The listener binding
+  is not controlled by the plugin.
+- Cookies are not `Secure` on plain HTTP, and there is no `__Host-` prefix.
+- Provider keys, the SharePoint client secret, and the admin password hash live
+  in the domain unit or SQLite without OS-level secret storage.
+- Login throttling is per process.
+- Sessions and Kerberos tickets are process-local and die on restart.
+- Changing the admin password does not revoke sessions.
+- Private-base content is protected from other readers, but an administrator
+  can mark a private base shared. Administrators also see aggregate counts and
+  storage estimates for private bases in the usage dashboard.
+
+---
+
+## 7. HTTP API
+
+### 7.1 Envelope, bodies, and authentication
+
+All routes live under the prefix `/knowledge`. The handler awaits
+`service.whenReady()` before routing. Successful responses are
+`{ "ok": true, "value": <payload> }` with HTTP 200. Errors are
+`{ "ok": false, "error": { "code": "...", "message": "..." } }`.
+
+Body handling:
+
+- `GET` requests do not read a body.
+- Other methods read JSON only when a `content-type` header is present. A
+  missing content type yields `{}`.
+- A non-JSON content type is 400 `invalid_request`.
+- A declared `content-length` over the route limit is rejected before reading.
+  A chunked body is bounded while reading.
+- Limits: 2 MiB for ordinary JSON, 128 MiB for `POST /import`,
+  `POST /bases/:id/files-batch`, and `POST /bases/:id/documents`, 16 KiB for
+  auth routes.
+
+Authentication runs before the body is buffered, except on `/auth/*`. A
+missing session is 401 `unauthorized`. A missing permission is 403 `forbidden`.
+
+Path segments are percent-decoded individually and used only as store keys,
+never as filesystem paths.
+
+### 7.2 Auth routes
+
+| Method and path | Permission | Request | Response |
+|---|---|---|---|
+| `GET /knowledge/auth/status` | Public | none | `AuthStatus`: `mode`, `signedIn`, optional `user` (id, name, kind, groups, permissions), `canConfigure`, `bootstrap`. |
+| `POST /knowledge/auth/login` | Public | `{username?, password}` | `AuthStatus` signed in, plus `Set-Cookie`. 400 `auth_disabled` when `authMode: none`, 409 `password_required` in local bootstrap, 401 `invalid_credentials`, 403 `no_permissions` or `account_disabled`, 429 `rate_limited`, 503 `auth_unavailable`. |
+| `POST /knowledge/auth/logout` | Public | none | `{signedOut: boolean}` and an expired cookie. |
+| `POST /knowledge/auth/password` | Public during bootstrap, otherwise `settings` | `{password}` | `AuthStatus`; 400 `auth_disabled` outside local mode. Bootstrap is loopback-only; non-loopback is 403. |
+| `GET /knowledge/auth/policy` | `policy` | none | `{groups: GroupPolicy}`. |
+
+### 7.3 Config, status, groups, admin, usage
+
+| Method and path | Permission | Request | Response and notes |
+|---|---|---|---|
+| `GET /knowledge/config` | `read` | none | Resolved `KnowledgeConfig`. Provider keys and the SharePoint secret are blanked for non-settings users in `local` and `ad`. |
+| `PUT /knowledge/config` | `settings` | `ConfigOverrides` fields | Resolved config after save. May start an in-place embedding backfill. Rejects base/model changes that would invalidate vectors. |
+| `GET /knowledge/setup-status` | `read` | none | `{ready, steps[]}` with `id`, `label`, `state` (`ready`, `downloading`, `error`, `pending`), `progress`, `detail`, optional `optional`. |
+| `GET /knowledge/knowledge-toggle` | `read` | none | `{enabled, enabledBaseIds}`. |
+| `PUT /knowledge/knowledge-toggle` | `settings` | `{enabled?, enabledBaseIds?}` | Same shape; ids are deduplicated. |
+| `GET /knowledge/stats` | `read`; AD non-settings get 403 | none | Global `BaseStats`. |
+| `GET /knowledge/usage` | `settings` | none | `{users[], totals}`; per-user searches, tokens, totalMs, avgMs, lastAt, storageBytes, bases, documents, chunks, disabled, optional storageLimitBytes. |
+| `GET /knowledge/usage/timeseries` | `settings` | `days` 1 to 366, default 30 | Zero-filled UTC daily buckets `{date, searches, tokens, totalMs}`. Only `search` events count. |
+| `GET /knowledge/admin/users` | `settings` | none | Array of overview rows plus `disabled` and `storageLimitBytes`. |
+| `PATCH /knowledge/admin/users/:id` | `settings` | `{disabled?, storageLimitBytes?}` | `{userId, disabled, storageLimitBytes}`. 400 for invalid types or no fields. |
+| `GET /knowledge/groups` | `read` | none | Sorted group names. |
+| `POST /knowledge/groups` | `settings` | `{name}` | Sorted group names after creation. A duplicate or empty name raises a generic error (HTTP 500). |
+| `PATCH /knowledge/groups` | `settings` | `{from, to}` | Sorted group names after rename; bases in the old group are updated. Missing source or duplicate target raises a generic error (HTTP 500). |
+| `DELETE /knowledge/groups` | `settings` | `{name}` | `{deleted: true}`. Bases in the group become ungrouped. Deleting a missing group is a no-op. |
+
+### 7.4 Base routes
+
+| Method and path | Permission | Request | Response and notes |
+|---|---|---|---|
+| `GET /knowledge/bases` | `read` | none | `BaseSummary[]` visible to the caller. Includes counts, config, `sourceInfo` (up to 4 top-level sources), and `isDefault`. |
+| `POST /knowledge/bases` | `read` | `{name, description?, group?, config?, sharepoint?}` | `KnowledgeBase`. Non-settings callers get only `{shared:false, ownerId:user.id}` as config. Graph targets require `settings` and configured credentials. |
+| `PATCH /knowledge/bases/:id` | `settings` | `{name?, description?, group?, config?}` | Updated base. `ownerId` in the patch is rejected. `shared` and `smb` are honored here. |
+| `DELETE /knowledge/bases/:id` | `settings` | none | `{deleted: true}`. Cancels base work before deleting. |
+| `GET /knowledge/bases/:id/stats` | `read` + base access | none | Per-base `BaseStats`, including chunkless count and stale embedding count when applicable. |
+| `GET /knowledge/bases/:id/documents` | `read` + base access | none | `DocumentSummary[]` filtered through document ACL in AD mode. |
+| `POST /knowledge/bases/:id/documents` | `settings` | `{url, title?, parentDirectoryId?}` or `{contentBase64, fileName, mimeType?, title?, conflict?, parentDirectoryId?}` or `{title, content, parentDirectoryId?}` | Document or placeholder. URL is detected by a string `url`; file by `contentBase64`; otherwise text. |
+| `POST /knowledge/bases/:id/files-batch` | `read`; non-settings caller must own the base | `{files: [{fileName, mimeType?, contentBase64?}], conflict?, parentDirectoryId?}` | `AddFilesResult` (`conflicts`, `clean`, or `added` with accepted ids). Quota applies here for owners without settings. |
+| `POST /knowledge/bases/:id/restore` | `settings` + base access | `{name?, config?}` | New base rebuilt from source documents, raw bytes copied. Ownership is stripped from config. |
+| `POST /knowledge/bases/:id/reindex` | `settings` | `{damagedOnly?}` | `{jobId, total, documentTotal}`. Background reindex job. |
+| `POST /knowledge/bases/:id/import-directory` | `sync` | `{path}` | `{jobId, total}` flat scan job. |
+| `POST /knowledge/bases/:id/import-directory-tree` | `sync` | `{path}` | `DirectoryImportResult`: `imported`, `directories`, `errors`, `sourceId`, `mode`, `sync`. |
+| `POST /knowledge/bases/:id/import-path` | `sync` | `{path}` | `PathImportResult`: `kind`, `imported`, `errors`, optional directory fields. |
+| `POST /knowledge/bases/:id/source-path` | `settings` | `{sourceId, path}` | `{set: 1}`. Repoints one top-level source. |
+| `POST /knowledge/bases/:id/directories` | `settings` | `{title, parentDirectoryId?}` | Created directory container. |
+| `GET /knowledge/bases/:id/sharepoint/status` | `read` + base access | none | `{configured, documentCount, source?, lastSync?}` with the delta cursor removed. |
+| `POST /knowledge/bases/:id/sharepoint/sync` | `sync` + base access | none | `SharePointSyncResult`: status, counts, `deltaCommitted`, `truncated`, times, items. |
+
+### 7.5 Document routes
+
+| Method and path | Permission | Request | Response and notes |
+|---|---|---|---|
+| `GET /knowledge/documents/:id` | `read` + document access | query `includeChunks` (default true), `rawTextLimit` | `DocumentDetail`. `rawText` is untruncated when no limit is passed; a limit is clamped to 5,000,000. |
+| `PATCH /knowledge/documents/:id` | `settings` | `{title}` | Renamed document. A URL document gains `urlTitleOverride`. |
+| `DELETE /knowledge/documents/:id` | `settings` | query `recursive=true` or body `{recursive}` | `{deleted: true}`. Non-empty directory requires the flag. |
+| `DELETE /knowledge/documents` | `settings` | `{ids, recursive?}` | `{deleted, roots}`. Folds to outermost roots and preflights all. |
+| `POST /knowledge/documents/reindex` | `settings` | `{ids}` | `{reindexed, skipped, failed, items}`. |
+| `POST /knowledge/documents/:id/reindex` | `settings` | `{mode?: 'reparse' or 'rechunk'}` | `ReindexDocumentResult`, with `sync` for a directory rescan. |
+| `POST /knowledge/documents/:id/cancel` | `settings` | none | `{cancelled: boolean}`. |
+| `GET /knowledge/documents/:id/chunks` | `read` + document access | query `limit`, `offset`, `includeEmbeddings` (default true) | `KnowledgeChunk[]`. `limit` is not clamped by the route. |
+| `GET /knowledge/documents/:id/evidence` | `read` + document access | query `revision?`, `pageIndex?`, `blockId?`, `blockOffset?`, `maxTokens?` (128 to 4096) | `DocumentEvidence`: blocks, assets, estimatedTokens, truncated, optional next cursor. `blockOffset` requires `blockId`. |
+| `GET /knowledge/documents/:id/artifacts/:assetId` | `read` + document access | query `revision` required | Binary asset, inline. |
+| `GET /knowledge/documents/:id/delete-impact` | `read` + document access | none | `DeleteImpact`: directories, files, chunks, rawSnapshots, `requiresRecursive`. |
+| `POST /knowledge/documents/:id/refresh` | `settings` | none | `{changed, title, chunkCount}` for a URL document. |
+| `GET /knowledge/documents/:id/rescan` | `read` + document access | none | `{active?: DirectoryScanProgress, last?: DirectorySyncRun}`. |
+| `POST /knowledge/documents/:id/rescan` | `sync`; document ACL is not checked | `{runId?}` | Same snapshot; starts a background rescan if none is active and the run id is new. |
+| `PUT /knowledge/documents/:id/sync-settings` | `sync`; document ACL is not checked | `{intervalMinutes}` 0, 5, 15, or 60 | `{intervalMinutes}`. Top-level path-bound directory only. |
+| `GET /knowledge/documents/:id/raw` | `read` + document access | query `inline=1` | Original bytes. See section 5.3. |
+
+### 7.6 Search, import, pipeline, jobs, notifications
+
+| Method and path | Permission | Request | Response and notes |
+|---|---|---|---|
+| `POST /knowledge/search` | `read` | `SearchRequest`: `query` (1 to 2,000 chars), `queries[]` (up to 16, each 2,000), `baseId?`, `baseIds?`, `topK?`, `mode?`, `threshold?`, `mmr?`, `filter?` | `SearchResult`: query, mode, scoreKind, retrieval status, total, reranked, rerank status, ACL status, elapsedMs, hits. |
+| `POST /knowledge/import` | `settings` | `{files[], baseId?, conflict?, parentDirectoryId?}` | `DefaultImportResult` with `baseId`, `baseName`, `baseCreated`. Creates the default base when needed. |
+| `GET /knowledge/default-base` | `read` | none | `{baseId: string or null, base: BaseSummary or null}`. |
+| `PUT /knowledge/default-base` | `settings` | `{baseId: string or null}` | Same shape. |
+| `POST /knowledge/default-base/ensure` | `settings` | `{nameHint?}` | `{baseId, baseName, baseCreated, base}`. |
+| `GET /knowledge/pipeline` | `read` + base access | query `baseId` required | Pipeline snapshot described in section 2.12. |
+| `GET /knowledge/imports` | `read` | none | Job list; non-settings callers see only jobs for bases they can access. |
+| `GET /knowledge/indexing-status` | `read` | none | Live and lingering indexing rows; AD filters by document access. |
+| `GET /knowledge/import-directory/:jobId` | `read` + base access | none | Job record. A job for an inaccessible base answers 404. |
+| `POST /knowledge/import-directory/:jobId/cancel` | `settings` | none | `{cancelled: true}`. |
+| `GET /knowledge/reindex/:jobId` | `read` + base access | none | Job record. |
+| `POST /knowledge/reindex/:jobId/cancel` | `settings` | none | `{cancelled: true}`. |
+| `GET /knowledge/notifications` | `read` | none | Current user's notifications, newest first, 50 default. `authMode: none` uses the `public` bucket. |
+| `POST /knowledge/notifications/:id/read` | `settings` (see below) | none | `{read: true}`. |
+
+Permission quirks that follow from the map, not from intent:
+
+- `POST /notifications/:id/read` requires `settings`, so a reader without it
+  cannot mark a notification read even though the GET is allowed. The settings
+  panel only shows notifications to `canConfigure` users.
+- `POST /import-directory/:jobId/cancel` and `POST /reindex/:jobId/cancel`
+  require `settings` while the corresponding start routes require `sync` or
+  `settings`. A sync-only operator can start a directory import with `sync` but
+  cannot cancel it.
+- `POST /import` (base-less) requires `settings`, while `files-batch` on an
+  owned base is allowed to a reader.
+- `POST /processors/managed/use` is a `models` route that calls `setConfig`
+  internally, so a models-only operator can change the global processor
+  provider and tier without the `settings` permission.
+
+### 7.7 Model, OCR, and Ollama routes
+
+| Method and path | Permission | Request | Response and notes |
+|---|---|---|---|
+| `GET /knowledge/model-suggestions` | `models` | none | `{embedding[], local[], rerank[], ollamaEmbedding[], ollamaVision[]}`. |
+| `GET /knowledge/local-models` | `models` | none | `LocalModelSummary[]` with status, progress, health, support, dimensions, latency. |
+| `GET /knowledge/local-model-status` | `read` | query `model?` | `LocalModelStatus`. |
+| `POST /knowledge/probe-embedding-dimensions` | `models` | `{provider?, baseUrl?, model?, apiKey?}` | Vector width. Local catalog models answer without loading. |
+| `POST /knowledge/local-models/download` | `models` | query `model` | Model summary; download runs in the worker. |
+| `POST /knowledge/local-models/cancel` | `models` | query `model` | Model summary. |
+| `DELETE /knowledge/local-models/remove` | `models` | query `model` | Model summary. |
+| `POST /knowledge/local-models/self-test` | `models` | `{id}` | Model summary with validation result. |
+| `POST /knowledge/local-models/custom` | `models` | `{id}` | Registers a custom local reranker. |
+| `POST /knowledge/local-models/cache-directory` | `models` | `{path?}` | `{path}`; creates the directory. |
+| `POST /knowledge/local-models/migrate` | `models` | `{to}` | `{moved, from, to}`. Refuses during downloads or on overlapping MinerU root. |
+| `GET /knowledge/ocr/install-status` | `settings` | none | `OcrInstallStatus`: state, progress, bytes, root, managed, legacyDetected, message. |
+| `POST /knowledge/ocr/install` | `settings` | none | First status snapshot; 409 `install_running` or `already_installed`, 409 `unsupported_platform`, 400 `invalid_root`. |
+| `POST /knowledge/ocr/install/cancel` | `settings` | none | Status after requesting cancellation. |
+| `DELETE /knowledge/ocr/remove` | `settings` | none | `{removed, root}`. Refuses while running; never touches a legacy install. |
+| `GET /knowledge/local-ocr` | `models` | none | Legacy `OcrModelStatus` derived from the managed installer state. |
+| `POST /knowledge/local-ocr/download` | `models` | none | Downloads the legacy PaddleOCR model files; recognition does not use them. |
+| `DELETE /knowledge/local-ocr/remove` | `models` | none | `{deleted: true}`; removes the legacy model files. |
+| `GET /knowledge/local-ollama/tags` | `models` | query `baseUrl` | `{models: [{name, size?}]}`. |
+| `POST /knowledge/local-ollama/pull` | `models` | `{model, baseUrl?}` | `{started: true}`. Fire-and-forget. |
+| `DELETE /knowledge/local-ollama/pull` | `models` | query `model` | `{cancelled: true}`. |
+| `DELETE /knowledge/local-ollama/delete` | `models` | `{model, baseUrl?}` | `{deleted: true}`. |
+| `GET /knowledge/local-ollama/status` | `models` | query `model` | Pull status. |
+| `GET /knowledge/local-ollama/pulls` | `models` | none | `{pulls: [...]}` for in-flight pulls. |
+
+### 7.8 Managed MinerU routes
+
+The `/processors/managed/*` routes are loopback-only regardless of permission:
+`requireLocalManagement` requires a host bound to `127.0.0.1`, a loopback peer,
+a loopback `Host` header, the `x-dsh-mineru-management: 1` header, no
+cross-site fetch metadata, a matching `Origin` when present, and JSON for
+non-GET methods.
+
+| Method and path | Permission | Request | Response |
+|---|---|---|---|
+| `GET /knowledge/processors/managed/status` | `models` | none | Deployment status. |
+| `POST /knowledge/processors/managed/plan` | `models` | `{root, existingModels?, pythonExecutable?}` | Preflight plan with sizes and reuse. |
+| `POST /knowledge/processors/managed/python` | `models` | `{executable?}` | Detected Python environments. |
+| `POST /knowledge/processors/managed/prepare` | `models` | `{planId, confirm: true}` | Prepared deployment. |
+| `POST /knowledge/processors/managed/start` | `models` | none | Start service. |
+| `POST /knowledge/processors/managed/stop` | `models` | none | Stop service. |
+| `POST /knowledge/processors/managed/cancel` | `models` | none | Cancel current task. |
+| `POST /knowledge/processors/managed/use` | `models` | none | Sets `documentProcessorProvider: mineru-local` and tier `basic`. |
+
+`POST /knowledge/processors/check` is a normal `models` route, not a managed
+route. It probes the saved MinerU endpoint (version, tiers, latency class) and
+does not upload a file. It is not loopback-gated.
+
+### 7.9 Error codes
+
+| Status | Codes and sources |
+|---|---|
+| 400 | `invalid_request` (bad body, query, mode, interval, oversized body), `invalid_root` (OCR root), `auth_disabled` (login or password in the wrong mode). |
+| 401 | `unauthorized` (no session), `invalid_credentials`. |
+| 403 | `forbidden` (permission or first-run location), `no_permissions` (no Knowledge group), `account_disabled`, `local_management_only`, `invalid_host`, `management_header_required`, `cross_origin_request`. |
+| 404 | `not_found` (unknown base, document, job, evidence asset, route), `source unavailable`. |
+| 409 | `conflict` (same-name detect), `ambiguous_source`, `source_path_conflict`, `recursive_confirmation_required`, `install_running`, `already_installed`, `unsupported_platform`, `password_required`. |
+| 413 | `storage_quota_exceeded`. |
+| 415 | `invalid_content_type` on managed MinerU non-GET requests. |
+| 429 | `rate_limited`. |
+| 500 | `error` (unclassified), `invalid_manifest` (OCR pin mismatch). |
+| 503 | `storage_unavailable` (durable store failed), `auth_unavailable` (AD backend or group service). |
+
+### 7.10 Unknown routes
+
+A method and path pair that no branch matches returns HTTP 404 with
+`{"ok":false,"error":{"code":"not-found","message":"no route for <METHOD> <path>"}}`.
+This is distinct from a known route whose entity is missing (`not_found`).
+
+---
+
+## 8. Model-facing tools
+
+### 8.1 Registration, guard, and prompt
+
+`tool-knowledge` registers 16 tools. A `tools.guard` hook denies every
+`knowledge_*` call when knowledge invocation is disabled, and denies mutating
+tools in AD mode. A `tools/pre-execute` hook asks for user approval before
+`knowledge_delete_base` and `knowledge_delete_document`.
+
+The `knowledge:usage` system prompt section is described in section 4.11.
+`knowledge_search`'s own description carries the base catalogue and the
+"search before answering" guidance.
+
+### 8.2 Tool table
+
+| Tool | Parameters | Returns | Constraints |
+|---|---|---|---|
+| `knowledge_search` | `query?`, `userMessage?`, `keywords[]`, `baseId?`, `baseIds[]`, `topK?`, `mode?`, `docIds[]`, `excludeDocIds[]`, `titleIncludes?`, `titleExcludes[]`, `sourceTypes[]`, `updatedAfter?`, `updatedBefore?`, `extraQueries[]` | `SearchResult` fields plus `citations[]`, hits filtered by the agent's omitted set | Requires `query` or `userMessage` (trimmed, 1 to 2,000 chars). `baseId` and `baseIds` are mutually exclusive. At most 3 extra variants. Base scope is the enabled scope. Omitted chunks are removed from hits. |
+| `knowledge_list_bases` | `baseId?` | `{bases[]}` or `{baseId, totalItems, nodes[]}` outline | With no id, lists enabled, service-visible bases with counts. With an id, returns a pre-order outline of that base. |
+| `knowledge_create_base` | `name`, `description?` | `{id, name}` | Creates an unowned base. Blocked in AD mode. |
+| `knowledge_delete_base` | `baseId` | `{deleted: true}` | Base must be enabled and service-visible. Approval prompt. Blocked in AD. |
+| `knowledge_add_document` | `baseId`, `title`, `content` | `{id, title, chunkCount}` | Text import; content-hash duplicate error. Blocked in AD. |
+| `knowledge_list_documents` | `baseId` | `{documents[]}` with id, title, chunkCount, charCount, sourceType, sourcePath | Includes `sourcePath` for any document that has one. Blocked in AD. |
+| `knowledge_delete_document` | `baseId`, `documentId`, `recursive?` | `{deleted: true}` | `documentId` must belong to `baseId`. Non-empty directory requires `recursive`. Approval prompt. Blocked in AD. |
+| `knowledge_import_url` | `baseId`, `url`, `title?` | `{id, title, chunkCount}` | Honors the tool execution signal. Blocked in AD. |
+| `knowledge_refresh_url` | `documentId` | `{changed, title, chunkCount}` | URL document only. Blocked in AD. |
+| `knowledge_stats` | `baseId?` | documentCount, chunkCount, charCount, tokenCount, embedded | With no id, aggregates enabled and service-visible bases. |
+| `knowledge_get_document` | `documentId`, `chunkOffset?`, `chunkLimit?`, `anchorChunkId?`, `anchorIndex?`, `before?`, `after?`, `maxTokens?`, `focus?`, `crossHeading?` | `{readMode, id, title, sourceType, charCount, chunkCount, nextChunkOffset?, truncated, processing?, chunks[], contextWindow?}` | Page mode: offset default 0, limit default 20 maximum 50. Context mode: exactly one anchor, before/after 0 to 10, maxTokens 128 to 4096, focus up to 500 chars. Anchors and pagination cannot be mixed. |
+| `knowledge_read_evidence` | `documentId`, `revision?`, `pageIndex?`, `blockId?`, `blockOffset?`, `maxTokens?` | `DocumentEvidence` with blocks, assets, estimatedTokens, truncated, next cursor | `blockOffset` requires `blockId`. A stale revision is rejected. |
+| `knowledge_reindex_document` | `baseId`, `documentId`, `mode?` | `{id, title, chunkCount, sync?}` | Document must belong to the base. A path-bound directory with no mode rescans disk. |
+| `knowledge_reindex_base` | `baseId` | `{reindexed, skipped, failed, items[]}` | Synchronous sweep; in-flight documents are skipped, not failed. |
+| `knowledge_read_document` | `documentId`, `charStart?`, `charEnd?`, `pattern?`, `maxMatches?`, `ignoreCase?` | Read slice or grep matches | Read slices cap at 20,000 characters. Grep uses a JavaScript regex over one line at a time, maximum 200 matches, default 50. |
+| `knowledge_omit_results` | `chunkIds[]`, `confirmNone?` | `{omitted, note}` | Per-agent in-memory set. Empty ids without `confirmNone` is an error. |
+
+### 8.3 Tool behaviour details
+
+`knowledge_search`:
+
+- `userMessage` is used verbatim as the query when `query` is empty.
+- `keywords` and `extraQueries` are combined, filtered for non-empty strings,
+  and the first three are passed as `queries`.
+- The enabled scope is resolved with `resolveInvocationScope(args.baseIds)`.
+  An absent scope means all; a stale or empty selection can mean none.
+- A `baseId` outside the enabled scope is an error.
+- The tool then calls `knowledge.search`, which uses the service principal, so
+  AD SMB and non-shared Graph bases are unavailable even if named.
+- `citations[]` is built only for the visible hits after omission filtering.
+
+`knowledge_list_bases`:
+
+- The catalogue description is computed once at registration from
+  `knowledge.listBases()`. Adding, renaming, or deleting a base later does not
+  refresh the description.
+- The returned list is computed per call from `enabledBases()` filtered by
+  `baseVisibleToService`.
+- The outline contains depth, docId, title, type, and status for every node.
+
+`knowledge_get_document`:
+
+- Page mode uses a real SQL LIMIT/OFFSET.
+- Context mode returns ordered `before`, `anchor`, and `after` excerpts, with
+  `truncated` set from `hasMoreBefore || hasMoreAfter`.
+- The output includes `processing` when the document has it.
+
+`knowledge_reindex_document`:
+
+- A directory container with a `sourcePath` and no mode performs a full disk
+  rescan and returns the sync summary.
+- A directory with a mode, or without a source path, recursively reindexes its
+  children.
+- A file document reparses from the live `sourcePath` when set, otherwise from
+  the raw copy, then from persisted text or reconstructed chunks.
+
+### 8.4 AD restrictions
+
+As described in section 6.10, only the read-only set is exposed in AD mode.
+The guard message is: knowledge changes are disabled for model tools in AD
+mode; use the signed-in knowledge panel. `requireBaseEnabled` separately
+rejects bases whose SMB coordinates cannot be checked without a ticket.
+
+### 8.5 Auto-retrieval injection
+
+Described in section 4.8. The injected message is not a tool result; it is a
+user-role message with source `dsh-knowledge`. It is inserted after the last
+claimed user message. The plugin's own background messages are excluded from
+the user-text extraction, so an injection cannot trigger another retrieval.
+
+### 8.6 Tool limits
+
+| Limit | Value |
+|---|---|
+| Search query length | 2,000 characters |
+| Extra query variants in the tool | 3 |
+| Search topK | Service clamp 1 to 50 |
+| Document page limit | 20 default, 50 maximum |
+| Context before/after | 10 maximum each |
+| Context token budget | 128 to 4,096, default 1,600 |
+| Read slice | 20,000 characters |
+| Grep matches | 200 maximum |
+| Evidence tokens | 128 to 4,096 |
+| Rendered search output | 8,192 estimated tokens |
+
+---
+
+## 9. Browser client
+
+### 9.1 Entry points
+
+- A sidebar footer action labelled with the `nav` string (Knowledge in
+  English, 知识库 in Chinese) opens a frame-wide modal panel over the
+  workspace. The panel is not inside Settings, matching Cherry Studio's
+  top-level knowledge page.
+- A Settings section "Local Models" hosts model downloads, OCR installation,
+  Ollama, cache directory management, and custom rerankers.
+- A right-sidebar Source tab opens from citation links.
+- A document-level observer implements working-details collapse.
+
+### 9.2 Panel layout
+
+| Area | Contents |
+|---|---|
+| Header | Title, busy spinner, user name and sign-out when authentication is enabled, knowledge invocation toggle and scope menu, close button. |
+| Sidebar | Base search box, New base, New group, collapsible group sections with counts and group menus. Width is draggable by a sash. |
+| Main, no base selected | Drop zone and buttons for choosing files or creating a base. Dropping files on an empty workspace creates a base. |
+| Main, base selected | Base avatar, name, shared badge, stale-embedding warning, Recall Test and Settings buttons, pipeline panel, source toolbar, document table, pagination. |
+| Side panel | Recall test or the settings panel, shown beside the document list. |
+
+The settings panel's base scope shows an effective-config line with the
+embedding provider, model, search mode, and threshold before the editable
+fields.
+
+### 9.3 Adding sources
+
+The "Add source" menu has five entries:
+
+| Entry | Action |
+|---|---|
+| File | Native file picker; up to 20 files; each up to 22 MiB; unsupported files are skipped with a notice. |
+| Dir | Native directory picker when the host provides one; imports the tree with nested folders. |
+| Path | Text prompt for an absolute server path; imports a file or a directory tree. |
+| URL | Dialog for a URL and optional title. |
+| Text | Dialog for a title and body; adds a text document. |
+
+Drag and drop is accepted over the document card. Files over the client cap
+are reported per file; an unsupported selection is reported with a skipped
+count.
+
+The document table shows checkbox, name, type, status, updated time, and a row
+menu. Rows are filtered to the current directory container and paginated 100
+at a time with a "Load more" button. Selecting rows replaces the toolbar with
+bulk reindex and bulk delete actions. Typing in a directory drills into it and
+shows a back button.
+
+The row menu offers view source, view chunks, cancel while processing,
+reindex, reparse, rechunk when structured processing exists, refresh for URL
+documents, bind or edit source path for top-level items, sync interval choices
+for path-bound directories, and delete. Deleting a non-empty directory opens a
+cascade confirmation that shows the impact counts.
+
+### 9.4 Document detail
+
+The detail panel has up to three tabs:
+
+| Tab | Contents |
+|---|---|
+| Preview | Parsed text with a preview cap of 200,000 characters; for PDFs, an embedded PDF viewer with page navigation. |
+| Chunks | The document's chunks with index, heading, text, and source-reference links. |
+| Evidence | Structured blocks, page indices, normalized regions, asset links, and continuation controls. Shown only when `processing` exists. |
+
+A PDF preview requests `rawTextLimit: 0`, so it does not download the parsed
+text. The PDF viewer loads the raw route with `inline=1`. Files over 100 MiB
+are reported as too large for the embedded viewer and are offered as a
+download instead.
+
+### 9.5 Recall test
+
+The Recall panel searches only the selected base, with no explicit Top K or
+mode, so it uses the base's effective config. It shows:
+
+- result count, elapsed milliseconds, rerank time when applied, and top score
+  as a percentage;
+- a degraded-rerank warning when the rerank status is `degraded`;
+- one card per hit with title, chunk index, relevance percentage, a copy
+  citation button, an expand control, and source-reference links;
+- search history with replay and remove, held in React state only and lost
+  when the panel closes.
+
+### 9.6 Settings panel
+
+Scope switch: Base or Global defaults. Switching discards unsaved edits.
+
+Base scope shows an effective-config summary and, for users with
+`canConfigure`, a shared checkbox.
+
+| Section | Fields |
+|---|---|
+| Document processing | Processor (`builtin`, `mineru-local`, `mineru`), MinerU URL/key/tier for local, cloud key/host for cloud, test connection for a saved local config, processing timeout, import concurrency, structured chunking switch, image caption provider/model/base URL/key, and the managed OCR card in global scope. |
+| Embedding | Provider (`none`, `openai`, `ollama`, `local`), provider-specific model and endpoint fields, API key, batch size with 1/4/8 presets, local model readiness, rebuild warning. |
+| Rerank | Model id with suggestions, base URL, API key, local rerank timeout when the model starts with `local:`. |
+| Retrieval tuning | Search mode, Top K slider 1 to 50, threshold slider when a reranker is configured or mode is vector, sibling context slider 0 to 3. |
+| Usage (admin) | Dashboard and notifications described below. |
+| Advanced | Smart chunk, semantic chunk and threshold, chunk token limit, conflict strategy, URL refresh hours, resume interrupted imports, auto-retrieve and mode, acknowledge-first (global only), auto-retrieve citation (global only), auto-retrieve weight, inject usage prompt, collapse working details (global only), chunk separator, chunk size, chunk overlap, RRF vector weight. |
+
+Saving:
+
+- Changing the embedding provider or model runs a dimension probe first; a
+  failure blocks the save and shows the error.
+- Global saves send only changed fields as runtime overrides.
+- Base saves send fields that differ from the global defaults, and turn a
+  string set back to its global value into an empty string, which clears the
+  override.
+- A base save can include `shared`.
+- The host may refuse an embedding-model change on a non-empty base that
+  already has vectors; the panel surfaces that message.
+
+### 9.7 Local Models settings section
+
+The Settings section contains:
+
+- Hugging Face mirror field and save.
+- Cache directory field with browser picker, save, migrate, and open actions.
+  Migration refuses during an active download and refuses a path that overlaps
+  the managed MinerU root.
+- Worker idle timeout field and save.
+- Custom reranker registration with a repository id and an acceptance
+  checkbox.
+- A card per registered local model with name, subtitle, support badge,
+  readiness, download progress and cancel, error text, remove, and self-test
+  for rerankers.
+- The managed OvisOCR3 install card.
+- Ollama: installed model list with delete, recommended embedding and vision
+  models, pull with progress and cancel, and a refresh action.
+
+The OCR card polls install status once on mount and every 2 seconds only while
+an install is active. It shows install, cancel, and remove, the configured
+root, progress in bytes, and legacy detection. It never offers to remove a
+legacy install.
+
+### 9.8 Usage dashboard and notifications
+
+Visible when `canConfigure` is true. The host route requires `settings`, so a
+policy-only account sees the load-failed state.
+
+Contents:
+
+- Five total cards: users, searches, tokens, storage in GB, average latency.
+- A per-user table: user id, storage, searches, tokens, average latency, last
+  seen, Active/Disabled, storage limit, and an enable/disable button.
+- A storage-share pie with the top 7 users plus an Other slice.
+- A per-user activity bar chart with independent scales for searches and
+  tokens.
+- A 30-day search sparkline.
+- Up to 10 notifications with title, body, time, and read styling. Clicking a
+  notification marks it read.
+
+The dashboard loads `GET /usage` and `GET /usage/timeseries?days=30` once when
+the panel mounts. It does not poll.
+
+### 9.9 Invocation toggle
+
+The header toggle has two controls:
+
+- The main button flips `enabled`.
+- The scope menu opens only when enabled. It lists All and every base with a
+  checkbox.
+
+Selection semantics:
+
+- An empty `enabledBaseIds` means "all".
+- Unchecking one base while "all" is active writes every other base id.
+- Unchecking the last remaining base writes `[]`, which means "all" again.
+  The UI cannot express "no bases".
+
+The toggle writes `PUT /knowledge-toggle` and updates local state from the
+response.
+
+### 9.10 Setup banner
+
+The source-viewer module polls `GET /knowledge/setup-status` every 3 seconds
+and shows a fixed bottom-right banner while required steps are not ready.
+
+- Required steps are filtered by `optional !== true`.
+- Each step shows a check, percentage, exclamation, or ellipsis plus its label.
+- The banner is removed and polling stops when `ready` is true or there are no
+  required steps.
+- Polling stops on a 401/403 response; it keeps the existing cadence on a
+  network error.
+
+The server marks the OCR step as required (it never sets `optional`), so a
+deployment without a ready OCR install reports `ready: false` and keeps the
+banner. The module comment that says optional steps never keep the banner
+alive is stale with respect to the server response.
+
+### 9.11 Chat toggles and working collapse
+
+| Setting | Scope | Default | Effect |
+|---|---|---|---|
+| `acknowledgeFirst` | Global | true | Prepends the "tell the user what you understood and that you will look into it" sentence to the usage prompt. |
+| `autoRetrieveCitation` | Global | true | Adds the instruction to cite auto-retrieved source labels. |
+| `collapseWorking` | Global, browser-only | false | Folds metadata rows into one non-expandable Working row. |
+| `injectUsagePrompt` | Per base | true | Includes the base in the usage prompt catalogue. |
+| `autoRetrieve` | Global and per base | true | Enables proactive retrieval. |
+| `autoRetrieveMode` | Global | `every` | `every`, `first`, or `manual`. |
+| `autoRetrieveWeight` | Per base | 3 | Seat cap per injection, 0 to 5. |
+
+Working collapse:
+
+- Collapse happens only when the global value is explicitly true and the
+  conversation has not opted out.
+- The per-conversation "Show working details" action is registered in the chat
+  header's context menu and stored under localStorage key
+  `dsh-knowledge:working-details:<sessionId>`.
+- The per-conversation override can only reveal rows; it cannot enable
+  collapsing when the global setting is off.
+- Rows are matched by `data-chat-flow-kind` values `context`, `tool-call`, and
+  `turn-process`, by `data-variant="think"`, and by a text fallback over
+  disclosure labels.
+- The replacement row is inert (`pointer-events: none`), not expandable, and
+  says Working.
+- Answer content is never hidden. An unrecognized DOM produces no matches.
+
+The code and `tests/config.spec.ts` agree that the default is false. Several
+comments in `config.ts`, `types.ts`, and the locale hint say "default",
+implying on; they are stale.
+
+---
+
+## 10. Configuration
+
+### 10.1 Layers and precedence
+
+Highest precedence last:
+
+1. Schema defaults (`src/knowledge/config.ts:169`).
+2. The bundle row `config:` in `cordis.patch.yml`.
+3. Runtime overrides saved from the panel, stored in the domain global slot.
+4. Per-base `config`, for fields the base schema accepts.
+
+Upper Cordis patch layers can replace the bundle row by `id`, so an operator
+patch can override the bundle's deployment defaults before the plugin starts.
+
+Within the plugin, `resolveConfig` merges deployment config then runtime
+overrides, and `resolveConfigFor` then layers a base's config. An empty string
+in a base override is removed by `mergeBaseConfig`, which makes the base inherit
+the global value.
+
+### 10.2 Key reference
+
+Columns: default is the schema default, with the bundle patch value in
+parentheses when different. "Base" means the field exists in
+`BaseConfig`/`baseConfigSchema`. "Runtime" means the field exists in
+`ConfigOverrides`/`configOverridesSchema` and can be changed from the panel or
+`PUT /config`.
+
+**Embedding**
+
+| Key | Type | Default | Base | Runtime | Effect |
+|---|---|---|---|---|---|
+| `embeddingProvider` | `openai`, `ollama`, `local`, `none` | `local` | Yes | Yes | Selects the embedding backend. `none` keeps bases lexical-only. |
+| `embeddingBaseUrl` | string | `''` | Yes | Yes | API root for OpenAI-compatible or Ollama embeddings. |
+| `embeddingModel` | string | `onnx-community/Qwen3-Embedding-0.6B-ONNX` | Yes | Yes | Model id. Local models come from the registry. |
+| `embeddingApiKey` | string | `''` | Yes | Yes | API key. Resolution order is runtime override, `KNOWLEDGE_API_KEY`, deployment config. |
+| `embeddingBatchSize` | integer 1 to 512 | `32` | Yes | Yes | Remote batch size. Local is capped at 8. |
+| `localEmbeddingDevice` | `cpu`, `igpu` | `cpu` | Yes | Yes | Selects the OpenVINO worker. Routing is decided from the global config at startup; a per-base value is stored but does not change it. |
+| `ovModelDir` | string | `''` | Yes | Yes | Directory containing `openvino_model.xml` for the iGPU worker. Used by the global startup decision. |
+| `ovPython` | string | `''` | Yes | Yes | Python for the iGPU worker; empty uses `/tmp/ov/bin/python`. Used by the global startup decision. |
+
+**Rerank**
+
+| Key | Type | Default | Base | Runtime | Effect |
+|---|---|---|---|---|---|
+| `rerankModel` | string | `local:Xenova/bge-reranker-base` | Yes | Yes | Empty disables reranking. `local:` selects the local cross-encoder; otherwise a remote `/rerank` API. |
+| `rerankCandidates` | integer 0 or more | `0` | Yes | Yes | Candidate cap; 0 means all candidates. Not exposed in the panel. |
+| `rerankBaseUrl` | string | `''` | Yes | Yes | Remote rerank API root. |
+| `rerankApiKey` | string | `''` | Yes | Yes | Remote key; falls back to `KNOWLEDGE_RERANK_API_KEY`. |
+| `localRerankTimeoutMs` | integer 10,000 to 300,000 | `60000` | Yes | Yes | Local rerank budget including queue wait. |
+
+**Chunking**
+
+| Key | Type | Default | Base | Runtime | Effect |
+|---|---|---|---|---|---|
+| `smartChunk` | boolean | `true` | Yes | Yes | Heading-aware chunking; false uses separator-only. |
+| `chunkSeparator` | string | `\n\n` | Yes | Yes | Boundary in smart mode, the only boundary otherwise. Literal `\n` and `\t` are decoded. |
+| `chunkSize` | integer 64 to 100,000 | `1024` (`800`) | Yes | Yes | Token budget per chunk, converted to characters per document. |
+| `chunkOverlap` | integer 0 to size minus 1 | `200` (`100`) | Yes | Yes | Token overlap between windows. |
+| `semanticChunk` | boolean | `false` | Yes | Yes | Embeds paragraph segments and merges by cosine. |
+| `semanticChunkThreshold` | number 0 to 1 | `0.75` | Yes | Yes | Lower merges more. |
+| `chunkTokenLimit` | integer 0 or more | `0` | Yes | Yes | 0 disables a second split by token budget. |
+| `structuredChunking` | boolean | `true` | Yes | Yes | Preserves structured boundaries, but only for `mineru-local` parsed results with blocks. |
+| `conflictStrategy` | `keep`, `replace`, `rename` | `rename` | Yes | Yes | Same-name behavior for file imports. |
+
+**Retrieval**
+
+| Key | Type | Default | Base | Runtime | Effect |
+|---|---|---|---|---|---|
+| `topK` | integer 1 to 50 | `6` (`4`) | Yes | Yes | Results returned after rerank and thresholds. |
+| `searchMode` | `auto`, `hybrid`, `vector`, `lexical` | `auto` | Yes | Yes | Default retrieval mode. |
+| `similarityThreshold` | number 0 to 1 | `0` | Yes | Yes | Applied to vector cosine and rerank relevance only. |
+| `mmrDiversity` | number 0 to 1 | `0` | Yes | Yes | MMR strength; 0 disables. |
+| `rrfVectorWeight` | number 0.1 to 5 | `1` | Yes | Yes | Vector lane weight in RRF; lexical weight is 1. |
+| `siblingChunks` | integer 0 to 3 | `1` | Yes | Yes | Neighbor chunks attached as context. |
+
+**Processing and models**
+
+| Key | Type | Default | Base | Runtime | Effect |
+|---|---|---|---|---|---|
+| `documentProcessorProvider` | `builtin`, `mineru`, `mineru-local` | `builtin` | Yes | Yes | PDF extraction route. |
+| `mineruApiKey` | string | `''` | Yes | Yes | MinerU cloud key. |
+| `mineruApiHost` | string | `''` | Yes | Yes | MinerU cloud host; empty means `https://mineru.net`. |
+| `mineruLocalUrl` | string | `http://127.0.0.1:8000` | Yes | Yes | Self-hosted MinerU V1 URL. |
+| `mineruLocalApiKey` | string | `''` | Yes | Yes | Self-hosted key. |
+| `mineruTier` | `flash`, `basic`, `standard`, `advanced` | `basic` | Yes | Yes | Requested parsing tier. |
+| `documentProcessingTimeoutMs` | integer 10,000 to 7,200,000 | `1800000` | Yes | Yes | Whole processing budget including queue wait. |
+| `importConcurrency` | integer 1 to 8 | `2` | Yes | Yes | Directory import workers. Reindex jobs use the global value. |
+| `imageCaptionProvider` | `off`, `openai`, `ollama` | `off` | Yes | Yes | PDF image captioning. |
+| `imageCaptionModel` | string | `''` | Yes | Yes | Vision model id. |
+| `imageCaptionBaseUrl` | string | `''` | Yes | Yes | Caption API root. |
+| `imageCaptionApiKey` | string | `''` | Yes | Yes | Caption API key. |
+| `localModelCacheDir` | string | `''` | No | Yes | Model cache root; empty uses `<DSH_HOME>/cache/dsh-knowledge/local-models`. |
+| `ocrInstallDir` | string | `''` | No | Yes | Managed OCR root; empty uses `<DSH_HOME>/storages/knowledge-ocr3/ocr3`. Validated before save. |
+| `localWorkerIdleTimeoutMs` | integer 0 to 86,400,000 | `60000` | No | Yes | Idle release for local embedding and rerank workers; 0 keeps models hot. |
+| `hfEndpoint` | string | `''` | No | Yes | Hugging Face mirror. |
+| `mineruPythonIndexUrl` | string | `https://pypi.org/simple` | No | Yes | Package index for the managed MinerU environment. |
+
+**Import automation**
+
+| Key | Type | Default | Base | Runtime | Effect |
+|---|---|---|---|---|---|
+| `urlRefreshHours` | integer 0 to 8,760 | `0` | Yes | Yes | Refresh URL documents older than this. 0 disables. |
+| `resumeInterruptedOnStartup` | boolean | `true` | Yes | Yes | Resume interrupted imports on boot. Startup reads the global value. |
+| `autoRepairMaxDocuments` | integer 0 or more | `2000` | Yes | Yes | Ceiling for startup repair and resume. 0 disables the ceiling. Startup reads the global value. |
+| `autoRetrieve` | boolean | `true` | Yes | Yes | Proactive retrieval. |
+| `autoRetrieveMode` | `every`, `first`, `manual` | `every` | Yes | Yes | When automatic retrieval runs. Runtime reads the global value. |
+| `acknowledgeFirst` | boolean | `true` | Yes | Yes | Adds the acknowledge sentence to the prompt. Panel exposes it in global scope only. |
+| `autoRetrieveCitation` | boolean | `true` | No | Yes | Adds the cite-source instruction to injected background. |
+| `autoRetrieveWeight` | integer 0 to 5 | `3` | Yes | Yes | Per-base seat cap for injected chunks. |
+| `injectUsagePrompt` | boolean | `true` | Yes | Yes | Includes the base in the system prompt catalogue. |
+| `collapseWorking` | boolean | `false` | No | Yes | Browser-only working-details collapse. |
+
+**Storage and deployment**
+
+| Key | Type | Default | Base | Runtime | Effect |
+|---|---|---|---|---|---|
+| `chunkStorePath` | string | `''` | No | No | Chunk SQLite path; empty uses `<DSH_HOME>/storages/knowledge-chunks.sqlite`. |
+| `authMode` | `none`, `local`, `ad` | `none` | No | No | Authentication mode. Deployment only. |
+| `aclMode` | `prefilter`, `postfilter` | `postfilter` | No | No | AD ACL strategy. Deployment only. |
+| `adConfigPath` | string | `''` | No | No | AD JSON config path. Deployment only. |
+| `adBackend` | `samba`, `mock` | `samba` | No | No | AD backend. Deployment only. |
+| `adMockFile` | string | `''` | No | No | Mock principal map. Deployment only. |
+| `adGroupPolicyFile` | string | `''` | No | No | Policy override. Deployment only. |
+| `sharepointTenantId` | string | `''` | No | Yes | Graph tenant. |
+| `sharepointClientId` | string | `''` | No | Yes | Graph client. |
+| `sharepointClientSecret` | string | `''` | No | Yes | Graph secret; stored plaintext in the domain. |
+| `sharepointBaseUrl` | string | `''` | No | Yes | Graph root; empty means public cloud. |
+| `sharepointTokenUrl` | string | `''` | No | Yes | Token endpoint override. |
+
+`cordis.patch.yml` sets `chunkSize: 800`, `chunkOverlap: 100`, `topK: 4`, and
+`rerankCandidates: 0`, plus the deployment defaults shown above.
+
+### 10.3 Runtime application and side effects
+
+`setConfig`:
+
+- Validates a changed `ocrInstallDir` and refuses it while an OCR install runs.
+- Compares every base's effective embedding config before and after the change.
+  A base that already has a configured model and documents and would switch
+  models makes the whole save fail. A lexical-only base that gains a model is
+  scheduled for an in-place `reindexBase`.
+- Persists the merged override patch.
+- Reapplies the OCR root, HF endpoint, model cache directory, and both worker
+  idle timeouts live.
+- Does not rebuild the iGPU worker. A change to `localEmbeddingDevice`,
+  `ovModelDir`, or `ovPython` takes effect on the next service start.
+- Does not resize a running import or reindex pool; those capture concurrency
+  at job start.
+
+`renameBase` with a base config patch:
+
+- Strips `ownerId`.
+- Merges the patch; an empty string clears a field.
+- Clears ACL caches because `shared` or `smb` may have changed.
+- Applies the same embedding-model validation and backfill route.
+
+### 10.4 Panel scope behavior
+
+- Global defaults are a merged override row. Saving sends only fields that
+  differ, so unrelated overrides survive.
+- Base settings send fields that differ from global config. A string field set
+  back to its global value becomes `''` and is deleted from the base config.
+- The panel shows the effective values, not just the overrides.
+- `rerankCandidates`, `chunkStorePath`, `hfEndpoint`, the AD keys, and the
+  `authMode`/`aclMode` keys are not present in the panel. Of those,
+  `rerankCandidates` and `hfEndpoint` are runtime-settable through the API.
+
+---
+
+## 11. Hardware and workers
+
+### 11.1 Local embeddings on CPU
+
+Default path: `embeddingProvider: local`, `localEmbeddingDevice: cpu`.
+Transformers.js runs ONNX inference in a forked child process. The child is
+kept across idle releases; an idle release disposes the native pipeline (about
+600 MB for the default model) and the next request reloads from disk. The
+default idle timeout is 60 s. The child is replaced after a timeout or crash so
+a wedged native binding cannot poison the host process.
+
+A separate query worker handles interactive query embeddings. It loads its own
+model copy and is not governed by the idle timeout. It is disposed on teardown
+and killed on a 180 s request timeout.
+
+### 11.2 iGPU OpenVINO worker
+
+Enabled when `embeddingProvider: local`, `localEmbeddingDevice: igpu`, and
+`ovModelDir` contains `openvino_model.xml`.
+
+- `configureIgpuEmbedding` runs once during service init and installs a global
+  embedding override that routes every local embedding batch through
+  `IgpuEmbedder`.
+- The worker is a Python process running `ov_embed.py` with the model directory
+  and device `GPU.0`.
+- The model directory must be an OpenVINO IR export (`openvino_model.xml` plus
+  tokenizer and config files). The plugin does not convert ONNX to IR; that
+  conversion is an operator step (`optimum-intel` or equivalent), as
+  `docs/SCHEDULER.md` describes.
+- The script refuses to start if `GPU.0` is absent, if the device name is
+  `GPU.1`, or if the device's `FULL_DEVICE_NAME` contains `NVIDIA`. Embeddings
+  therefore never use the discrete GPU.
+- The model is compiled once and kept hot for the life of the child.
+- Tokenization truncates at 512 tokens; pooling is last-token; vectors are L2
+  normalized.
+- The parent has a 300 s per-request timeout and fails all pending requests if
+  the child exits.
+- If no model directory is configured, the service logs a warning and leaves
+  CPU behavior in place.
+- Changing the device or model directory at runtime does not rebuild the
+  worker; restart the service.
+
+`docs/STATUS.md` reports a measured 6.1x speedup on a 16-text batch with cosine
+0.999981 against CPU. That measurement was not re-run here.
+
+### 11.3 OCR and the discrete GPU
+
+The plugin does not pass a device flag, run `nvidia-smi`, set
+`CUDA_VISIBLE_DEVICES`, or perform a GPU admission check. It spawns the
+installed OvisOCR3 pipeline with the model directory and lets that runtime use
+whatever hardware it is configured for. The pinned release metadata declares a
+hardware baseline of compute capability 12.0, 24,463 MiB memory, and driver
+595, but the plugin does not enforce it. Any claim that OCR "uses the dGPU"
+describes the installed Ovis runtime, not plugin-side device selection.
+
+### 11.4 Reranking on CPU
+
+The local cross-encoder runs in a child process through Transformers.js with
+ONNX Runtime's default CPU provider. The base model is about 280 MB. One
+request runs at a time; the queue is capped at 16 including the active request.
+A full queue returns `busy`. Three consecutive failures open a circuit for 5
+minutes, after which one half-open probe is allowed.
+
+The child releases its model after the idle timeout (same
+`localWorkerIdleTimeoutMs`, default 60 s) and is disposed on teardown. A cold
+child is granted a 120 s load allowance on top of the local rerank budget.
+
+Remote rerank APIs are used when the model id does not start with `local:`.
+
+### 11.5 NPU status
+
+No NPU path exists. `localEmbeddingDevice` accepts only `cpu` and `igpu`.
+`docs/SCHEDULER.md` records that the development machine's Intel NPU was
+visible as `/dev/accel0` but not exposed by OpenVINO, with no NPU driver
+installed. The same document lists NPU inference, OpenVINO conversion of the
+reranker, and device-aware scheduling as unshipped design work.
+
+### 11.6 Worker lifecycle summary
+
+| Setting | Affects | Default | Runtime change |
+|---|---|---|---|
+| `localWorkerIdleTimeoutMs` | Local embedding worker and local rerank worker idle release | 60,000 ms | Applied live to both timers. |
+| `localRerankTimeoutMs` | One local rerank operation including queue wait | 60,000 ms | Next request. |
+| `documentProcessingTimeoutMs` | One document processor run including queue wait | 1,800,000 ms | Next document. |
+| `importConcurrency` | Directory import workers (and reindex job workers from the global value) | 2 | Next job. |
+| `embeddingBatchSize` | Remote embedding batch; local is capped at 8 | 32 | Next batch. |
+
+---
+
+## 12. Known limits and unverified areas
+
+### 12.1 Limits by design
+
+- Chunking is character-window based after a token-to-character conversion, not
+  a semantic parser. Headings guide boundaries; they do not define sections.
+- The vector lane is a brute-force scan over cached float32 vectors, with a
+  coarse 1-bit lane above 400,000 embedded chunks. There is no ANN index.
+- SQLite retrieval is single-process. Two processes can share the file, but
+  the domain unit has no cross-process version check.
+- Reranking and embedding are local model calls or external APIs; the plugin
+  does not batch across documents beyond the import concurrency and embedding
+  batch limits.
+- Graph sync is delta based but has no retry, backoff, throttling, or
+  dead-letter handling. One failing item prevents cursor commit, so the same
+  window is retried on every sync.
+- No document-level ACL is stored for internal bases; an internal base is
+  readable by every authenticated user.
+- Tool writes are disabled in AD mode. Administration must use the panel.
+- Omitted retrieval results are not removed from already-rendered context.
+
+### 12.2 Implementation gaps observed in this revision
+
+| Area | Observation |
+|---|---|
+| Per-base auto-retrieve mode | `BaseConfig.autoRetrieveMode` is stored and validated, but automatic retrieval reads the global value. The panel offers the field in both scopes. `acknowledgeFirst` is also accepted per base, but the prompt reads the global value and the panel now edits it in global scope only. |
+| Per-base startup options | `resumeInterruptedOnStartup` and `autoRepairMaxDocuments` exist per base, but startup repair and resume read global config. |
+| Rerank default | Schema and patch default `rerankCandidates: 0`, which reranks the whole candidate pool. `docs/performance.md` and `CHANGELOG` 0.7.4 say 12. |
+| Upload caps | Panel 22 MiB per file versus server 128 MiB. The comment in `dialogs.tsx` says the API limit is 32 MB. |
+| Collapse default | `collapseWorking` defaults to false and the test asserts false, while comments in `config.ts`, `types.ts`, and the locale hint imply true. |
+| OCR required for setup | `setupStatus` marks the OCR step required; the source-viewer comment says optional steps never keep the banner. On a platform where the managed installer is unsupported, `ready` cannot become true through a managed install; it would need a discovered legacy install. |
+| Managed OCR platform | The installer is Linux x86-64 only. Legacy discovery expects `venv/bin/python`, so it is Unix-shaped. |
+| Legacy OCR download | `POST /local-ocr/download` still downloads PaddleOCR files, and `parse.ts` still tells the user to download OCR models in Settings, while recognition is Ovis-only. |
+| Lexical-only status | A document with chunks but no vectors and no error reports `pending` forever. |
+| Conflict label | `keep` skips the incoming file; the UI label says "Keep both". |
+| Empty base selection | An empty `enabledBaseIds` means all. Unchecking the last base writes `[]`, re-enabling all. |
+| Tool base catalogue | `knowledge_search`'s description is built once at registration and does not refresh. |
+| Tool source path | `knowledge_list_documents` includes `sourcePath` in its structured output. |
+| Tool base scope wording | `knowledge_list_bases` and `knowledge_stats` descriptions say every or all bases; they use the enabled, service-visible scope. |
+| Notifications | User notifications go to the base owner or `public`. In AD mode, `notifications(userId)` does not read the `public` bucket, so notices for unowned bases are not visible to any AD user. |
+| Local admin disable | `managed_user.disabled` is checked for AD login and for session authentication, but local-mode authentication returns the local admin without checking it. |
+| Quotas | Enforced only on `files-batch` for non-settings owners. Other import routes are not checked. |
+| Base statistics in AD | Base stats and pipeline counts are not document-filtered. A reader who can see a base can infer hidden document and chunk counts, and pipeline active titles. |
+| Document sync ACL | `POST /documents/:id/rescan` and `PUT /documents/:id/sync-settings` require `sync` but do not check document read access, so a sync operator can act on a document they cannot read. |
+| UI permission gating | Settings gear, New group, group menus, and save buttons remain visible to readers without `settings`; their requests answer 403. `canConfigure` is true for a `policy`-only account, which then sees the admin usage panel load-failed. |
+| Notifications mark-read | `POST /notifications/:id/read` falls through to the `settings` permission while the GET is readable by any user. |
+| OCR page limits | The 100-page, 200-image, and raster budgets are on the deprecated Paddle/embedded-raster path. The Ovis request sends the whole PDF with only the 15-minute timer, and the plugin does not verify per-page completeness. |
+| Source viewer size | It fetches the full document payload and the first 2,000 chunks. A citation beyond chunk 2,000 shows the document from the top with no explanation. |
+| `getDocument` payload | With no `rawTextLimit`, the full `rawText` is returned; the 5M cap applies only when a limit is passed. |
+| Chunk route limits | `GET /documents/:id/chunks` does not clamp `limit` and includes embeddings by default. |
+| MMR request flag | `mmr: true` alone has no effect unless `mmrDiversity > 0`. |
+| Multi-query cap | HTTP accepts 16 variants; the engine keeps 4 and silently drops the rest. |
+| Graph group ACLs | Only policy groups are in the session's group list, so a Graph ACL granting another group cannot match. |
+| Orphan raw cleanup | It has no empty-library guard, unlike orphan chunk cleanup. |
+| iGPU scope | The iGPU decision is global at startup. A per-base `localEmbeddingDevice: igpu` does not change routing, and a runtime change requires a restart. |
+| Structured chunking | Only applies to `mineru-local` results with parsed blocks. Cloud MinerU output is chunked by the regular chunker. |
+| Reindex concurrency | Directory imports use the base's `importConcurrency`; reindex jobs use the global value. |
+| Dead code | `ChunkDatabase.vectorScanOrCache` and the PaddleOCR recognition path are not called. |
+
+### 12.3 Unverified or environment-dependent
+
+- Active Directory: the repository docs report an end-to-end Samba AD DC
+  validation on 0.9.1 (Kerberos login, SMB allow and deny, hidden HR base,
+  `hidden: 1`). The tests in this checkout use the mock AD backend. No real
+  domain was available while writing this document.
+- SharePoint and OneDrive: tests use a local Graph fixture. No live Microsoft
+  tenant, throttling behaviour, conditional access, sensitivity labels, or
+  sharing-link semantics were verified.
+- OCR: the managed installer and the Ovis runtime were not installed or run.
+  Page-level OCR counters do not exist in the code. No GPU or NPU device
+  selection was verified.
+- The 50k-document Wikipedia import: `docs/STATUS.md` (dated 2026-12-08,
+  pre-release 0.9.3) records a corpus in progress at about 14 documents per
+  minute and chunkless legacy documents awaiting one reindex pass. This
+  document did not contact the running server and cannot confirm the current
+  import state.
+- The 25 sessions x 10 questions validation and the 300/300 citation audit are
+  claims in `docs/STATUS.md`, not reproduced here.
+- Performance figures in `docs/performance.md` were not re-measured. Some were
+  taken with `rerankCandidates: 12`, which is not the code default.
+- Real SMB3 per-file denies, Windows paths, multi-process contention, and
+  backup/restore consistency were not exercised.
+
+### 12.4 Documentation discrepancies
+
+| Document claim | Code reality |
+|---|---|
+| `docs/GUIDE.md` 6.1: `rerankCandidates` is not in the runtime override schema. | `configOverridesSchema` includes it (`src/knowledge/domain.ts:193`) and `resolveConfig` reads it (`config.ts:260`). It is runtime-settable through `PUT /config`, though not exposed in the panel. |
+| `docs/performance.md`: `rerankCandidates` default 12. | Schema and `cordis.patch.yml` default 0. The 0.4 to 0.7 s measurement described 12 candidates. |
+| `docs/performance.md`: tesseract fallback page time. | `ocrPdfText()` routes to Ovis only; the Paddle/Tesseract path is dead code. |
+| `docs/retrieval-controls.md`: auto-retrieve mode is configured per profile or base. | The per-base value is stored but the runtime reads the global value. |
+| `docs/retrieval-controls.md`: `knowledge_search` lists every configured base. | The description is built at registration from all bases; the call searches the enabled scope filtered by service visibility. |
+| `docs/SCHEDULER.md`: hardware scheduler is design and probe only, no runtime device selection shipped. | The iGPU OpenVINO embedding worker is shipped (`localEmbeddingDevice: igpu`), pinned to `GPU.0`. NPU and OCR admission remain unshipped. |
+| `CHANGELOG` 0.9.4: directory rescans skip unchanged files by size and mtime. | The flat directory import job uses size and mtime. Tree sync and rescans read the file bytes and compare them to the stored raw copy. |
+| `docs/STATUS.md`: 0.9.3 pre-release, 843 tests. | `package.json` is 0.9.7. `CHANGELOG` 0.9.7 says 846 passing, 3 known environment failures. |
+| `docs/STATUS.md`: `knowledge.json` is config-only. | It still holds the `bases` table and the global slot; only the document table was moved. |
+| `src/knowledge/types.ts`: `collapseWorking` default true. | Schema default is false and `tests/config.spec.ts` asserts false. |
+| `src/ui/client/source-viewer.tsx`: optional steps never keep the banner. | `setupStatus()` marks OCR required, so it does keep the banner until ready. |
+| `src/knowledge/config.ts` comment: local worker releases models after idle. | True for the indexing worker and the rerank worker. The separate query worker is not governed by the idle timeout, though it is disposed on teardown. |
+| `docs/REVIEW.md` KB-01: mutating tools bypass permissions in AD. | Fixed in this revision: `knowledgeToolWriteBlocked` exposes only read-only tools in AD. |
+| `docs/REVIEW.md` KB-07: panel 22 MiB versus server 128 MiB. | Still true. |
+| `docs/REVIEW.md` KB-09: rerank default mismatch. | Still true. |
+| `docs/REVIEW.md` KB-10: per-base auto-retrieve mode, resume, acknowledge ignored. | `acknowledgeFirst` is now global-only in the panel; `autoRetrieveMode` and the startup per-base flags are still ignored. |
+
+---
+
+## Appendix: primary source files
+
+| Area | Files |
+|---|---|
+| Service and orchestration | `src/knowledge/index.ts` |
+| Types and domain | `src/knowledge/types.ts`, `domain.ts`, `processing-types.ts` |
+| Configuration | `src/knowledge/config.ts`, `cordis.patch.yml` |
+| Chunking | `chunk.ts`, `structured-chunk.ts`, `context.ts`, `context-protocol.ts` |
+| Parsing and processing | `parse.ts`, `document-processing.ts`, `artifacts.ts`, `processing-queue.ts`, `mineru.ts`, `mineru-local.ts` |
+| OCR | `ocr.ts`, `ovis.ts`, `ocr3-release.ts`, `ocr3-installer.ts`, `ocr3-process.ts` |
+| Storage | `store.ts`, `chunkdb.ts`, `metadata-write.ts` |
+| Retrieval | `search.ts`, `retrieval.ts`, `search-rerank.ts`, `rerank.ts`, `local-rerank.ts`, `search-context.ts` |
+| Citations | `citations.ts`, `source-spans.ts`, `tool-knowledge/render.ts` |
+| Access control | `acl.ts`, `auth/service.ts`, `auth/session.ts`, `auth/local.ts`, `auth/policy.ts`, `auth/ad.ts` |
+| SharePoint | `sharepoint.ts` |
+| HTTP | `src/knowledge/http.ts` |
+| Tools | `src/tool-knowledge/*.ts` |
+| Client | `src/ui/client/*.tsx`, `src/ui/client/api.ts`, `locales.ts`, `working-collapse.ts` |
+| Runtime workers | `src/runtime/ad/check_access.py`, `src/runtime/embed/ov_embed.py`, `src/runtime/ocr3/release.json`, `bootstrap.json` |
+| Tests referenced | `tests/config.spec.ts`, `tool-contract.spec.ts`, `auto-base-import.spec.ts`, `document-generations.spec.ts`, `recovery-guard.spec.ts`, `acl.spec.ts`, `auth-http.spec.ts`, `sharepoint.spec.ts`, `auto-retrieve.spec.ts`, `citations.spec.ts` |
+
