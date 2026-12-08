@@ -70,7 +70,10 @@ export class IgpuEmbedder {
       this.pending.delete(id)
       if (message.error !== undefined) pending.reject(new Error(message.error))
       else {
-        if (typeof message.device === 'string') this.lastDevice = message.device
+        if (typeof message.device === 'string') {
+          if (message.device !== this.lastDevice) console.error(`[kb-embed] worker device ${message.device}`)
+          this.lastDevice = message.device
+        }
         pending.resolve(message.vectors ?? [])
       }
     }

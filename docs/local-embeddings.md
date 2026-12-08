@@ -50,3 +50,24 @@ compile), Intel iGPU 0.122 s/text for 8-text batches, CPU 0.28 s/text. Bulk
 indexing therefore runs on the iGPU; single query embeddings run on the NPU,
 which keeps retrieval independent of OCR/GPU load. Forcing `npu` for bulk work
 works but is slower; `auto` is the intended setting.
+
+## Checking the active device
+
+`GET /knowledge/embeddings/status` returns the configured mode, model directory,
+the requested device and the device used by the last embedding batch:
+
+```
+{"configured":"auto","modelDir":"/home/user/.dsh/storages/knowledge-igpu/model","device":"auto","lastDevice":"NPU"}
+```
+
+`auto` routes a single query text to the NPU and document batches to the Intel
+iGPU. The service logs each device change as `[kb-embed] worker device NPU`
+(or `GPU.0`). Query embeddings use the same OpenVINO worker, so a search does
+not start a second ONNX process.
+
+## Query routing
+
+`embedQueryTexts` checks the OpenVINO override before starting the ONNX query
+worker. With a local provider and an OpenVINO backend configured, search queries
+therefore run on the NPU (one text, static 1x512 graph) instead of the CPU
+query worker.

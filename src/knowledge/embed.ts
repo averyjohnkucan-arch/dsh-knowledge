@@ -559,6 +559,7 @@ function callQueryWorker(operation: 'load' | 'embed', payload: { modelId: string
 
 /** Embed a search query on a dedicated worker (never queued behind indexing). */
 export async function embedQueryTexts(modelId: string, texts: readonly string[]): Promise<number[][]> {
+  if (localEmbedOverride !== null) return await localEmbedOverride(texts)
   if (queryWorkerModel !== modelId) {
     await callQueryWorker('load', { modelId })
     queryWorkerModel = modelId
