@@ -1,0 +1,29 @@
+# Verification log
+
+Evidence collected on the development host. Each row states what ran and what
+was observed; unrun checks are listed separately rather than assumed.
+
+| Date | Check | Result |
+|---|---|---|
+| 2026-12-08 | Scanned PDF through OvisOCR3 | Raster-only PDF (903 KB) → `Scanned invoice total 42 dollars`, 1 chunk with a stored vector, hybrid search hit |
+| 2026-12-08 | SIGKILL during import | 30,951 chunks before, 30,951 after; no recovery deletion |
+| 2026-12-08 | Graceful SIGTERM | 303,873 chunks before and after |
+| 2026-12-08 | Citation matrix, 25 sessions x 10 turns | 250/250 turns contained knowledge-document links; sampled URLs returned 200 |
+| 2026-12-08 | Citation viewer | Chunk link opens the sidebar at the cited lines with the amber highlight; original link serves the raw file |
+| 2026-12-08 | Samba AD sign-in and SMB ACLs | Kerberos login, nested groups, allowed/denied files, fail-closed hidden documents |
+| 2026-12-08 | Fresh-profile install | Tarball installs, boots, creates a base, imports a file, returns a hybrid hit |
+| 2026-12-08 | Reranker devices | CPU 57–100 ms/pair; NPU 272 ms/pair; iGPU and CPU OpenVINO paths reject the converted int8 graph |
+| 2026-12-08 | Query embedding device | `[kb-embed] worker device NPU`; `/knowledge/embeddings/status` reports `lastDevice: NPU` |
+| 2026-12-08 | Full test suite | 847–848 passing, 4 known environment failures (jsdom panel harness, three startup-permission simulations) |
+
+## Not yet verified
+
+- The complete 50,255-file Wikipedia import. The base held 5,695 documents during
+  these checks; the import continues in the background.
+- Live SharePoint or OneDrive against a Microsoft tenant. The Graph connector is
+  fixture-tested only.
+- Page-level OCR progress. Progress is reported per document; the Ovis worker
+  returns page results only when a PDF finishes.
+- Managed OvisOCR3 installation end to end. The installer is unit-tested and the
+  legacy install is detected, but a fresh 1.7 GB download was not exercised.
+- Windows and macOS.
