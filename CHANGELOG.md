@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.6
+
+- Perf: bases above 400k chunks use a 1-bit coarse vector cache (Hamming candidates + exact rescoring), keeping 50k-document libraries within bounded memory.
+- Memory: vector cache stores ids and floats only; document cache capped at 1,000 entries.
+- Tests: binary coarse lane coverage; 844 passing (3 known environment failures).
+
+
 ## 0.9.5
 
 - Fix: memory — the document payload cache is a bounded LRU (1,000 entries) and directory import no longer retains full documents in memory, preventing heap exhaustion on multi-thousand-document libraries.
