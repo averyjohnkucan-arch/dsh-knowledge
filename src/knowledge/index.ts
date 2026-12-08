@@ -456,6 +456,31 @@ export class KnowledgeService extends Service {
     return authSession.tokenFromCookie(req.headers.cookie)
   }
 
+  /**
+   * Recover documents whose chunks/vectors were lost to an interrupted write
+   * (for example a hard reboot during an import). Their source text still lives
+   * in the domain store, so a reindex rebuilds chunks + embeddings without
+   * asking the user to re-import. Files with zero chunks are the signal; plain
+   * directories legitimately have none and are skipped.
+   */
+  private async repairChunklessDocuments(): Promise<void> {
+    try {
+      if (this.baseConfig.resumeInterruptedOnStartup === false) return
+      const store = this.requireStore()
+      const damaged = new Set<string>()
+      for (const base of store.listBases()) {
+        const docs = store.listDocuments(base.id).filter(doc => doc.sourceType !== 'directory' && doc.chunkCount === 0)
+        if (docs.length > 0) damaged.add(base.id)
+      }
+      for (const baseId of damaged) {
+        this.ctx.logger.info(`knowledge: rebuilding chunks for damaged base ${baseId}`)
+        await this.startReindexBase(baseId)
+      }
+    } catch (error) {
+      this.ctx.logger.warn(`knowledge: chunk recovery skipped: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
   /** Fresh installs should vectorize without a trip to Local Models. */
   private async autoProvisionLocalModels(): Promise<void> {
     try {
@@ -502,6 +527,7 @@ export class KnowledgeService extends Service {
     // ~600MB model can never outlive the plugin (Cherry: lifecycle-managed worker).
     this.ctx.effect(() => () => disposeLocalModelWorker(), 'knowledge: dispose local model worker')
     void this.autoProvisionLocalModels()
+    void this.repairChunklessDocuments()
     this.ctx.effect(() => () => disposeLocalRerankProcess(), 'knowledge: dispose local rerank process')
     this.ctx.effect(() => () => disposeOcrWorker(), 'knowledge: dispose OCR worker')
     // OvisOCR3 runs as a managed Python worker and pdf-parse as a Worker
