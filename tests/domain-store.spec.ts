@@ -1783,6 +1783,8 @@ describe('local-path import source tracking', () => {
         const store = storeOf(service)
         const base = await service.createBase({ name: 'orphans' })
         const document = await service.addTextDocument({ baseId: base.id, title: 'orphan', content: 'orphan chunk body' })
+        // Keep one live document so cleanup is not refusing on empty metadata.
+        await service.addTextDocument({ baseId: base.id, title: 'keeper', content: 'keeper chunk body' })
         expect(store.listChunks(base.id).length).toBeGreaterThan(0)
 
         // Simulate a delete that landed while a batch was still in flight: the
@@ -1792,7 +1794,8 @@ describe('local-path import source tracking', () => {
         expect(store.listChunks(base.id).length).toBeGreaterThan(0)
 
         expect(await store.reconcileOrphanChunks()).toBe(1)
-        expect(store.listChunks(base.id)).toHaveLength(0)
+        expect(store.listChunksByDoc(document.id)).toHaveLength(0)
+        expect(store.listChunks(base.id).length).toBeGreaterThan(0)
         // A second pass has nothing left to do.
         expect(await store.reconcileOrphanChunks()).toBe(0)
       } finally {

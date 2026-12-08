@@ -973,7 +973,12 @@ export class ChunkDatabase implements RetrievalLane {
   }
 
   /** Replace the live generation and its recovery record in ONE transaction. */
-  publishDocumentGeneration(doc: KnowledgeDocument, chunks: KnowledgeChunk[], previousCreatedAt: number): void {
+  publishDocumentGeneration(
+    doc: KnowledgeDocument,
+    chunks: KnowledgeChunk[],
+    previousCreatedAt: number,
+    document?: KnowledgeDocument,
+  ): void {
     validateDocumentGeneration(doc, chunks)
     if (doc.chunkCount !== chunks.length) throw new Error('document generation chunk count mismatch')
     this.db.exec('BEGIN IMMEDIATE')
@@ -991,6 +996,9 @@ export class ChunkDatabase implements RetrievalLane {
         .run(doc.id, doc.baseId, previousCreatedAt, JSON.stringify(doc))
       this.db.prepare('DELETE FROM document_generation_stage WHERE doc_id = ?').run(doc.id)
       this.db.prepare('DELETE FROM document_generation_chunk WHERE doc_id = ?').run(doc.id)
+      // The document row commits with its chunks when provided: a crash can no
+      // longer leave a "ready" document whose passages were never published.
+      if (document !== undefined) this.runDocumentUpsert(document)
       this.db.exec('COMMIT')
     } catch (error) { this.db.exec('ROLLBACK'); throw error }
     this.dropVectorCacheByDoc(doc.id)

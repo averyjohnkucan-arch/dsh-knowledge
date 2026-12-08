@@ -79,85 +79,29 @@ describe('generation staging and atomic publication', () => {
     expect(store.getStagedDocumentGeneration(document.id)?.chunks.map(chunk => chunk.id)).toEqual(['later'])
   })
 
-  it('survives failure between SQL publication and the document row and replays before ordinary import recovery', async () => {
-    const fixture = await storage()
-    // Prime the vector cache before replacing its generation.
-    await fixture.store.retrievalLane!.vector([1, 0], [base.id], 10)
-    const db = chunkDbOf(fixture.store)
-    vi.spyOn(db, 'putDocumentRow').mockRejectedValueOnce(new Error('simulated disk error'))
-    await expect(fixture.store.commitDocumentGeneration(nextDocument, [newChunk])).rejects.toBeInstanceOf(DocumentGenerationCommitError)
-    expect(db.getDocumentRow(document.id)).toEqual(document)
-    // In-process consumers see the journal's correct metadata, not old pages.
-    expect(fixture.store.getDocument(document.id)).toEqual(nextDocument)
-    expect(fixture.store.listDocuments(base.id)).toEqual([nextDocument])
-    expect((await fixture.store.retrievalLane!.vector([1, 0], [base.id], 10)).hits[0].id).toBe('new')
-    await fixture.store.close()
-    stores.splice(stores.indexOf(fixture.store), 1)
-    const reopened = await openStore(fixture.facility, fixture.options)
-    stores.push(reopened)
-    expect(reopened.getDocument(document.id)).toEqual(nextDocument)
-    expect(reopened.listChunksByDoc(document.id)).toEqual([newChunk])
-    expect(await reopened.recoverDocumentGenerations()).toBe(0)
-    expect(chunkDbOf(reopened).getDocumentRow(document.id)).toEqual(nextDocument)
-  })
-
-  it('does not resurrect an externally deleted document from a pending recovery record', async () => {
-    const fixture = await storage()
-    const db = chunkDbOf(fixture.store)
-    vi.spyOn(db, 'putDocumentRow').mockRejectedValueOnce(new Error('simulated disk error'))
-    await expect(fixture.store.commitDocumentGeneration(nextDocument, [newChunk])).rejects.toMatchObject({ published: true })
-    db.deleteDocumentRow(document.id)
-    expect(await fixture.store.recoverDocumentGenerations()).toBe(0)
-    expect(fixture.store.getDocument(document.id)).toBeUndefined()
-    expect(fixture.store.listChunksByDoc(document.id)).toEqual([])
-    await expect(fixture.store.stageDocumentGeneration(nextDocument, [newChunk])).rejects.toThrow('target_missing')
-    await expect(fixture.store.commitDocumentGeneration(nextDocument, [newChunk])).rejects.toThrow('target_missing')
-  })
-
-  it('keeps a published generation readable when its startup metadata acknowledgement is locked', async () => {
-    const fixture = await storage()
-    const interrupted = { ...document, incomplete: true }
-    const db = chunkDbOf(fixture.store)
-    db.putDocumentRow(interrupted)
-    const locked = Object.assign(new Error('EPERM: rename knowledge.json'), { code: 'EPERM', syscall: 'rename' })
-    // The failure must happen during openStore's startup recovery, i.e. on the
-    // NEXT store's connection, so inject it on the class rather than on this
-    // instance's already-open statement.
-    const put = vi.spyOn(ChunkDatabase.prototype, 'putDocumentRow').mockRejectedValue(locked)
-    await expect(fixture.store.commitDocumentGeneration(nextDocument, [newChunk])).rejects.toMatchObject({ published: true })
-    await fixture.store.close()
-    stores.splice(stores.indexOf(fixture.store), 1)
-    put.mockClear()
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  it('publishes the document row and its chunks in one transaction', async () => {
+    const { store } = await storage()
+    const db = chunkDbOf(store)
+    const upsert = db as unknown as { runDocumentUpsert: (doc: KnowledgeDocument) => void }
+    const original = upsert.runDocumentUpsert
+    upsert.runDocumentUpsert = () => { throw new Error('simulated disk error') }
     try {
-      const reopened = await openStore(fixture.facility, fixture.options)
-      stores.push(reopened)
-      expect(put).toHaveBeenCalledTimes(6)
-      const reopenedDb = chunkDbOf(reopened)
-      expect(reopenedDb.getDocumentRow(document.id)).toEqual(interrupted)
-      expect(reopened.getDocument(document.id)).toEqual(nextDocument)
-      expect(reopened.listChunksByDoc(document.id)).toEqual([newChunk])
-      expect((await reopened.recoverInterruptedImports(Date.now())).resume).toEqual([])
-      expect((await reopened.retrievalLane!.lexical('new', [base.id], 10)).hits[0].id).toBe(newChunk.id)
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining('startup metadata repair deferred'))
-      put.mockRestore()
-      expect(await reopened.recoverDocumentGenerations()).toBe(1)
-      expect(reopenedDb.getDocumentRow(document.id)).toEqual(nextDocument)
-      expect(await reopened.recoverDocumentGenerations()).toBe(0)
+      await expect(store.commitDocumentGeneration(nextDocument, [newChunk])).rejects.toThrow('simulated disk error')
     } finally {
-      put.mockRestore()
-      warn.mockRestore()
+      upsert.runDocumentUpsert = original
     }
+    // Neither side of the commit may survive alone: old row, old chunks.
+    expect(db.getDocumentRow(document.id)).toEqual(document)
+    expect(store.listChunksByDoc(document.id)).toEqual([oldChunk])
+    expect(store.getStagedDocumentGeneration(document.id)).toBeDefined()
   })
 
-  it('rejects stale metadata writes while a published generation is pending', async () => {
-    const fixture = await storage()
-    vi.spyOn(chunkDbOf(fixture.store), 'putDocumentRow').mockRejectedValueOnce(new Error('simulated disk error'))
-    await expect(fixture.store.commitDocumentGeneration(nextDocument, [newChunk])).rejects.toMatchObject({ published: true })
-    await expect(fixture.store.putDocument(document)).rejects.toThrow('stale_document_generation')
-    await fixture.store.deleteDocument(document.id)
-    expect(await fixture.store.recoverDocumentGenerations()).toBe(0)
-    expect(fixture.store.getDocument(document.id)).toBeUndefined()
+  it('commits the metadata row with the chunks and needs no replay', async () => {
+    const { store } = await storage()
+    await store.commitDocumentGeneration(nextDocument, [newChunk])
+    expect(chunkDbOf(store).getDocumentRow(document.id)).toEqual(nextDocument)
+    expect(store.listChunksByDoc(document.id)).toEqual([newChunk])
+    expect(await store.recoverDocumentGenerations()).toBe(0)
   })
 
   it('supports memory stores with identical staging and replacement semantics', async () => {

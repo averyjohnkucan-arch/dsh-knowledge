@@ -284,6 +284,8 @@ interface BackgroundJob {
   errors: Array<{ file: string; error: string }>
   done: boolean
   startedAt: number
+  /** Rebuild only documents whose chunk rows are missing. */
+  readonly damagedOnly?: boolean
 }
 
 interface DirectoryScan {
@@ -3523,11 +3525,18 @@ export class KnowledgeService extends Service {
    *  size of the base in documents, because a client that compares the job's
    *  total with its document count would otherwise read one directory holding 200
    *  files as a single unit of work. */
-  async startReindexBase(baseId: string): Promise<{ jobId: string; total: number; documentTotal: number }> {
+  async startReindexBase(
+    baseId: string,
+    options: { damagedOnly?: boolean } = {},
+  ): Promise<{ jobId: string; total: number; documentTotal: number }> {
     const store = this.requireStore()
     if (store.getBase(baseId) === undefined) throw new Error(`knowledge base not found: ${baseId}`)
-    const documents = store.listDocuments(baseId)
-    const roots = this.outermostSelectedIds(documents.map(document => document.id))
+    const all = store.listDocuments(baseId)
+    const damagedOnly = options.damagedOnly === true
+    const documents = damagedOnly ? all.filter(document => document.sourceType !== 'directory' && document.chunkCount === 0) : all
+    // Damaged-only repair must not fold into directory roots: that would re-walk
+    // every healthy file under the same folder. Each chunkless file is its own unit.
+    const roots = damagedOnly ? documents.map(document => document.id) : this.outermostSelectedIds(documents.map(document => document.id))
     const jobId = crypto.randomUUID()
     this.pruneJobs()
     this.jobs.set(jobId, {
@@ -3541,8 +3550,9 @@ export class KnowledgeService extends Service {
       errors: [],
       done: false,
       startedAt: Date.now(),
+      ...(damagedOnly ? { damagedOnly: true } : {}),
     })
-    this.runBackground('reindex job', this.runReindexJob(jobId, baseId))
+    this.runBackground('reindex job', this.runReindexJob(jobId, baseId, damagedOnly))
     return { jobId, total: roots.length, documentTotal: documents.length }
   }
 
@@ -3556,11 +3566,13 @@ export class KnowledgeService extends Service {
     if (job !== undefined && !job.done) job.cancelled = true
   }
 
-  private async runReindexJob(jobId: string, baseId: string): Promise<void> {
+  private async runReindexJob(jobId: string, baseId: string, damagedOnly = false): Promise<void> {
     const job = this.jobs.get(jobId)
     if (job === undefined) return
     const store = this.requireStore()
-    const roots = this.outermostSelectedIds(store.listDocuments(baseId).map(document => document.id))
+    const all = store.listDocuments(baseId)
+    const selected = damagedOnly ? all.filter(document => document.sourceType !== 'directory' && document.chunkCount === 0) : all
+    const roots = damagedOnly ? selected.map(document => document.id) : this.outermostSelectedIds(selected.map(document => document.id))
     for (const id of roots) {
       if (job.cancelled) break
       const doc = store.getDocument(id)

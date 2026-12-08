@@ -89,13 +89,16 @@ describe('startup recovery never resumes documents of a removed base', () => {
     const store = await domainStore(dir, domain)
     try {
       await store.putBase(base('b1'))
+      await store.putBase(base('b2'))
       await store.putDocument(doc('d1', 'b1'))
-      // Documents live in SQLite; fail the row write that follows publication.
+      // The journal acknowledgement is the only step that can fail after the
+      // atomic chunk+document commit; simulate that to leave a pending journal.
       const documentDb = (store as unknown as { chunkDb: ChunkDatabase }).chunkDb
-      const put = vi.spyOn(documentDb, 'putDocumentRow').mockRejectedValueOnce(new Error('disk unavailable'))
+      const acknowledge = vi.spyOn(documentDb, 'acknowledgeDocumentGeneration')
+        .mockImplementationOnce(() => { throw new Error('disk unavailable') })
       await expect(store.commitDocumentGeneration(doc('d1', 'b1', { chunkCount: 1 }), [chunk('c1', 'd1', 'b1')]))
         .rejects.toMatchObject({ published: true })
-      put.mockRestore()
+      acknowledge.mockRestore()
       await domain.table('bases').delete('b1')
 
       expect(await store.recoverInterruptedImports(Date.now())).toEqual({ removed: 1, resume: [] })
@@ -116,6 +119,9 @@ describe('startup recovery never resumes documents of a removed base', () => {
     const store = await domainStore(dir, domain)
     try {
       await store.putBase(base('b1'))
+      // Keep one live base so startup recovery is not refusing on an empty
+      // base table; the removed base still has to be collected.
+      await store.putBase(base('b2'))
       const directory = doc('d1', 'b1', { sourceType: 'directory', errorCode: 'parse_failed' })
       await store.putDocument(directory)
       await store.stageDocumentGeneration(directory, [chunk('c1', 'd1', 'b1')])

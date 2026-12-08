@@ -740,7 +740,10 @@ async function route(
         if (!(await canAccessBase(service, user, baseId))) throw new NotFoundError('knowledge base not found')
         return service.stats(baseId)
       }
-      if (segments[2] === 'reindex' && method === 'POST') return service.startReindexBase(baseId)
+      if (segments[2] === 'reindex' && method === 'POST') {
+        const damagedOnly = typeof body === 'object' && body !== null && (body as { damagedOnly?: unknown }).damagedOnly === true
+        return service.startReindexBase(baseId, { damagedOnly })
+      }
       if (segments[2] === 'files-batch' && method === 'POST') {
         if (!user.permissions.includes('settings') && !service.baseOwnedBy(user, baseId)) {
           throw new AuthError(403, 'forbidden', 'You can only add files to your own private base')

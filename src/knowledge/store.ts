@@ -579,13 +579,13 @@ class DomainStore implements Store {
         throw new Error('document_generation_target_missing')
       }
       this.chunkDb.stageDocumentGeneration(doc, chunks)
-      // Chunks + the recovery journal publish in one SQLite transaction; the
-      // document row follows immediately (a single O(1) statement). A crash
-      // between the two leaves the journal row, which openStore's recovery
-      // replays into the document table before any import is resumed.
-      this.chunkDb.publishDocumentGeneration(doc, chunks, current.createdAt)
+      // Chunks, the recovery journal and the document row publish in one
+      // SQLite transaction: a document can never be marked ready without its
+      // passages. Only the journal acknowledgement can fail afterwards, and
+      // that case is replayed idempotently by openStore before imports resume.
+      this.chunkDb.publishDocumentGeneration(doc, chunks, current.createdAt, doc)
+      this.chunkDb.putDocumentRow(doc)
       try {
-        await this.writeDocumentRow(doc)
         this.chunkDb.acknowledgeDocumentGeneration(doc.id)
       } catch (error) { throw new DocumentGenerationCommitError({ cause: error }) }
     })
