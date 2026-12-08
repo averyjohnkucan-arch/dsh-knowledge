@@ -283,6 +283,7 @@ interface BackgroundJob {
   current: string
   errors: Array<{ file: string; error: string }>
   done: boolean
+  startedAt: number
 }
 
 interface DirectoryScan {
@@ -1973,6 +1974,7 @@ export class KnowledgeService extends Service {
       current: '',
       errors: [],
       done: false,
+      startedAt: Date.now(),
     })
     this.runBackground('directory import job', this.runDirectoryImport(jobId, files))
     return { jobId, total: files.length }
@@ -1993,6 +1995,13 @@ export class KnowledgeService extends Service {
       scanning: { total: job?.total ?? docs.length, done: job !== undefined || docs.length > 0 },
       import: job === undefined ? null : {
         imported: job.imported, skipped: job.skipped, doneCount: Math.max(job.imported + job.skipped, docs.length), total: job.total, current: job.current, done: job.done, cancelled: job.cancelled,
+        startedAt: job.startedAt,
+        etaSeconds: (() => {
+          const done = Math.max(job.imported + job.skipped, docs.length)
+          const elapsed = Math.max(1, (Date.now() - job.startedAt) / 1000)
+          const rate = done / elapsed
+          return rate > 0 && !job.done ? Math.round((job.total - done) / rate) : null
+        })(),
         errors: job.errors.slice(0, 50),
       },
       embedding: { documents: stats.documentCount, chunks: stats.chunkCount, embedded: stats.embedded, dimensions: stats.embeddingDimensions },
@@ -2001,7 +2010,7 @@ export class KnowledgeService extends Service {
   }
 
   /** Active and recently finished background imports/reindexes, for progress UI. */
-  importJobs(): Array<{ jobId: string; baseId: string; kind: string; imported: number; skipped: number; total: number; current: string; errors: number; done: boolean; cancelled: boolean }> {
+  importJobs(): Array<{ jobId: string; baseId: string; kind: string; imported: number; skipped: number; total: number; current: string; errors: number; done: boolean; cancelled: boolean; startedAt: number }> {
     return [...this.jobs.entries()].map(([jobId, job]) => ({
       jobId,
       baseId: job.baseId,
@@ -2013,6 +2022,7 @@ export class KnowledgeService extends Service {
       errors: job.errors.length,
       done: job.done,
       cancelled: job.cancelled,
+      startedAt: job.startedAt,
     }))
   }
 
@@ -3432,6 +3442,7 @@ export class KnowledgeService extends Service {
       current: '',
       errors: [],
       done: false,
+      startedAt: Date.now(),
     })
     this.runBackground('reindex job', this.runReindexJob(jobId, baseId))
     return { jobId, total: roots.length, documentTotal: documents.length }
