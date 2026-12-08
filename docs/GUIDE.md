@@ -1919,3 +1919,10 @@ The exact permission map is `requiredPermission` in `src/knowledge/http.ts`.
 
 *For the current release review, contradictions, and ranked risks, read
 [REVIEW.md](./REVIEW.md).*
+
+## Deleting bases and recovering from interruptions
+
+- **Delete cancels its own work first.** Deleting a base marks every directory-import and reindex job for that base `cancelled`, aborts active index/processing controllers, then waits only for the current file boundary on the base lock. A base that is mid-import therefore deletes in milliseconds instead of waiting for the whole import; chunks, raw files and artifacts are swept by base id.
+- **Interrupted writes self-heal at boot.** If a hard shutdown interrupts a chunk/vector write, the source documents remain in the domain store but may have zero chunks. With `resumeInterruptedOnStartup` enabled (default), startup finds file documents with `chunkCount === 0` and launches a reindex for their base, rebuilding chunks and embeddings from the stored text — no re-import needed. Directory container documents are skipped because they legitimately have no chunks.
+- **Long imports can be interrupted at any time.** Committed documents stay; an uncommitted batch is discarded by SQLite's WAL recovery and reindexed. Re-running the same Path import is idempotent: unchanged files are skipped by content hash.
+- **Do not measure progress from an in-flight `stats` call alone.** The importing connection can report chunks that are not yet committed; after an abrupt stop those rows disappear. Verify with a reindex/status sweep before declaring an import complete.
