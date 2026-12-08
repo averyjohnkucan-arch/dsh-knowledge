@@ -1,3 +1,12 @@
+## 0.9.9
+
+- Fix: search queries use the OpenVINO worker, so `auto` runs query embeddings on the NPU instead of the ONNX CPU query process. `/knowledge/embeddings/status` reports the active device.
+- Fix: documentation now ships in the package (`docs/*.md`, release notes, screenshots) without internal specs.
+- Feat: `queuePosition` on `GET /knowledge/imports`.
+- Test: `scripts/verify-index.mjs` checks chunk and vector coverage and exits non-zero on gaps.
+- Docs: reranker device benchmark, verification log, updated local-embeddings guide.
+- Tests: 847 passing (4 known environment failures).
+
 ## 0.9.8
 
 - NPU support: bundled Intel NPU userspace packages (`scripts/npu-driver/debs`, 1.39.1) and `install.sh`; `scripts/setup-local-embeddings.sh` prepares the OpenVINO runtime and model.
