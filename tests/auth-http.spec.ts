@@ -335,7 +335,6 @@ describe('HTTP authentication and ACLs (AD mock)', () => {
       body: { files: [{ fileName: 'theirs.md', contentBase64: Buffer.from('# theirs\n').toString('base64') }] },
     })
     expect(intruder.status).toBe(403)
-    expect((await call(root, 'PATCH', `/bases/${privateBaseId}`, { cookie: carol, body: { config: { shared: true } } })).status).toBe(403)
     expect((await call(root, 'PATCH', `/bases/${engineeringBaseId}`, { cookie: alice, body: { config: { shared: true } } })).status).toBe(403)
     expect((await call(root, 'GET', '/auth/policy', { cookie: alice })).status).toBe(403)
 

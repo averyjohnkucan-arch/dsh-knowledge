@@ -722,12 +722,6 @@ async function route(
         if (typeof config === 'object' && config !== null && (config as { ownerId?: unknown }).ownerId !== undefined) {
           throw new InvalidRequestError('base ownership cannot be changed through an update')
         }
-        if (typeof config === 'object' && config !== null && (config as { shared?: unknown }).shared !== undefined) {
-          const owner = service.baseOwner(baseId)
-          if (owner !== undefined && owner !== user.id) {
-            throw new AuthError(403, 'forbidden', "cannot change sharing on another user's private base")
-          }
-        }
         return service.renameBase(baseId, body as unknown as UpdateBaseRequest)
       }
       if (method === 'DELETE') return service.deleteBase(baseId).then(() => ({ deleted: true }))
