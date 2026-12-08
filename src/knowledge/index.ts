@@ -1345,6 +1345,12 @@ export class KnowledgeService extends Service {
 
   /** Create a base owned by the signed-in user (private unless later shared). */
   /** Whether this user owns the private base (readers may only write there). */
+  /** Owner of a private base, or undefined for shared catalogue entries. */
+  baseOwner(baseId: string): string | undefined {
+    const owner = this.requireStore().getBase(baseId)?.config?.ownerId
+    return owner === undefined || owner === '' ? undefined : owner
+  }
+
   baseOwnedBy(user: SessionUser, baseId: string): boolean {
     const base = this.requireStore().getBase(baseId)
     return base?.config?.ownerId !== undefined && base.config.ownerId === user.id
