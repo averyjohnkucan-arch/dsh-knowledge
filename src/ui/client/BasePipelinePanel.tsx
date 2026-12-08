@@ -27,6 +27,7 @@ const Line = ({ label, detail, value, color }: { label: string; detail: string; 
 export function BasePipelinePanel({ baseId }: { baseId: string }): JSX.Element | null {
   const [snapshot, setSnapshot] = useState<PipelineSnapshot | null>(null)
   const [failed, setFailed] = useState(false)
+  const [rebuilding, setRebuilding] = useState(false)
 
   useEffect(() => {
     let cancelled = false
@@ -62,6 +63,18 @@ export function BasePipelinePanel({ baseId }: { baseId: string }): JSX.Element |
   const current = snapshot.active[0] ?? null
   const failures = job?.errors ?? []
 
+  const rebuildMissingChunks = async (): Promise<void> => {
+    setRebuilding(true)
+    try {
+      await fetch(`/knowledge/bases/${encodeURIComponent(baseId)}/reindex`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ damagedOnly: true }),
+      })
+    } finally { setRebuilding(false) }
+  }
+
   return (
     <div style={{ border: '1px solid #e5e7eb', borderRadius: 10, padding: '10px 12px', margin: '10px 0 12px', background: '#fbfcfe' }}>
       <div style={{ fontSize: 12, fontWeight: 600, color: '#111827', marginBottom: 8 }}>Pipeline</div>
@@ -86,7 +99,16 @@ export function BasePipelinePanel({ baseId }: { baseId: string }): JSX.Element |
       )}
       {snapshot.embedding.chunkless > 0 && (
         <div style={{ marginTop: 10, padding: '8px 10px', borderRadius: 8, background: '#fef3c7', border: '1px solid #f59e0b', color: '#92400e', fontSize: 12 }}>
-          <strong>Index incomplete:</strong> {snapshot.embedding.chunkless} document(s) have no chunks. Run Reindex to rebuild their passages and vectors.
+          <strong>Index incomplete:</strong> {snapshot.embedding.chunkless} document(s) have no chunks.
+          {' '}
+          <button
+            type="button"
+            disabled={rebuilding}
+            onClick={() => { void rebuildMissingChunks() }}
+            style={{ marginLeft: 4, padding: '2px 8px', fontSize: 11.5, borderRadius: 6, border: '1px solid #b45309', background: '#fff7ed', color: '#7c2d12', cursor: rebuilding ? 'default' : 'pointer' }}
+          >
+            {rebuilding ? 'Starting…' : 'Rebuild missing chunks'}
+          </button>
         </div>
       )}
     </div>
