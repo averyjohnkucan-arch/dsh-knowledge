@@ -1368,6 +1368,33 @@ in a separate `DSH_HOME` before relying on it.
 
 ---
 
+### User administration (enable/disable and storage ceilings)
+
+The admin **Users** table lists every principal that has usage records or an
+explicit control entry, with searches, tokens, storage and last activity. Each
+row has **Enable/Disable** and a **Limit** column.
+
+- Disabling an AD account makes every authenticated request fail and blocks the
+  next sign-in (`403 account_disabled`). Existing sessions stop resolving
+  immediately; the user must be enabled again by an admin.
+- `storageLimitBytes` is enforced when a reader uploads files into their own
+  private base. The estimate is the same one shown in the admin table (source
+  characters + chunk text + vector allowance), so the number the admin sees is
+  the number enforced. Uploads that would exceed the ceiling return
+  `413 storage_quota_exceeded`.
+- Admin-created catalogue bases and directory imports run by an admin are not
+  quota-gated; quotas protect per-user private storage.
+
+API (requires the `settings` permission):
+
+```http
+GET   /knowledge/admin/users
+PATCH /knowledge/admin/users/<userId>
+      { "disabled": true }
+      { "storageLimitBytes": 5368709120 }   # 5 GiB
+      { "storageLimitBytes": null }          # clear the ceiling
+```
+
 ## 7. Active Directory integration
 
 AD mode is a deployment-level feature: `authMode: ad`. It provides domain
