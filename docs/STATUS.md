@@ -1,4 +1,4 @@
-# Status — 2026-12-08 (0.9.1 pre-release)
+# Status — 2026-12-08 (0.9.3 pre-release)
 
 ## Shipped and verified
 
@@ -16,21 +16,28 @@
 - **Retrieval policy**: auto modes every/first/manual, adaptive 1–6 passages,
   DB-first prompt, skills routing for document tasks (verified with a PDF edit
   request that never queried the KB).
-- **Access control**: AD mock sign-in, group policies, private bases with owner
-  isolation (list/search/raw/uploads) and automated HTTP tests; shared bases.
+- **Access control**: real Samba AD validated end-to-end on 0.9.1 (Kerberos
+  login, SMB ACL allow/deny, fail-closed hidden documents); group policies,
+  private bases with owner isolation and automated HTTP tests; admin-created
+  bases are shared catalogue entries.
+- **Security**: reader-supplied base config can no longer set provider/model
+  URLs; ownership takeover via PATCH rejected; constant-time credentials,
+  auth throttling, 2 MiB control bodies, loopback-only first-run setup.
 - **Admin/UI**: usage dashboard (table, pie, bars, sparkline, notifications),
   pipeline progress bars with ETA, notifications store, setup banner.
 - **Reliability**: delete cancels in-flight jobs before locking; startup
   rebuilds chunkless file documents; duplicate re-imports count as skipped.
-- **Tests**: 838 pass / 3 known environment failures; 0.9.1 pre-release with
+- **Install**: fresh profile installs without interactive build approval using
+  `allowBuilds: {onnxruntime-node: false, protobufjs: false}`; packaged
+  install → boot → base → import → search verified.
+- **Tests**: 843 pass / 3 known environment failures; 0.9.3 pre-release with
   tarball on GitHub (older releases untouched).
 
 ## Known limits / open work
 
-1. **50k Wikipedia import**: throughput is ~10 docs/min after the storage fix
-   (single-thread parse/chunk + serial iGPU embedding). At 1,570 docs this is
-   ~3 days of wall clock. The corpus is test data; the product itself scales
-   linearly now.
+1. **50k Wikipedia import**: throughput is ~14 docs/min after the storage fix
+   and length-ordered iGPU batching (single-thread orchestration + serial
+   embedding). The corpus is test data; the product itself scales linearly.
 2. **25 × 10 validation**: completed through the DSH session HTTP API
    (25 sessions, 10 questions each, real model turns): 250/250 turns produced
    knowledge-base citation links, and sampled citation URLs return HTTP 200.
