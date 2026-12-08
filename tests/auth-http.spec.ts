@@ -148,6 +148,7 @@ async function adFixture(): Promise<{
     users: {
       alice: { password: 'alice-pw', groups: ['KB-Readers'], paths: ['Engineering', 'Engineering/pub.md'] },
       bob: { password: 'bob-pw', groups: ['KB-Readers', 'KB-Admins'], paths: ['**'] },
+      carol: { password: 'carol-pw', groups: ['KB-Readers'], paths: ['**'] },
     },
   }))
   await writeFile(policy, JSON.stringify({
@@ -273,7 +274,20 @@ describe('HTTP authentication and ACLs (AD mock)', () => {
 
     // Readers may create a private base for themselves, but cannot administer
     // existing bases or read the raw policy file.
-    expect((await call(root, 'POST', '/bases', { cookie: alice, body: { name: 'reader-private' } })).status).toBe(200)
+    const privateBase = await call(root, 'POST', '/bases', { cookie: alice, body: { name: 'reader-private' } })
+    expect(privateBase.status).toBe(200)
+    const privateBaseId = (privateBase.body.value as { id: string }).id
+    const upload = await call(root, 'POST', `/bases/${privateBaseId}/files-batch`, {
+      cookie: alice,
+      body: { files: [{ fileName: 'mine.md', contentBase64: Buffer.from('# mine\n').toString('base64') }] },
+    })
+    expect(upload.status, JSON.stringify(upload.body)).toBe(200)
+    const carol = await login(root, 'carol', 'carol-pw')
+    const intruder = await call(root, 'POST', `/bases/${privateBaseId}/files-batch`, {
+      cookie: carol,
+      body: { files: [{ fileName: 'theirs.md', contentBase64: Buffer.from('# theirs\n').toString('base64') }] },
+    })
+    expect(intruder.status).toBe(403)
     expect((await call(root, 'PATCH', `/bases/${engineeringBaseId}`, { cookie: alice, body: { config: { shared: true } } })).status).toBe(403)
     expect((await call(root, 'GET', '/auth/policy', { cookie: alice })).status).toBe(403)
 
