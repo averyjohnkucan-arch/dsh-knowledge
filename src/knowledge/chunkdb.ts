@@ -304,7 +304,7 @@ export class ChunkDatabase implements RetrievalLane {
    * storage keeps the cosine loop on typed arrays. Invalidation stays
    * exact (per doc / per base), never a whole-store flush.
    */
-  private readonly vectorCache = new Map<string, Array<{ id: string; docId: string; vector: Float32Array; row: ChunkRow }>>()
+  private readonly vectorCache = new Map<string, Array<{ id: string; docId: string; vector: Float32Array }>>()
   /** `PRAGMA data_version` observed when each base's cache was loaded, so a
    *  write from another connection invalidates it instead of being invisible. */
   private readonly vectorCacheDataVersion = new Map<string, number>()
@@ -320,6 +320,7 @@ export class ChunkDatabase implements RetrievalLane {
    */
   private readonly documentCache = new Map<string, KnowledgeDocument>()
   private static readonly DOCUMENT_CACHE_LIMIT = 1000
+  private static readonly VECTOR_CACHE_LIMIT = 400_000
   private documentCacheDataVersion: number | undefined
 
   private static readonly SELECT_COLUMNS = 'chunk_id, doc_id, base_id, idx, text, heading, context, embedding, embedding_model, source_spans, processing_revision'
@@ -1311,20 +1312,63 @@ export class ChunkDatabase implements RetrievalLane {
     const query = embedding.length > 0 ? Float32Array.from(embedding) : null
     const allowed = filter?.docIds !== undefined ? new Set(filter.docIds) : undefined
     const excluded = new Set(filter?.excludeDocIds)
-    const scored: LaneHit[] = []
+    const scored: Array<{ id: string; score: number }> = []
     let total = 0
     let scanned = 0
     for (const baseId of scope) {
+      const cached = this.vectorScanOrCache(baseId, query, allowed, excluded, limit, deadlineAt)
+      if (cached !== undefined) {
+        total += cached.total
+        for (const hit of cached.scored) scored.push(hit)
+        continue
+      }
       for (const entry of this.ensureVectorCache(baseId)) {
         if ((scanned++ & 255) === 0) throwIfDeadlineExpired(deadlineAt)
         if ((allowed !== undefined && !allowed.has(entry.docId)) || excluded.has(entry.docId)) continue
         total += 1
         if (query === null || entry.vector.length !== query.length) continue
-        scored.push({ ...rowToChunk(entry.row), score: cosineFloat32(query, entry.vector) })
+        scored.push({ id: entry.id, score: cosineFloat32(query, entry.vector) })
       }
     }
     scored.sort((a, b) => b.score - a.score)
-    return { total, hits: scored.slice(0, limit) }
+    // Materialize only the winners: candidate rows can be numerous and their
+    // text must not be duplicated by the vector cache.
+    const hits: LaneHit[] = []
+    for (const candidate of scored.slice(0, limit)) {
+      const chunk = this.getChunk(candidate.id)
+      if (chunk !== undefined) hits.push({ ...chunk, score: candidate.score })
+    }
+    return { total, hits }
+  }
+
+  /** Large bases skip the in-memory vector cache: a 50k-document library
+   *  would otherwise need tens of gigabytes of Float32 vectors. The streaming
+   *  path keeps only ids and scores, trading latency for a bounded heap. */
+  private vectorScanOrCache(
+    baseId: string,
+    query: Float32Array | null,
+    allowed: Set<string> | undefined,
+    excluded: Set<string>,
+    limit: number,
+    deadlineAt: number | undefined,
+  ): { total: number; scored: Array<{ id: string; score: number }> } | undefined {
+    const count = (this.db.prepare('SELECT count(*) AS n FROM chunk WHERE base_id = ? AND embedding IS NOT NULL').get(baseId) as { n: number }).n
+    if (count <= ChunkDatabase.VECTOR_CACHE_LIMIT) return undefined
+    const scored: Array<{ id: string; score: number }> = []
+    let total = 0
+    let scanned = 0
+    const statement = this.db.prepare('SELECT chunk_id, doc_id, embedding FROM chunk WHERE base_id = ? AND embedding IS NOT NULL')
+    for (const row of statement.iterate(baseId) as Iterable<{ chunk_id: string; doc_id: string; embedding: Buffer | null }>) {
+      if ((scanned++ & 255) === 0) throwIfDeadlineExpired(deadlineAt)
+      if ((allowed !== undefined && !allowed.has(row.doc_id)) || excluded.has(row.doc_id)) continue
+      total += 1
+      if (query === null) continue
+      const vector = decodeEmbeddingFloat32(row.embedding)
+      if (vector === undefined || vector.length !== query.length) continue
+      scored.push({ id: row.chunk_id, score: cosineFloat32(query, vector) })
+    }
+    scored.sort((a, b) => b.score - a.score)
+    return { total, scored: scored.slice(0, limit) }
   }
 
   /** Lazy-load a base's vectors into the cache (SQL once, then in-memory).
@@ -1333,7 +1377,7 @@ export class ChunkDatabase implements RetrievalLane {
    *  re-embeds chunks cannot leave this lane serving vectors for rows that are
    *  gone — the "resurrect a deleted document" failure. Own writes do not bump
    *  it, which is why the local write paths still update the cache in place. */
-  private ensureVectorCache(baseId: string): Array<{ id: string; docId: string; vector: Float32Array; row: ChunkRow }> {
+  private ensureVectorCache(baseId: string): Array<{ id: string; docId: string; vector: Float32Array }> {
     const dataVersion = this.readPragmaInt('data_version')
     const cached = this.vectorCache.get(baseId)
     if (cached !== undefined && this.vectorCacheDataVersion.get(baseId) === dataVersion) return cached
@@ -1343,9 +1387,9 @@ export class ChunkDatabase implements RetrievalLane {
     const entries = rows
       .map(row => {
         const vector = decodeEmbeddingFloat32(row.embedding)
-        return vector !== undefined ? { id: row.chunk_id, docId: row.doc_id, vector, row } : undefined
+        return vector !== undefined ? { id: row.chunk_id, docId: row.doc_id, vector } : undefined
       })
-      .filter((entry): entry is { id: string; docId: string; vector: Float32Array; row: ChunkRow } => entry !== undefined)
+      .filter((entry): entry is { id: string; docId: string; vector: Float32Array } => entry !== undefined)
     this.vectorCache.set(baseId, entries)
     this.vectorCacheDataVersion.set(baseId, dataVersion)
     return entries
@@ -1360,7 +1404,7 @@ export class ChunkDatabase implements RetrievalLane {
       if (index >= 0) list.splice(index, 1)
       return
     }
-    const entry = { id: chunk.id, docId: chunk.docId, vector: Float32Array.from(chunk.embedding), row: toChunkRow(chunk) }
+    const entry = { id: chunk.id, docId: chunk.docId, vector: Float32Array.from(chunk.embedding) }
     if (index >= 0) list[index] = entry
     else list.push(entry)
   }
