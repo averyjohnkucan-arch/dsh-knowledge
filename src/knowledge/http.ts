@@ -298,6 +298,10 @@ function requiredPermission(method: string, segments: string[]): Permission | un
   ].includes(first)
   if (isReadOnlyGet) return 'read'
   if (method === 'POST' && first === 'search' && segments.length === 1) return 'read'
+  // Any signed-in reader may create their own private base; administration of
+  // other bases still requires `settings`.
+  if (method === 'POST' && first === 'bases' && segments.length === 1) return 'read'
+  if (method === 'POST' && first === 'bases' && segments[2] === 'files-batch') return 'read'
   if (['local-models', 'local-ocr', 'local-ollama', 'processors', 'model-suggestions', 'probe-embedding-dimensions'].includes(first)) {
     return 'models'
   }
@@ -657,7 +661,11 @@ async function route(
             throw new InvalidRequestError('SharePoint/OneDrive is not configured: set the tenant id, client id and client secret in the knowledge settings')
           }
         }
-        return service.createBaseFor(user, body as unknown as CreateBaseRequest)
+        const raw = body as unknown as CreateBaseRequest
+        const request: CreateBaseRequest = user.permissions.includes('settings')
+          ? raw
+          : { ...raw, config: { ...(raw.config ?? {}), shared: false, ownerId: user.id } }
+        return service.createBaseFor(user, request)
       }
       return undefined
     }
@@ -682,6 +690,9 @@ async function route(
       }
       if (segments[2] === 'reindex' && method === 'POST') return service.startReindexBase(baseId)
       if (segments[2] === 'files-batch' && method === 'POST') {
+        if (!user.permissions.includes('settings') && !service.baseOwnedBy(user, baseId)) {
+          throw new AuthError(403, 'forbidden', 'You can only add files to your own private base')
+        }
         const bodyRequest = body as Partial<AddFilesRequest>
         // A malformed body is a client mistake, not a missing endpoint: returning
         // `undefined` here fell through to the "no route" 404, which sends the

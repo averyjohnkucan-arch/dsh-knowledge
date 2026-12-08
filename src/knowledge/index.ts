@@ -1335,6 +1335,12 @@ export class KnowledgeService extends Service {
   }
 
   /** Create a base owned by the signed-in user (private unless later shared). */
+  /** Whether this user owns the private base (readers may only write there). */
+  baseOwnedBy(user: SessionUser, baseId: string): boolean {
+    const base = this.requireStore().getBase(baseId)
+    return base?.config?.ownerId !== undefined && base.config.ownerId === user.id
+  }
+
   async createBaseFor(user: SessionUser | undefined, request: CreateBaseRequest): Promise<KnowledgeBase> {
     const ownerId = this.authMode !== 'none' && user !== undefined ? user.id : undefined
     return this.createBase(ownerId === undefined ? request : { ...request, config: { ...(request.config ?? {}), ownerId } })
