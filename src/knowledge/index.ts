@@ -1344,7 +1344,8 @@ export class KnowledgeService extends Service {
   }
 
   async createBaseFor(user: SessionUser | undefined, request: CreateBaseRequest): Promise<KnowledgeBase> {
-    const ownerId = this.authMode !== 'none' && user !== undefined ? user.id : undefined
+    const ownerId =
+      this.authMode !== 'none' && user !== undefined && !user.permissions.includes('settings') ? user.id : undefined
     return this.createBase(ownerId === undefined ? request : { ...request, config: { ...(request.config ?? {}), ownerId } })
   }
 

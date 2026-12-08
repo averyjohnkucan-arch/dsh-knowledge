@@ -298,6 +298,13 @@ describe('HTTP authentication and ACLs (AD mock)', () => {
 
     const bob = await login(root, 'bob', 'bob-pw')
     expect((await call(root, 'GET', '/auth/policy', { cookie: bob })).status).toBe(200)
+
+    // Admin-created bases are catalog entries, not private to the admin.
+    const adminBase = await call(root, 'POST', '/bases', { cookie: bob, body: { name: 'admin-catalog' } })
+    expect(adminBase.status).toBe(200)
+    const adminBaseId = (adminBase.body.value as { id: string }).id
+    const aliceBases = await call(root, 'GET', '/bases', { cookie: alice })
+    expect((aliceBases.body.value as Array<{ id: string }>).map(base => base.id)).toContain(adminBaseId)
     expect((await call(root, 'GET', '/config', { cookie: bob })).status).toBe(200)
 
     // Admin marks the base shared: alice now sees the previously hidden file.
