@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.5
+
+- Fix: memory — the document payload cache is a bounded LRU (1,000 entries) and directory import no longer retains full documents in memory, preventing heap exhaustion on multi-thousand-document libraries.
+- Tests: 843 passing (3 known environment failures).
+
+
 ## 0.9.4
 
 - Fix: automatic chunk repair and interrupted-import resume are bounded by the documents they would reindex, so startup no longer floods the embedder during a large import.
