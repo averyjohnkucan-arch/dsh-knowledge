@@ -1,7 +1,7 @@
 # dsh-knowledge 0.8.x: user, administrator, and developer guide
 
 This guide describes the plugin as implemented in this checkout (`package.json`
-version `0.8.1`, branch `ovis-integration`). **Review snapshot:** HEAD
+version `0.9.0`, branch `ovis-integration`). **Review snapshot:** HEAD
 `5ec5372` (`5ec53727ff8a2c006c3b398a12a7e9055c0a7cd2`), 2026-12-07 13:11 PT,
 with a dirty working tree: a parallel code-review loop was landing changes in
 `src/` and `tests/` while this guide was written. Findings describe that
@@ -33,7 +33,7 @@ says so instead of presenting it as verified.
 
 ### 0.2 Version and artifacts
 
-- Package version: `0.8.1` (`package.json`).
+- Package version: `0.9.0` (`package.json`).
 - Bundle patch: `cordis.patch.yml` inserts the three rows and deployment
   defaults.
 - Client bundle: `lib/client.js`, built from `src/ui/client/index.tsx` and
@@ -361,7 +361,7 @@ to `true` unless the OCR path changes.
 dsh plugin --profile kb-test add dsh-knowledge
 
 # 2. If testing a locally packed candidate:
-dsh plugin --profile kb-test add ./dsh-knowledge-0.8.1.tgz
+dsh plugin --profile kb-test add ./dsh-knowledge-0.9.0.tgz
 
 # 3. Start the profile's Web service, then open its URL and refresh the page.
 ```
