@@ -73,3 +73,30 @@ over.
 `VACUUM INTO` on the live database produces a consistent copy while the service
 is running. Verified on 2026-12-08 during active import: a 2.0 GB copy contained
 the same 257,601 chunks and 4,585 documents as the live base at that moment.
+
+## Disk writes
+
+Idle stores do not write. The 30-second timer only checkpoints when the WAL has
+more than 64 MiB of committed pages; `wal_autocheckpoint` is off so checkpoints
+happen in one batch instead of every 32 MiB.
+
+Measured on 2026-12-08 during a damaged-document rebuild (`/proc/<pid>/io`,
+`write_bytes` delta, `documentCount` 5,695):
+
+| Condition | Chunks added | Bytes written | Per chunk | Net DB growth |
+|---|---:|---:|---:|---:|
+| 30 s idle | 0 | 0 | 0 | 0 |
+| 60 s rebuild, 16 MiB checkpoint threshold | 173 | 26 MB | ~150 KiB | ~6 KiB |
+| 60 s rebuild, checkpoints batched at 64 MiB | 621 | 58 MB | ~96 KiB | ~6 KiB |
+
+Net storage growth is the useful number: roughly 6 KiB per chunk (text, 4 KiB
+float32 vector, FTS row, document payload). Physical writes are several times
+that because each commit appends to the WAL and the later checkpoint copies the
+dirty pages into the main file, and because the trigram FTS index rewrites
+posting pages as chunks are inserted. Batching checkpoints cut write volume by
+about 40 percent at the same net growth.
+
+The remaining amplification is the FTS5 trigram index. Deferring FTS inserts
+during a bulk rebuild and rebuilding the index once at the end would cut writes
+further, at the cost of keeping lexical search stale until the rebuild finishes.
+That tradeoff is not implemented; lexical search stays current at all times.

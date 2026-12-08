@@ -23,7 +23,7 @@
 
 import { createHash } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, statSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -340,12 +340,20 @@ export class ChunkDatabase implements RetrievalLane {
 
   private static readonly SELECT_COLUMNS = 'chunk_id, doc_id, base_id, idx, text, heading, context, embedding, embedding_model, source_spans, processing_revision'
 
+  private readonly path: string
+
   constructor(path: string) {
     mkdirSync(dirname(path), { recursive: true })
+    this.path = path
     this.db = new DatabaseSync(path)
     this.db.exec('PRAGMA journal_mode = WAL')
     this.db.exec('PRAGMA synchronous = NORMAL')
     this.db.exec('PRAGMA foreign_keys = OFF')
+    // Keep write amplification and SSD churn bounded: checkpoint in larger
+    // batches instead of every ~4 MB of WAL pages.
+    this.db.exec('PRAGMA wal_autocheckpoint = 0')
+    this.db.exec('PRAGMA journal_size_limit = 268435456')
+    this.db.exec('PRAGMA temp_store = MEMORY')
     // Surface a damaged database before any write path touches it. A failed
     // quick_check is repair work for an operator, never something to fix by
     // rewriting indexes over possibly corrupt pages.
@@ -1595,8 +1603,15 @@ export class ChunkDatabase implements RetrievalLane {
 
   /** Fold the WAL into the main database file. Without this a machine reboot
    *  can leave committed chunk rows stranded in an unreadable WAL. */
-  checkpoint(): void {
+  checkpoint(force = false): void {
     try {
+      if (!force) {
+        // The timer runs every 30 s. Skip a checkpoint unless the WAL has
+        // accumulated real work, so an idle store does no disk writes and an
+        // active import checkpoints megabytes at a time rather than pages.
+        const size = statSync(`${this.path}-wal`, { throwIfNoEntry: false })?.size ?? 0
+        if (size < 64 * 1024 * 1024) return
+      }
       this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
     } catch (error) {
       console.warn(`dsh-knowledge: WAL checkpoint failed: ${error instanceof Error ? error.message : String(error)}`)
@@ -1604,7 +1619,7 @@ export class ChunkDatabase implements RetrievalLane {
   }
 
   close(): void {
-    this.checkpoint()
+    this.checkpoint(true)
     this.db.close()
   }
 }
