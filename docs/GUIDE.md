@@ -193,7 +193,8 @@ Default filesystem layout (all relative to `DSH_HOME`, which defaults to
 | `storages/knowledge-chunks.sqlite` | chunk database; WAL mode, so `-wal` and `-shm` are part of a consistent copy |
 | `storages/knowledge-raw/<baseId>/...` | original uploaded/path/file bytes |
 | `storages/knowledge-artifacts/<baseId>/<docId>/<revision>/...` | parsed manifests, blocks, assets |
-| `storages/knowledge-markdown-v1/ocr/ocr3` | OvisOCR3 managed install auto-discovered by `src/knowledge/ovis.ts` |
+| `storages/knowledge-ocr3/ocr3` | Managed OvisOCR3 install created by the plugin (`ocrInstallDir` overrides); auto-discovered and preferred over the legacy path |
+| `storages/knowledge-markdown-v1/ocr/ocr3` | Legacy OvisOCR3 install; discovered read-only and never written or removed |
 | `cache/dsh-knowledge/local-models/<model>` | default local embedding/rerank cache (`localModelCacheDir` empty) |
 | `storages/knowledge-chunks.sqlite` directory + `mineru-management.json` | managed MinerU state |
 
@@ -1155,12 +1156,25 @@ populated base's embedding model is rejected until the base is rebuilt.
 
 ### 6.5 OCR: OvisOCR3
 
-- Scanned/empty-text PDFs use the managed OvisOCR3 pipeline, auto-discovered at
-  `<DSH_HOME>/storages/knowledge-markdown-v1/ocr/ocr3`:
-  `releases/<id>/venv/bin/python` and `models/<id>/ovisocr3-installed.json`.
-- There is nothing to download from the plugin. `downloadOcrModels` and
-  `removeOcrModels` throw `ocr_managed`; the Local Models section shows an
-  install/status message instead of a download button.
+- Scanned/empty-text PDFs use the OvisOCR3 pipeline. Discovery checks the
+  managed root first (`ocrInstallDir`, default
+  `<DSH_HOME>/storages/knowledge-ocr3/ocr3`), then the legacy install at
+  `<DSH_HOME>/storages/knowledge-markdown-v1/ocr/ocr3`. A managed release is
+  preferred; the legacy install is never written or removed.
+- **Install OCR pipeline** (Settings → Local Models, or the global Knowledge
+  settings) downloads the pinned worker wheel, model manifest and requirements
+  lock, verifies their byte counts and SHA-256 against
+  `src/runtime/ocr3/release.json`, installs a private `uv`/CPython 3.12, then
+  runs the wheel's resumable model installer and a `doctor` check. A verified
+  existing copy in the HF hub/ovisocr3 cache (or `DSH_KNOWLEDGE_OCR3_MODEL_DIR`)
+  is linked instead of re-downloaded. The pinned payload is about 1.7 GB and
+  requires Linux x86-64 + a compatible CUDA/vLLM host (see the pin's hardware
+  profile).
+- `GET /knowledge/ocr/install-status`, `POST /knowledge/ocr/install`,
+  `POST /knowledge/ocr/install/cancel`, `DELETE /knowledge/ocr/remove` require
+  the `settings` permission. Installs run in the background (2 s polling),
+  are cancellable, and only become discoverable after the atomic
+  `releases/<worker sha256>/runtime.json` receipt lands.
 - The pipeline is an external managed install; the plugin spawns
   `python -m ovisocr3_pipeline worker --model-dir ...` and sends one PDF at a
   time (15-minute timeout). The worker is serialized; concurrent imports wait.

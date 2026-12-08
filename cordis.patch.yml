@@ -29,6 +29,9 @@
         # Local-model cache root; empty = <DSH_HOME>/cache/dsh-knowledge/local-models
         # (e.g. set to D:\models\dsh-knowledge to put weights on another drive).
         localModelCacheDir: ''
+        # Managed OvisOCR3 install root; empty = <DSH_HOME>/storages/knowledge-ocr3/ocr3.
+        # The legacy knowledge-markdown-v1/ocr/ocr3 install is only discovered.
+        ocrInstallDir: ''
         # Authentication for the panel/API: none (trusted local, default),
         # local (scrypt admin password), or ad (Kerberos + Samba LDAP groups).
         # See docs/authentication.md.

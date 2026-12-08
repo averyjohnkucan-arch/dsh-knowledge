@@ -13,6 +13,7 @@ import { mimeTypeForFileName } from './parse.js'
 import type { ConfigOverrides } from './domain.js'
 import { EvidenceRequestError } from './evidence.js'
 import { DeploymentError } from './mineru-deployment-plan.js'
+import { OcrInstallError } from './ocr3-release.js'
 import { requireLocalManagement } from './mineru-management-security.js'
 import { isValidDocumentId } from './citations.js'
 import { AuthError } from './auth/service.js'
@@ -115,6 +116,10 @@ async function handleRequest(service: KnowledgeService, req: IncomingMessage, re
       return
     }
     if (error instanceof DeploymentError) {
+      writeJson(res, error.status, { ok: false, error: { code: error.code, message: error.message } })
+      return
+    }
+    if (error instanceof OcrInstallError) {
       writeJson(res, error.status, { ok: false, error: { code: error.code, message: error.message } })
       return
     }
@@ -296,6 +301,8 @@ function requiredPermission(method: string, segments: string[]): Permission | un
   if (['local-models', 'local-ocr', 'local-ollama', 'processors', 'model-suggestions', 'probe-embedding-dimensions'].includes(first)) {
     return 'models'
   }
+  // Managed OvisOCR3 installation is machine-wide administration.
+  if (first === 'ocr') return 'settings'
   if (segments[0] === 'bases' && ['import-directory', 'import-directory-tree', 'import-path'].includes(segments[2] ?? '')) {
     return 'sync'
   }
@@ -473,6 +480,17 @@ async function route(
     if (segments[1] === 'migrate' && method === 'POST') {
       return service.migrateLocalModels(typeof body.to === 'string' ? body.to : '')
     }
+    return undefined
+  }
+
+  // /ocr/install-status, /ocr/install, /ocr/install/cancel, /ocr/remove —
+  // managed OvisOCR3 installation (the legacy `local-ocr` routes remain for
+  // older clients but no longer download anything).
+  if (segments[0] === 'ocr') {
+    if (segments.length === 2 && segments[1] === 'install-status' && method === 'GET') return service.getOcrInstallStatus()
+    if (segments.length === 2 && segments[1] === 'install' && method === 'POST') return service.startOcrInstall()
+    if (segments.length === 3 && segments[1] === 'install' && segments[2] === 'cancel' && method === 'POST') return service.cancelOcrInstall()
+    if (segments.length === 2 && segments[1] === 'remove' && method === 'DELETE') return service.removeOcrInstall()
     return undefined
   }
 

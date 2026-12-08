@@ -78,6 +78,19 @@ export type KnowledgeKey =
   | 'ocrDesc'
   | 'ocrDownload'
   | 'ocrRemove'
+  | 'ocrInstall'
+  | 'ocrRemovePipeline'
+  | 'ocrConfirmRemove'
+  | 'ocrStateIdle'
+  | 'ocrStateDownloading'
+  | 'ocrStateVerifying'
+  | 'ocrStateInstalling'
+  | 'ocrStateReady'
+  | 'ocrStateDetected'
+  | 'ocrStateError'
+  | 'ocrLegacyDetectedHint'
+  | 'ocrInstallDir'
+  | 'ocrInstallDirHint'
   | 'processorBuiltinDesc'
   | 'processorMineruDesc'
   | 'perBaseHint'
@@ -535,10 +548,23 @@ export const zh: Record<KnowledgeKey, string> = {
   pdfTooLarge: '文件超过 100MB，无法内嵌预览，请右键下载查看',
   pdfPreviewFailed: 'PDF 预览加载失败',
   ocrTitle: 'OvisOCR3 扫描件识别',
-  ocrDesc: '已调优的 OvisOCR3 管道会把扫描版 PDF 转成带页码的 Markdown；自动从现有安装中发现，无需下载模型或选择引擎。',
+  ocrDesc: '已调优的 OvisOCR3 管道会把扫描版 PDF 转成带页码的 Markdown。可由本插件下载固定版本并校验哈希；已存在的 legacy 安装会被自动识别，且不会被改写。',
   ocrDownload: '下载 OCR 模型',
   ocrRemove: '删除 OCR 模型',
-  processorBuiltinDesc: '内置处理器：本地解析全部支持格式；扫描件 PDF 在下载 OCR 模型后自动识别（设置 → 本地模型）',
+  ocrInstall: '安装 OCR 管线',
+  ocrRemovePipeline: '移除 OCR 管线',
+  ocrConfirmRemove: '再次点击确认移除',
+  ocrStateIdle: '未安装',
+  ocrStateDownloading: '下载中',
+  ocrStateVerifying: '校验中',
+  ocrStateInstalling: '安装中',
+  ocrStateReady: '就绪',
+  ocrStateDetected: '已检测到',
+  ocrStateError: '安装失败',
+  ocrLegacyDetectedHint: '已检测到既有安装（legacy）。托管安装不会覆盖或移除它，因此这里不提供安装按钮。',
+  ocrInstallDir: '安装目录',
+  ocrInstallDirHint: '留空使用 <DSH_HOME>/storages/knowledge-ocr3/ocr3。安装会下载约 1.7GB 的固定版本模型并创建独立 Python 环境；不会改动 legacy 安装。',
+  processorBuiltinDesc: '内置处理器：本地解析全部支持格式；扫描件 PDF 由 OvisOCR3 自动识别（可在设置中安装固定版本管线）',
   processorMineruDesc: 'PDF 会上传到配置的 MinerU 云服务，失败可回退本地解析并记录警告。在 mineru.net 获取 API Key。',
   perBaseHint: '留空则使用全局设置',
   scopeBase: '当前知识库',
@@ -1000,10 +1026,23 @@ export const en: Record<KnowledgeKey, string> = {
   pdfTooLarge: 'File exceeds 100MB — cannot preview inline; download it to view',
   pdfPreviewFailed: 'Failed to load PDF preview',
   ocrTitle: 'OvisOCR3 OCR',
-  ocrDesc: 'The tuned OvisOCR3 pipeline converts scanned PDFs to page-anchored Markdown. It is detected from the existing install; no model download or provider choice here.',
+  ocrDesc: 'The tuned OvisOCR3 pipeline converts scanned PDFs to page-anchored Markdown. This plugin can install a pinned, hash-verified release; an existing legacy install is detected and never modified.',
   ocrDownload: 'Download OCR models',
   ocrRemove: 'Remove OCR models',
-  processorBuiltinDesc: 'Built-in processor: parses every supported format locally; scanned PDFs are OCRed automatically once the OCR models are downloaded (Settings → Local Models)',
+  ocrInstall: 'Install OCR pipeline',
+  ocrRemovePipeline: 'Remove OCR pipeline',
+  ocrConfirmRemove: 'Click again to confirm removal',
+  ocrStateIdle: 'Not installed',
+  ocrStateDownloading: 'Downloading',
+  ocrStateVerifying: 'Verifying',
+  ocrStateInstalling: 'Installing',
+  ocrStateReady: 'Ready',
+  ocrStateDetected: 'Detected',
+  ocrStateError: 'Install failed',
+  ocrLegacyDetectedHint: 'An existing legacy install is detected. The managed installer never overwrites or removes it, so no install button is shown.',
+  ocrInstallDir: 'Install directory',
+  ocrInstallDirHint: 'Leave empty for <DSH_HOME>/storages/knowledge-ocr3/ocr3. Installation downloads about 1.7 GB of pinned model data and creates a private Python environment; the legacy install is never touched.',
+  processorBuiltinDesc: 'Built-in processor: parses every supported format locally; scanned PDFs are OCRed by OvisOCR3 (install the pinned pipeline in Settings)',
   processorMineruDesc: 'PDFs are uploaded to the configured MinerU cloud service. Failures may fall back to local parsing with a recorded warning. Get an API key at mineru.net.',
   perBaseHint: 'Leave empty to use global settings',
   scopeBase: 'This base',

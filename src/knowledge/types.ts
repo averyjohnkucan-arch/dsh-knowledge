@@ -502,6 +502,11 @@ export interface KnowledgeConfig {
   readonly urlRefreshHours: number
   /** Local-model cache root; empty = `<DSH_HOME>/cache/dsh-knowledge/local-models`. */
   readonly localModelCacheDir: string
+  /**
+   * Managed OvisOCR3 install root (the `ocr3` directory);
+   * empty = `<DSH_HOME>/storages/knowledge-ocr3/ocr3`.
+   */
+  readonly ocrInstallDir: string
   /** Image/table captioning: `off` / `openai` (vision chat API) / `ollama` (local VLM). */
   readonly imageCaptionProvider: 'off' | 'openai' | 'ollama'
   /** Captioning model id (OpenAI-compatible vision model, or an Ollama VLM like llava / qwen2.5vl). */

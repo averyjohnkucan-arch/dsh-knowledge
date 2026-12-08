@@ -264,6 +264,23 @@ export interface LocalModelStatus {
   loadDurationMs?: number
 }
 
+/** Managed OvisOCR3 install state exposed by `/knowledge/ocr/install-status`. */
+export type OcrInstallState = 'idle' | 'downloading' | 'verifying' | 'installing' | 'ready' | 'error'
+
+export interface OcrInstallStatus {
+  state: OcrInstallState
+  /** 0–100. */
+  progress: number
+  receivedBytes: number
+  totalBytes: number
+  message: string
+  root: string
+  /** Ready install owned by this plugin (removal is allowed). */
+  managed: boolean
+  /** The previous plugin's install is present (detected, never installed/removed here). */
+  legacyDetected: boolean
+}
+
 export interface ModelSuggestions {
   embedding: string[]
   local: string[]
@@ -331,6 +348,7 @@ export interface KnowledgeConfig {
   imageCaptionBaseUrl: string
   imageCaptionApiKey: string
   localModelCacheDir: string
+  ocrInstallDir: string
   siblingChunks: number
   hfEndpoint: string
   mineruPythonIndexUrl?: string
@@ -650,6 +668,24 @@ export class KnowledgeApi {
 
   getOcrStatus(): Promise<{ status: string; progress: number; message: string }> {
     return this.call('GET', '/local-ocr')
+  }
+
+  /** Managed OvisOCR3 installer API (settings permission on the host). */
+  getOcrInstallStatus(): Promise<OcrInstallStatus> {
+    return this.call('GET', '/ocr/install-status')
+  }
+
+  installOcr(): Promise<OcrInstallStatus> {
+    return this.call('POST', '/ocr/install', {})
+  }
+
+  cancelOcrInstall(): Promise<OcrInstallStatus> {
+    return this.call('POST', '/ocr/install/cancel', {})
+  }
+
+  removeOcrInstall(): Promise<{ removed: boolean; root: string }> {
+    // Deleting ~1.8 GB can take a while on a cold filesystem.
+    return this.call('DELETE', '/ocr/remove', undefined, 120_000)
   }
 
   downloadOcr(): Promise<{ status: string; progress: number; message: string }> {

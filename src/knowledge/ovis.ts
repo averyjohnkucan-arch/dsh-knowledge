@@ -6,17 +6,14 @@
  * @module dsh-knowledge/knowledge/ovis
  */
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { existsSync, readdirSync } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { homedir, tmpdir } from 'node:os'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ocrError } from './ocr-protocol.js'
+import { findLegacyOcr3Install, findManagedOcr3Install, ocr3RootGeneration, type OcrInstall } from './ocr3-release.js'
 
-export interface OvisInstall {
-  python: string
-  packageDir: string
-  modelDir: string
-}
+/** @deprecated Name kept for the existing public surface; see {@link OcrInstall}. */
+export type OvisInstall = OcrInstall
 
 export interface OvisPage {
   page: number
@@ -30,44 +27,35 @@ export interface OvisResult {
 
 const CACHE_MS = 30_000
 let cached: { at: number; install?: OvisInstall } | undefined
+let cachedKey = ''
 
-function dshHome(): string {
-  return process.env.DSH_HOME ?? join(homedir(), '.dsh')
-}
-
-/** Locate the managed install created by the previous plugin, if present. */
+/**
+ * Locate an OvisOCR3 install. A ready managed release (this plugin's installer)
+ * is preferred over the previous plugin's legacy install. The configured
+ * managed root is part of the cache key so changing `ocrInstallDir` takes
+ * effect immediately.
+ */
 export function findOvisInstall(): OvisInstall | undefined {
   const now = Date.now()
-  if (cached !== undefined && now - cached.at < CACHE_MS) return cached.install
+  const key = (process.env.DSH_HOME ?? '') + '|' + ocr3RootGeneration()
+  if (cached !== undefined && now - cached.at < CACHE_MS && cachedKey === key) return cached.install
   let install: OvisInstall | undefined
-  const root = join(dshHome(), 'storages', 'knowledge-markdown-v1', 'ocr', 'ocr3')
   try {
-    const releases = readdirSync(join(root, 'releases'))
-    const modelIds = readdirSync(join(root, 'models'))
-    const modelDir = modelIds
-      .map(id => join(root, 'models', id))
-      .find(dir => existsSync(join(dir, 'ovisocr3-installed.json')))
-    if (modelDir !== undefined) {
-      for (const id of releases) {
-        const release = join(root, 'releases', id)
-        const python = join(release, 'venv', 'bin', 'python')
-        const packageDir = join(release, 'package')
-        if (existsSync(python) && existsSync(join(packageDir, 'ovisocr3_pipeline'))) {
-          install = { python, packageDir, modelDir }
-          break
-        }
-      }
-    }
+    install = findManagedOcr3Install()
   } catch {
+    // An invalid configured root must not disable a usable legacy install.
     install = undefined
   }
+  install ??= findLegacyOcr3Install()
   cached = { at: now, install }
+  cachedKey = key
   return install
 }
 
 /** Drop the 30 s discovery cache (tests that install a fixture mid-run). */
 export function resetOvisInstallCache(): void {
   cached = undefined
+  cachedKey = ''
 }
 
 export function isOvisAvailable(): boolean {

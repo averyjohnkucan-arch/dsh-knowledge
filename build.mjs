@@ -130,6 +130,12 @@ mkdirSync('lib/runtime/ad', { recursive: true })
 copyFileSync('src/runtime/ad/check_access.py', 'lib/runtime/ad/check_access.py')
 mkdirSync('lib/runtime/embed', { recursive: true })
 copyFileSync('src/runtime/embed/ov_embed.py', 'lib/runtime/embed/ov_embed.py')
+// OvisOCR3 installer pins. The host bundle reads these next to itself at
+// runtime (`lib/runtime/ocr3/`), so a packed install needs the files copied;
+// source checkouts read the `src/runtime/ocr3/` copies instead.
+mkdirSync('lib/runtime/ocr3', { recursive: true })
+copyFileSync('src/runtime/ocr3/release.json', 'lib/runtime/ocr3/release.json')
+copyFileSync('src/runtime/ocr3/bootstrap.json', 'lib/runtime/ocr3/bootstrap.json')
 
 // Client: the platform modules the shell shares into the frozen module table.
 const clientExternal = [

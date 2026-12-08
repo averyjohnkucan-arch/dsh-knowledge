@@ -12,6 +12,7 @@ import type { BaseConfig, BaseSummary, EmbeddingProvider, KnowledgeConfig, Knowl
 import { accentSoft, C, style } from './theme.js'
 import { IconRefresh } from './icons.js'
 import { ModelRuntimeStatus } from './ModelRuntimeStatus.js'
+import { OcrInstallCard } from './OcrInstallCard.js'
 import { WORKING_CONFIG_EVENT } from './working-collapse-model.js'
 import type { KnowledgeKey, Translate } from './locales.js'
 
@@ -539,6 +540,9 @@ export function RagConfigPanel(props: PanelProps): JSX.Element {
               </div>
             )}
           </div>
+          {/* Managed OCR is machine-wide, so it belongs to the global
+              defaults rather than a per-base override. */}
+          {scope === 'global' && <OcrInstallCard api={api} t={t} compact />}
         </Section>
 
         {/* 嵌入模型 */}

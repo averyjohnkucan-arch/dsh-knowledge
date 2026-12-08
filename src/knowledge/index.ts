@@ -49,7 +49,9 @@ import type { LocalModelStatus } from './embed.js'
 import { cancelLocalModelDownload, deleteLocalModel, downloadLocalModel, hasActiveLocalRerankDownload, listLocalModels, LOCAL_MODELS, registerCustomLocalReranker, selfTestLocalModel } from './localModels.js'
 import type { LocalModelSummary } from './localModels.js'
 import { disposeLocalRerankProcess, setLocalRerankIdleTimeoutMs } from './local-rerank.js'
-import { downloadOcrModels, disposeOcrWorker, getOcrModelStatus, removeOcrModels, type OcrModelStatus } from './ocr.js'
+import { downloadOcrModels, disposeOcrWorker, removeOcrModels, type OcrModelStatus } from './ocr.js'
+import { Ocr3Installer, type OcrInstallStatus } from './ocr3-installer.js'
+import { OcrInstallError, resolveOcr3Root, setConfiguredOcr3Root } from './ocr3-release.js'
 import { fetchUrlDocument } from './url-document.js'
 import { knowledgeRoute } from './http.js'
 import { AccessController } from './acl.js'
@@ -58,7 +60,7 @@ import type { AuthStatus, Permission, SessionUser } from './auth/session.js'
 import * as authSession from './auth/session.js'
 import { originalCitationFor, type OriginalSourceCitation } from './citations.js'
 import { SUPPORTED_DOCUMENT_EXTENSIONS, disposePdfParseWorker, extensionOf, mimeTypeForFileName } from './parse.js'
-import { disposeOvis } from './ovis.js'
+import { disposeOvis, resetOvisInstallCache } from './ovis.js'
 import {
   GraphClient,
   sharePointItemDigest,
@@ -391,6 +393,8 @@ export class KnowledgeService extends Service {
   private readonly authService: AuthService
   /** Per-user document permission decisions for AD retrieval. */
   private readonly access: AccessController
+  /** Managed OvisOCR3 installer (single-flight, cancellable background task). */
+  private readonly ocr3Installer: Ocr3Installer
 
   constructor(ctx: Context, config: Config) {
     super(ctx, 'knowledge')
@@ -404,6 +408,11 @@ export class KnowledgeService extends Service {
       store: () => this.requireStore(),
       authMode: () => this.authMode,
       ad: () => this.authService.backend,
+    })
+    setConfiguredOcr3Root(config.ocrInstallDir)
+    this.ocr3Installer = new Ocr3Installer({
+      root: () => this.ocrInstallRoot(),
+      onInstalled: () => resetOvisInstallCache(),
     })
     this.storeReady = new Promise<void>(resolve => { this.resolveStore = resolve })
     ctx.effect(() => ctx.webServer.register(knowledgeRoute(this)), 'knowledge: /knowledge route')
@@ -564,6 +573,7 @@ export class KnowledgeService extends Service {
     // import. Release them explicitly or a plugin reload leaks the process and
     // its model memory.
     this.ctx.effect(() => () => disposeOvis(), 'knowledge: dispose Ovis OCR worker')
+    this.ctx.effect(() => () => this.ocr3Installer.dispose(), 'knowledge: dispose OvisOCR3 installer')
     this.ctx.effect(() => () => disposePdfParseWorker(), 'knowledge: dispose PDF parse worker')
     this.ctx.effect(() => () => this.mineruDeployment.dispose(), 'knowledge: dispose MinerU deployment')
     // Sessions/tickets are process-local; disposing them removes every
@@ -607,6 +617,7 @@ export class KnowledgeService extends Service {
     // only live after the next explicit save — model downloads/checks and the
     // mirror would silently use the deployment defaults until then.
     const resolved = this.getConfig()
+    setConfiguredOcr3Root(resolved.ocrInstallDir)
     setHfEndpoint(resolved.hfEndpoint)
     setLocalModelCacheDir(resolved.localModelCacheDir)
     setLocalWorkerIdleTimeoutMs(resolved.localWorkerIdleTimeoutMs)
@@ -829,6 +840,16 @@ export class KnowledgeService extends Service {
     return resolveConfig(this.baseConfig, this.requireStore().getConfigOverrides())
   }
 
+  /**
+   * Effective managed OCR root. Falls back to the deployment default when the
+   * durable store failed to open (status must still be answerable) and throws
+   * only when the operator configured an unsafe directory.
+   */
+  private ocrInstallRoot(): string {
+    const configured = this.store === undefined ? this.baseConfig.ocrInstallDir : this.getConfig().ocrInstallDir
+    return resolveOcr3Root(configured)
+  }
+
   /** Static model-id suggestions for the settings comboboxes. */
   modelSuggestions(): typeof MODEL_SUGGESTIONS {
     return MODEL_SUGGESTIONS
@@ -939,6 +960,16 @@ export class KnowledgeService extends Service {
 
   async setConfig(overrides: ConfigOverrides): Promise<KnowledgeConfig> {
     const store = this.requireStore()
+    // Validate the managed OCR root before persisting it: an unsafe path must
+    // fail the request, not silently fall back to a directory the operator did
+    // not choose. The running-install guard keeps a root switch from orphaning
+    // an install that is already writing into the old root.
+    if (overrides.ocrInstallDir !== undefined) {
+      if (this.ocr3Installer.running) {
+        throw new OcrInstallError('install_running', 'Cancel the running OvisOCR3 installation before changing its directory.', 409)
+      }
+      resolveOcr3Root(overrides.ocrInstallDir)
+    }
     const current = store.getConfigOverrides()
     const next = { ...current, ...overrides }
     const backfill: string[] = []
@@ -951,6 +982,7 @@ export class KnowledgeService extends Service {
     const resolved = this.getConfig()
     // Reapply the mirror switch, model cache dir, and worker idle timeout
     // live, so the panel can change them without a restart.
+    setConfiguredOcr3Root(resolved.ocrInstallDir)
     setHfEndpoint(resolved.hfEndpoint)
     setLocalModelCacheDir(resolved.localModelCacheDir)
     setLocalWorkerIdleTimeoutMs(resolved.localWorkerIdleTimeoutMs)
@@ -3744,12 +3776,15 @@ export class KnowledgeService extends Service {
     // indexed, so onboarding stays incomplete until the managed pipeline is
     // detected (or the operator intentionally accepts text-only behaviour).
     const ocr = this.getOcrStatus()
+    const install = this.ocr3Installer.status()
     steps.push({
       id: 'ocr',
       label: 'OCR pipeline (OvisOCR3)',
-      state: ocr.status === 'ready' ? 'ready' : 'pending',
-      progress: ocr.status === 'ready' ? 100 : 0,
-      detail: ocr.status === 'ready' ? 'detected' : (ocr.message || 'install the managed OvisOCR3 pipeline'),
+      state: ocr.status === 'ready' ? 'ready' : ocr.status === 'error' ? 'error' : ocr.status === 'downloading' ? 'downloading' : 'pending',
+      progress: ocr.status === 'ready' ? 100 : ocr.progress,
+      detail: ocr.status === 'ready'
+        ? (install.managed ? 'detected (managed install)' : 'detected (legacy install)')
+        : (ocr.message || 'install the managed OvisOCR3 pipeline'),
     })
     return { ready: steps.every(step => step.state === 'ready'), steps }
   }
@@ -3776,8 +3811,40 @@ export class KnowledgeService extends Service {
 
   // ── local OCR (scanned-PDF recognition, Cherry's local-document posture) ──
 
+  /**
+   * Legacy-shaped OCR status used by onboarding and the generic settings
+   * summary. It now reflects the managed installer's live state so a running
+   * install is visible wherever readiness is reported.
+   */
   getOcrStatus(): OcrModelStatus {
-    return getOcrModelStatus()
+    const install = this.ocr3Installer.status()
+    if (install.state === 'ready') return { status: 'ready', progress: 100, message: install.message }
+    if (install.state === 'error') return { status: 'error', progress: install.progress, message: install.message }
+    if (install.state === 'idle') return { status: 'idle', progress: 0, message: install.message }
+    return { status: 'downloading', progress: install.progress, message: install.message }
+  }
+
+  /** Managed OvisOCR3 install status (`GET /knowledge/ocr/install-status`). */
+  getOcrInstallStatus(): OcrInstallStatus {
+    return this.ocr3Installer.status()
+  }
+
+  /** Start the managed install in the background (409 while running/ready). */
+  startOcrInstall(): OcrInstallStatus {
+    // A previously spawned worker may still hold the old model files; stop it
+    // before any root is rewritten. The next OCR request respawns lazily.
+    disposeOvis()
+    return this.ocr3Installer.install()
+  }
+
+  cancelOcrInstall(): OcrInstallStatus {
+    return this.ocr3Installer.cancel()
+  }
+
+  /** Remove only the managed install; the legacy install is never touched. */
+  async removeOcrInstall(): Promise<{ removed: boolean; root: string }> {
+    disposeOvis()
+    return this.ocr3Installer.remove()
   }
 
   downloadOcr(): Promise<OcrModelStatus> {

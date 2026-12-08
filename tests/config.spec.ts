@@ -27,6 +27,7 @@ const base: Config = {
   embeddingBatchSize: 32,
   siblingChunks: 1,
   localModelCacheDir: '',
+  ocrInstallDir: '',
   hfEndpoint: '',
   mineruPythonIndexUrl: 'https://pypi.org/simple',
   chunkStorePath: '',

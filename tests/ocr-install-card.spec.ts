@@ -1,0 +1,182 @@
+/**
+ * Behavioural checks for the managed OCR card: install/cancel/remove actions,
+ * 2 s active polling, progress bytes and the legacy "detected" posture. The
+ * shell supplies React; this harness runs the shipped component and callbacks
+ * without a DOM.
+ */
+import { readFile } from 'node:fs/promises'
+import { transform } from 'esbuild'
+import { beforeAll, describe, expect, it, vi } from 'vitest'
+import { accentSoft, C, style } from '../src/ui/client/theme.js'
+
+type Element = { type: unknown; props: Record<string, unknown> & { children?: unknown } }
+type Component = (props: Record<string, unknown>) => Element
+const t = (key: string) => key
+let code = ''
+
+beforeAll(async () => {
+  const source = await readFile(new URL('../src/ui/client/OcrInstallCard.tsx', import.meta.url), 'utf8')
+  code = (await transform(source, { loader: 'tsx', jsx: 'automatic', format: 'cjs', target: 'es2022' })).code
+})
+
+function renderer(api: Record<string, unknown>, props: Record<string, unknown> = {}): { render: () => Element } {
+  const states: unknown[] = []
+  const effects: Array<() => unknown> = []
+  let cursor = 0
+  let mounted = false
+  const react = {
+    useState<T>(initial: T | (() => T)): [T, (value: T | ((previous: T) => T)) => void] {
+      const index = cursor++
+      if (!(index in states)) states[index] = typeof initial === 'function' ? (initial as () => T)() : initial
+      return [states[index] as T, value => {
+        states[index] = typeof value === 'function' ? (value as (previous: T) => T)(states[index] as T) : value
+      }]
+    },
+    useEffect(effect: () => unknown) { if (!mounted) effects.push(effect) },
+  }
+  const jsx = (type: unknown, elementProps: Element['props']): Element => ({ type, props: elementProps })
+  const module = { exports: {} as Record<string, Component> }
+  const requireModule = (id: string): unknown => {
+    if (id === 'react') return react
+    if (id === 'react/jsx-runtime') return { jsx, jsxs: jsx, Fragment: 'fragment' }
+    if (id === './theme.js') return { accentSoft, C, style }
+    if (id === './icons.js') return new Proxy({}, { get: () => () => null })
+    throw new Error(`Unexpected UI dependency ${id}`)
+  }
+  // `new Function` keeps the component in this realm so the mount effect's
+  // promise continuations run on the normal microtask queue (a vm context
+  // defers them, which would make this harness assert a stale first render).
+  const factory = new Function('module', 'exports', 'require', 'window', code) as (
+    module: { exports: Record<string, Component> },
+    exports: Record<string, Component>,
+    require: (id: string) => unknown,
+    window: { setInterval: () => number; clearInterval: () => void },
+  ) => void
+  factory(module, module.exports, requireModule, { setInterval: () => 1, clearInterval: () => {} })
+  return {
+    render: () => {
+      cursor = 0
+      const tree = module.exports.OcrInstallCard!({ api, t, ...props })
+      if (!mounted) {
+        mounted = true
+        for (const effect of effects) effect()
+      }
+      return tree
+    },
+  }
+}
+
+function elements(value: unknown): Element[] {
+  if (Array.isArray(value)) return value.flatMap(elements)
+  if (typeof value !== 'object' || value === null || !('props' in value)) return []
+  const element = value as Element
+  return [element, ...elements(element.props.children)]
+}
+
+function text(value: unknown): string {
+  if (typeof value === 'string' || typeof value === 'number') return String(value)
+  if (Array.isArray(value)) return value.map(text).join('')
+  if (typeof value === 'object' && value !== null && 'props' in value) return text((value as Element).props.children)
+  return ''
+}
+
+function button(tree: Element, label: string): Element | undefined {
+  return elements(tree).find(element => element.type === 'button' && text(element).includes(label))
+}
+
+async function settle(): Promise<void> {
+  for (let count = 0; count < 10; count += 1) await Promise.resolve()
+}
+
+function status(patch: Record<string, unknown> = {}) {
+  return {
+    state: 'idle', progress: 0, receivedBytes: 0, totalBytes: 0, message: '',
+    root: '/tmp/ocr3', managed: false, legacyDetected: false, ...patch,
+  }
+}
+
+function apiFixture(initial: Record<string, unknown>, overrides: Record<string, unknown> = {}) {
+  return {
+    getOcrInstallStatus: vi.fn(async () => initial),
+    getConfig: vi.fn(async () => ({ ocrInstallDir: '' })),
+    installOcr: vi.fn(async () => status({ state: 'downloading', message: 'Starting' })),
+    cancelOcrInstall: vi.fn(async () => status({ state: 'downloading', message: 'Cancelling' })),
+    removeOcrInstall: vi.fn(async () => ({ removed: true, root: '/tmp/ocr3' })),
+    setConfig: vi.fn(async (value: { ocrInstallDir: string }) => ({ ocrInstallDir: value.ocrInstallDir })),
+    ...overrides,
+  }
+}
+
+describe('managed OCR settings card', () => {
+  it('shows an install button when idle and starts the managed install', async () => {
+    const api = apiFixture(status())
+    const panel = renderer(api)
+    panel.render()
+    await settle()
+    const idle = panel.render()
+    const install = button(idle, t('ocrInstall'))
+    expect(install).toBeDefined()
+    ;(install!.props.onClick as () => void)()
+    await settle()
+    expect(api.installOcr).toHaveBeenCalledTimes(1)
+    expect(button(panel.render(), t('cancel'))).toBeDefined()
+  })
+
+  it('reports legacy installs as detected and offers neither install nor remove', async () => {
+    const api = apiFixture(status({ state: 'ready', progress: 100, legacyDetected: true }))
+    const panel = renderer(api)
+    panel.render()
+    await settle()
+    const tree = panel.render()
+    expect(text(tree)).toContain(t('ocrStateDetected'))
+    expect(text(tree)).toContain(t('ocrLegacyDetectedHint'))
+    expect(button(tree, t('ocrInstall'))).toBeUndefined()
+    expect(button(tree, t('ocrRemovePipeline'))).toBeUndefined()
+  })
+
+  it('shows progress bytes while active and cancels from the card', async () => {
+    const api = apiFixture(status({ state: 'downloading', progress: 42, receivedBytes: 100, totalBytes: 200 }))
+    const panel = renderer(api)
+    panel.render()
+    await settle()
+    const tree = panel.render()
+    expect(text(tree)).toContain('42%')
+    expect(text(tree)).toContain('100 B / 200 B')
+    const cancel = button(tree, t('cancel'))
+    expect(cancel).toBeDefined()
+    ;(cancel!.props.onClick as () => void)()
+    await settle()
+    expect(api.cancelOcrInstall).toHaveBeenCalledTimes(1)
+  })
+
+  it('requires a second click before removing the managed install', async () => {
+    const api = apiFixture(status({ state: 'ready', progress: 100, managed: true }))
+    const panel = renderer(api)
+    panel.render()
+    await settle()
+    const first = button(panel.render(), t('ocrRemovePipeline'))
+    expect(first).toBeDefined()
+    ;(first!.props.onClick as () => void)()
+    await settle()
+    expect(api.removeOcrInstall).not.toHaveBeenCalled()
+    const confirm = button(panel.render(), t('ocrConfirmRemove'))
+    expect(confirm).toBeDefined()
+    ;(confirm!.props.onClick as () => void)()
+    await settle()
+    expect(api.removeOcrInstall).toHaveBeenCalledTimes(1)
+  })
+
+  it('saves the managed install directory through the config API', async () => {
+    const api = apiFixture(status())
+    const panel = renderer(api)
+    panel.render()
+    await settle()
+    const input = elements(panel.render()).find(element => element.type === 'input')!
+    ;(input.props.onChange as (event: { target: { value: string } }) => void)({ target: { value: '  /data/ocr3  ' } })
+    const save = button(panel.render(), t('save'))
+    expect(save).toBeDefined()
+    ;(save!.props.onClick as () => void)()
+    await settle()
+    expect(api.setConfig).toHaveBeenCalledWith({ ocrInstallDir: '/data/ocr3' })
+  })
+})

@@ -42,6 +42,13 @@ export interface Config {
   siblingChunks: number
   /** Local-model cache root; empty = `<DSH_HOME>/cache/dsh-knowledge/local-models`. */
   localModelCacheDir: string
+  /**
+   * Managed OvisOCR3 install root (the `ocr3` directory itself);
+   * empty = `<DSH_HOME>/storages/knowledge-ocr3/ocr3`. The legacy
+   * `knowledge-markdown-v1/ocr/ocr3` install is discovered read-only and is
+   * never written or removed.
+   */
+  ocrInstallDir?: string
   /** Hugging Face endpoint override (mirror); empty = official hub / `HF_ENDPOINT` env. */
   hfEndpoint: string
   /** Optional package index for the isolated managed MinerU environment. */
@@ -176,6 +183,7 @@ export const Config: Schema<Config> = Schema.object({
   embeddingBatchSize: Schema.number().default(32),
   siblingChunks: Schema.number().default(1),
   localModelCacheDir: Schema.string().default(''),
+  ocrInstallDir: Schema.string().default(''),
   hfEndpoint: Schema.string().default(''),
   mineruPythonIndexUrl: Schema.string().default('https://pypi.org/simple'),
   chunkStorePath: Schema.string().default(''),
@@ -285,6 +293,7 @@ export function resolveConfig(config: Config, overrides: ConfigOverrides): Knowl
     autoRetrieveWeight: clampInt(overrides.autoRetrieveWeight ?? config.autoRetrieveWeight, 0, 5, 3),
     localWorkerIdleTimeoutMs: clampInt(overrides.localWorkerIdleTimeoutMs ?? config.localWorkerIdleTimeoutMs, 0, 24 * 3600 * 1000, 60000),
     localModelCacheDir: overrides.localModelCacheDir ?? config.localModelCacheDir,
+    ocrInstallDir: overrides.ocrInstallDir ?? config.ocrInstallDir ?? '',
     sharepointTenantId: overrides.sharepointTenantId ?? config.sharepointTenantId ?? '',
     sharepointClientId: overrides.sharepointClientId ?? config.sharepointClientId ?? '',
     sharepointClientSecret: overrides.sharepointClientSecret ?? config.sharepointClientSecret ?? '',

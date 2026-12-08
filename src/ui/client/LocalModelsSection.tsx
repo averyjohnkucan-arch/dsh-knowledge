@@ -11,9 +11,10 @@ import type { CSSProperties } from 'react'
 import { KnowledgeApi } from './api.js'
 import type { LocalModelSummary } from './api.js'
 import { C, style } from './theme.js'
-import { IconBot, IconBox, IconDownload, IconFolderInput, IconFolderOpen, IconFolderSearch, IconRefresh, IconScanText, IconTrash, IconX } from './icons.js'
+import { IconBot, IconBox, IconDownload, IconFolderInput, IconFolderOpen, IconFolderSearch, IconRefresh, IconTrash, IconX } from './icons.js'
 import type { Translate } from './locales.js'
 import { MineruDeploymentSection } from './MineruDeploymentSection.js'
+import { OcrInstallCard } from './OcrInstallCard.js'
 import { ModelRuntimeStatus } from './ModelRuntimeStatus.js'
 import type { DirectoryActions } from './directory-actions.js'
 
@@ -42,8 +43,6 @@ export function LocalModelsSection(props: LocalModelsSectionProps): JSX.Element 
   const [mirrorLoaded, setMirrorLoaded] = useState(false)
   const [cacheDir, setCacheDir] = useState('')
   const [workerIdleTimeoutMs, setWorkerIdleTimeoutMs] = useState(60_000)
-  const [ocrStatus, setOcrStatus] = useState<{ status: string; progress: number; message: string }>({ status: 'idle', progress: 0, message: '' })
-  const [ocrBusy, setOcrBusy] = useState(false)
   // Ollama: base URL + model picker + pull progress.
   const [ollamaBase, setOllamaBase] = useState('http://127.0.0.1:11434')
   const [ollamaModel, setOllamaModel] = useState('')
@@ -59,9 +58,8 @@ export function LocalModelsSection(props: LocalModelsSectionProps): JSX.Element 
 
   const refresh = useCallback(async (): Promise<void> => {
     try {
-      const [next, ocr] = await Promise.all([api.listLocalModels(), api.getOcrStatus()])
+      const next = await api.listLocalModels()
       setModels(next)
-      setOcrStatus(ocr)
       // The poll clears only ITS OWN failure slot. Clearing the shared error slot
       // here erased every action's message within a second (the poll runs every
       // second, and several actions call refresh() in their own finally), so a
@@ -366,34 +364,6 @@ export function LocalModelsSection(props: LocalModelsSectionProps): JSX.Element 
     }
   }, [api, refresh])
 
-  const downloadOcr = useCallback(async (): Promise<void> => {
-    setOcrBusy(true)
-    setError(null)
-    try {
-      await api.downloadOcr()
-      await refresh()
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setOcrBusy(false)
-    }
-  }, [api, refresh])
-
-  const removeOcr = useCallback(async (): Promise<void> => {
-    setOcrBusy(true)
-    setError(null)
-    try {
-      await api.removeOcr()
-      await refresh()
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setOcrBusy(false)
-    }
-  }, [api, refresh])
-
-  const ocrReady = ocrStatus.status === 'ready'
-
   return (
     <div style={{ minWidth: 0 }}>
       <h2 style={{ fontSize: 17, fontWeight: 650, color: C.text, margin: '0 0 6px' }}>{t('localModelsTitle')}</h2>
@@ -516,50 +486,13 @@ export function LocalModelsSection(props: LocalModelsSectionProps): JSX.Element 
         )}
       </div>
 
-      {/* Local OCR — scanned PDFs (Cherry's local-document posture) */}
-      <div style={{ ...cardStyle, marginTop: 16 }}>
-        <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12 }}>
-          <div
-            style={{
-              display: 'flex', alignItems: 'center', justifyContent: 'center', width: 40, height: 40,
-              borderRadius: 12, flexShrink: 0, background: ocrReady ? accentSoft : C.surface2,
-              color: ocrReady ? C.accent : C.muted,
-            }}
-          >
-            <IconScanText size={18} />
-          </div>
-          <div style={{ flex: 1, minWidth: 0 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <span style={{ fontSize: 13, fontWeight: 600 }}>{t('ocrTitle')}</span>
-              {ocrReady && <span style={readyBadge}>{t('ready')}</span>}
-            </div>
-            <p style={{ marginTop: 2, fontSize: 12, color: C.muted, lineHeight: 1.5 }}>{t('ocrDesc')}</p>
-          </div>
-
-        </div>
-
-        {ocrStatus.status === 'error' && ocrStatus.message !== '' && (
-          <p style={{ marginTop: 8, fontSize: 12, color: C.danger, lineHeight: 1.5 }}>{ocrStatus.message}</p>
-        )}
-
-        {ocrStatus.status === 'downloading' && (
-          <div style={{ marginTop: 12 }}>
-            <div style={{ height: 6, width: '100%', borderRadius: 999, background: C.surface2, overflow: 'hidden' }}>
-              <div style={{ height: '100%', width: `${ocrStatus.progress}%`, borderRadius: 999, background: C.accent, transition: 'width 0.2s' }} />
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 6, fontSize: 12, color: C.muted }}>
-              <span>{t('localModelDownloading')}</span>
-              <span>{Math.floor(ocrStatus.progress)}%</span>
-            </div>
-          </div>
-        )}
-
-        {!ocrReady && ocrStatus.status !== 'downloading' && (
-          <p style={{ marginTop: 10, fontSize: 12, color: C.muted, lineHeight: 1.5 }}>
-            {ocrStatus.message || 'Install OvisOCR3 first; the plugin detects it automatically.'}
-          </p>
-        )}
-      </div>
+      {/* Managed OvisOCR3 pipeline. The card owns its install state, 2 s
+          active-poll, directory setting and legacy detection. */}
+      <OcrInstallCard
+        api={api}
+        t={t}
+        pickDirectory={typeof directoryActions?.pickDirectory === 'function' ? directoryActions.pickDirectory.bind(directoryActions) : undefined}
+      />
 
       {/* Ollama — pull local models through the Ollama API (embeddings, VLMs) */}
       <div style={{ ...cardStyle, marginTop: 16 }}>
