@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.4
+
+- Fix: automatic chunk repair and interrupted-import resume are bounded by the documents they would reindex, so startup no longer floods the embedder during a large import.
+- Perf: directory rescans skip unchanged files by size+mtime instead of re-hashing every file; restart/resume of a large corpus drops from minutes to seconds.
+- Tests: recovery ceiling coverage.
+
+
 ## 0.9.3
 
 - Security: reader-supplied base config can no longer set embedding/rerank/MinerU URLs or model paths (SSRF and local-path abuse).
