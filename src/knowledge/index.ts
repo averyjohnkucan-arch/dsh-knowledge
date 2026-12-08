@@ -3740,9 +3740,9 @@ export class KnowledgeService extends Service {
     }
     if (config.embeddingProvider === 'local') add('embedding', 'Embedding model (Qwen3 0.6B)', config.embeddingModel.trim())
     if (config.rerankModel.startsWith('local:')) add('rerank', 'Reranker (bge-base)', config.rerankModel.slice('local:'.length).trim())
-    // OCR is optional: a library of text documents never needs the managed
-    // Ovis pipeline, so a missing install must not keep onboarding "not ready"
-    // (and the browser banner polling) forever.
+    // OCR is part of a complete install: without it scanned PDFs cannot be
+    // indexed, so onboarding stays incomplete until the managed pipeline is
+    // detected (or the operator intentionally accepts text-only behaviour).
     const ocr = this.getOcrStatus()
     steps.push({
       id: 'ocr',
@@ -3750,9 +3750,8 @@ export class KnowledgeService extends Service {
       state: ocr.status === 'ready' ? 'ready' : 'pending',
       progress: ocr.status === 'ready' ? 100 : 0,
       detail: ocr.status === 'ready' ? 'detected' : (ocr.message || 'install the managed OvisOCR3 pipeline'),
-      optional: true,
     })
-    return { ready: steps.every(step => step.optional === true || step.state === 'ready'), steps }
+    return { ready: steps.every(step => step.state === 'ready'), steps }
   }
 
   downloadLocalModel(id: string): Promise<LocalModelSummary> {
