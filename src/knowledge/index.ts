@@ -1113,7 +1113,33 @@ export class KnowledgeService extends Service {
   }
 
   async deleteBase(id: string): Promise<void> {
+    this.cancelWorkForBase(id)
     return this.withDirectorySyncLock(id, () => this.deleteBaseUnlocked(id))
+  }
+
+  /**
+   * Stop every background job and active index write for one base before a
+   * delete waits on the base lock. Without this, deleting a base that is
+   * currently importing/reindexing queues behind hours of work, and the UI
+   * just sits in "Processing…". Directory-import loops check `cancelled` after
+   * each file, so cancellation takes effect at the next file boundary.
+   */
+  private cancelWorkForBase(id: string): void {
+    for (const job of this.jobs.values()) {
+      if (job.baseId === id && !job.done) job.cancelled = true
+    }
+    const store = this.store
+    if (store === undefined) return
+    for (const doc of store.listDocuments(id)) {
+      this.processingControllers.get(doc.id)?.abort()
+      this.processingProgress.delete(doc.id)
+    }
+    for (const [docId, active] of [...this.indexing]) {
+      if (active.baseId === id) {
+        active.controller?.abort()
+        this.indexing.delete(docId)
+      }
+    }
   }
 
   private async deleteBaseUnlocked(id: string): Promise<void> {
