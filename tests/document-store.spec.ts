@@ -1,0 +1,315 @@
+/**
+ * Document metadata moved from the storage-domain JSON unit to the SQLite
+ * chunk database. These tests pin the three properties the move exists for:
+ * a large library writes in linear time, the one-time migration round-trips
+ * every field, and deleting a base removes its rows.
+ */
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { Domain } from '@deepseek-ai/dsh-storage-domain'
+import { FakeTable } from './helpers/memory-kv-table.js'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { ChunkDatabase } from '../src/knowledge/chunkdb.js'
+import { knowledgeDomainSpec } from '../src/knowledge/domain.js'
+import { openStore } from '../src/knowledge/store.js'
+import type { StorageDomainFacility, Store } from '../src/knowledge/store.js'
+import type { KnowledgeDocument } from '../src/knowledge/types.js'
+
+function fakeDomain(): { domain: Domain<typeof knowledgeDomainSpec>; documents: FakeTable<string, unknown> } {
+  const tables = { bases: new FakeTable<string, unknown>(), documents: new FakeTable<string, unknown>() }
+  let globalValue: unknown = { overrides: {}, groups: [], enabled: true, enabledBaseIds: [] }
+  const domain = {
+    name: 'knowledge',
+    global: { get: () => globalValue, set: async (value: unknown) => { globalValue = value } },
+    table: (name: string) => tables[name as keyof typeof tables] as unknown,
+    close: async () => {},
+  } as unknown as Domain<typeof knowledgeDomainSpec>
+  return { domain, documents: tables.documents }
+}
+
+const dirs: string[] = []
+const stores: Store[] = []
+
+afterEach(async () => {
+  for (const store of stores.splice(0)) await store.close().catch(() => {})
+  for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }).catch(() => {})
+})
+
+async function storagePath(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-doc-store-'))
+  dirs.push(dir)
+  return join(dir, 'chunks.sqlite')
+}
+
+function mount(path: string, domain: Domain<typeof knowledgeDomainSpec>): Promise<Store> {
+  return openStore({ open: async () => domain } as unknown as StorageDomainFacility, {
+    chunkStorePath: path,
+    legacyJsonPath: join(dirname(path), 'missing.json'),
+  })
+}
+
+function documentOf(index: number, payloadLength = 800): KnowledgeDocument {
+  return {
+    id: `doc-${String(index).padStart(5, '0')}`,
+    baseId: `base-${index % 8}`,
+    title: `Document ${index}`,
+    sourceType: 'text',
+    rawText: `${index}-${'payload '.repeat(Math.ceil(payloadLength / 8))}`.slice(0, payloadLength),
+    charCount: payloadLength,
+    chunkCount: 0,
+    createdAt: index,
+    updatedAt: index,
+  }
+}
+
+describe('document metadata in SQLite', () => {
+  it('writes 5,000 documents in linear time without touching the domain unit', async () => {
+    const path = await storagePath()
+    const { domain, documents } = fakeDomain()
+    const domainPut = vi.spyOn(documents, 'put')
+    const store = await mount(path, domain)
+    stores.push(store)
+
+    const total = 5_000
+    const blockSize = 1_000
+    const blockMs: number[] = []
+    const startedAll = performance.now()
+    for (let start = 0; start < total; start += blockSize) {
+      const started = performance.now()
+      for (let index = start; index < start + blockSize; index += 1) {
+        await store.putDocument(documentOf(index))
+      }
+      blockMs.push(performance.now() - started)
+    }
+    const elapsed = performance.now() - startedAll
+
+    // Every write landed, and no write rebuilt the storage-domain JSON unit
+    // (the old O(n²) driver).
+    expect(store.listDocuments()).toHaveLength(total)
+    expect(domainPut).not.toHaveBeenCalled()
+
+    // A loose wall-clock bound: the point is that a 5k-document import is
+    // feasible, not a benchmark number. Full-unit rewrites took seconds per
+    // write at this size.
+    expect(elapsed).toBeLessThan(15_000)
+
+    // O(1) per write: the last 1,000 documents must not cost an order of
+    // magnitude more than the first 1,000. A quadratic path would show ~5x
+    // growth per block plus a much larger absolute total.
+    const first = blockMs[0]!
+    const last = blockMs[blockMs.length - 1]!
+    expect(last).toBeLessThan(first * 10 + 1_000)
+
+    await store.close()
+    stores.splice(stores.indexOf(store), 1)
+
+    const check = new DatabaseSync(path)
+    try {
+      const row = check.prepare('SELECT COUNT(*) AS c FROM document').get() as { c: number }
+      expect(row.c).toBe(total)
+      // The document table is indexed by base for per-base listing.
+      const index = check.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'document_base_idx'").get()
+      expect(index).toBeDefined()
+    } finally {
+      check.close()
+    }
+  }, 30_000)
+
+  it('preserves every field of a migrated domain document and reads SQLite afterwards', async () => {
+    const path = await storagePath()
+    const { domain, documents } = fakeDomain()
+    const rich: KnowledgeDocument = {
+      id: 'rich',
+      baseId: 'b1',
+      title: 'rich.pdf',
+      sourceType: 'file',
+      fileName: 'rich.pdf',
+      mimeType: 'application/pdf',
+      url: 'https://example.com/rich',
+      urlCheckedAt: 123,
+      urlTitleOverride: true,
+      parentDirectoryId: 'dir-1',
+      sourcePath: '/tmp/rich',
+      sharePointDriveId: 'drive',
+      sharePointItemId: 'item',
+      sharePointPath: '/folder/rich.pdf',
+      acl: [
+        { kind: 'user', principal: 'alice@example.com', permission: 'read' },
+        { kind: 'group', principal: 'group-1', permission: 'full' },
+      ],
+      syncIntervalMinutes: 15,
+      lastDirectorySync: {
+        runId: 'run-1', startedAt: 100, finishedAt: 200, status: 'partial',
+        created: 1, updated: 2, unchanged: 3, deleted: 4, failed: 5, error: 'one file failed',
+      },
+      contentHash: 'content-hash',
+      sourceHash: 'source-hash',
+      rawFilePath: 'b1/rich.pdf',
+      rawText: 'the full documented body',
+      processing: {
+        revision: 'rev-1', artifactId: 'art-1', sourceHash: 'hash', provider: 'mineru',
+        processorVersion: '9.9', optionsFingerprint: 'options', parsedAt: 50, completeness: 'partial',
+        pageCount: 3, processedPages: [0, 1], warnings: [{ code: 'ocr_skip', message: 'skipped page 2' }],
+        reused: false,
+      },
+      charCount: 25,
+      tokenCount: 9,
+      chunkCount: 2,
+      incomplete: true,
+      embeddingError: 'provider unavailable',
+      errorCode: 'embedding_provider',
+      createdAt: 10,
+      updatedAt: 20,
+    }
+    const minimal: KnowledgeDocument = {
+      id: 'minimal', baseId: 'b1', title: 'minimal', sourceType: 'text', rawText: '',
+      charCount: 0, chunkCount: 0, incomplete: false, createdAt: 11,
+    }
+    await domain.table('bases').put('b1', { id: 'b1', name: 'b1', description: '', createdAt: 1, updatedAt: 1 })
+    await documents.put(rich.id, rich)
+    await documents.put(minimal.id, minimal)
+    // Startup reconciliation rewrites chunkCount from the actual rows, so give
+    // the rich document the two chunks its metadata claims.
+    const seeded = new ChunkDatabase(path)
+    seeded.putChunks([
+      { id: 'rich-c1', docId: 'rich', baseId: 'b1', index: 0, text: 'alpha' },
+      { id: 'rich-c2', docId: 'rich', baseId: 'b1', index: 1, text: 'beta' },
+    ])
+    seeded.close()
+    const domainPut = vi.spyOn(documents, 'put')
+
+    const store = await mount(path, domain)
+    stores.push(store)
+    expect(store.getDocument(rich.id)).toEqual(rich)
+    expect(store.getDocument(minimal.id)).toEqual(minimal)
+    // Ordered by created_at, id.
+    expect(store.listDocuments().map(doc => doc.id)).toEqual(['rich', 'minimal'])
+    expect(store.listDocuments('b1')).toHaveLength(2)
+    // The migrated rows are removed from the legacy unit in one write, so a
+    // later base touch cannot rewrite a multi-megabyte JSON payload.
+    expect(domainPut).not.toHaveBeenCalled()
+    expect(documents.size).toBe(0)
+
+    await store.close()
+    stores.splice(stores.indexOf(store), 1)
+
+    const check = new DatabaseSync(path)
+    try {
+      const meta = check.prepare('SELECT value FROM chunk_meta WHERE key = ?').get('documents-migrated') as { value: string } | undefined
+      expect(meta?.value).toBe('1')
+      const row = check.prepare('SELECT base_id, created_at, updated_at FROM document WHERE id = ?').get('rich') as
+        | { base_id: string; created_at: number; updated_at: number } | undefined
+      expect(row).toEqual({ base_id: 'b1', created_at: 10, updated_at: 20 })
+    } finally {
+      check.close()
+    }
+
+    // After the marker, the domain unit is never read again: deleting the
+    // SQLite row survives a reopen even though the legacy unit still has it.
+    const deleteDb = new DatabaseSync(path)
+    deleteDb.prepare('DELETE FROM document WHERE id = ?').run('rich')
+    deleteDb.close()
+    const reopened = await mount(path, domain)
+    stores.push(reopened)
+    expect(reopened.getDocument('rich')).toBeUndefined()
+    expect(reopened.getDocument('minimal')).toBeDefined()
+  })
+
+  it('resumes an interrupted migration without duplicating or losing rows', async () => {
+    const path = await storagePath()
+    const docs = [1, 2, 3].map(index => documentOf(index))
+    // A previous migration committed one batch, then the process died before
+    // the marker: the remaining legacy rows must still be copied.
+    const { domain, documents } = fakeDomain()
+    for (const doc of docs) await documents.put(doc.id, doc)
+    for (const baseId of new Set(docs.map(doc => doc.baseId))) {
+      await domain.table('bases').put(baseId, { id: baseId, name: baseId, description: '', createdAt: 1, updatedAt: 1 })
+    }
+    const seeded = new ChunkDatabase(path)
+    seeded.putDocumentRow(docs[0]!)
+    seeded.close()
+
+    const store = await mount(path, domain)
+    stores.push(store)
+    expect(store.listDocuments().map(doc => doc.id).sort()).toEqual(docs.map(doc => doc.id).sort())
+    const check = new DatabaseSync(path)
+    try {
+      expect((check.prepare('SELECT COUNT(*) AS c FROM document').get() as { c: number }).c).toBe(3)
+      expect((check.prepare('SELECT value FROM chunk_meta WHERE key = ?').get('documents-migrated') as { value: string } | undefined)?.value).toBe('1')
+    } finally {
+      check.close()
+    }
+  })
+
+  it('does not serve stale cached rows after another connection commits', async () => {
+    const path = await storagePath()
+    const writer = new ChunkDatabase(path)
+    const reader = new ChunkDatabase(path)
+    try {
+      const first = documentOf(1)
+      writer.putDocumentRow(first)
+      expect(reader.getDocumentRow(first.id)).toEqual(first)
+      writer.putDocumentRow({ ...first, title: 'renamed', chunkCount: 3 })
+      expect(reader.getDocumentRow(first.id)?.title).toBe('renamed')
+      writer.deleteDocumentRow(first.id)
+      expect(reader.getDocumentRow(first.id)).toBeUndefined()
+      const second = documentOf(2)
+      writer.putDocumentRow(second)
+      expect(reader.listDocumentRows().map(doc => doc.id)).toEqual([second.id])
+    } finally {
+      writer.close()
+      reader.close()
+    }
+  })
+
+  it('drops leftover legacy rows when the marker landed but the unit cleanup did not', async () => {
+    const path = await storagePath()
+    const live = documentOf(1)
+    const stale = documentOf(2)
+    const seeded = new ChunkDatabase(path)
+    seeded.putDocumentRow(live)
+    seeded.markDocumentsMigrated()
+    seeded.close()
+    const { domain, documents } = fakeDomain()
+    await domain.table('bases').put(live.baseId, { id: live.baseId, name: live.baseId, description: '', createdAt: 1, updatedAt: 1 })
+    await documents.put(stale.id, stale)
+
+    const store = await mount(path, domain)
+    stores.push(store)
+    // The marker means SQLite is authoritative: the leftover row is removed,
+    // not copied back over live data.
+    expect(store.listDocuments().map(doc => doc.id)).toEqual([live.id])
+    expect(documents.size).toBe(0)
+  })
+
+  it('removes every document row of a deleted base and leaves other bases alone', async () => {
+    const path = await storagePath()
+    const { domain } = fakeDomain()
+    const store = await mount(path, domain)
+    stores.push(store)
+    await store.putBase({ id: 'b1', name: 'b1', description: '', createdAt: 1, updatedAt: 1 })
+    await store.putBase({ id: 'b2', name: 'b2', description: '', createdAt: 1, updatedAt: 1 })
+    for (const [id, baseId] of [['d1', 'b1'], ['d2', 'b1'], ['d3', 'b2']] as const) {
+      await store.putDocument({ id, baseId, title: id, sourceType: 'text', charCount: 0, chunkCount: 1, createdAt: 1 })
+      await store.putChunks([{ id: `c-${id}`, docId: id, baseId, index: 0, text: id }])
+    }
+
+    await store.deleteChunksByBase('b1')
+    await store.deleteBase('b1')
+
+    expect(store.getDocument('d1')).toBeUndefined()
+    expect(store.getDocument('d2')).toBeUndefined()
+    expect(store.getDocument('d3')).toBeDefined()
+    expect(store.listDocuments('b1')).toEqual([])
+
+    const check = new DatabaseSync(path)
+    try {
+      expect((check.prepare('SELECT COUNT(*) AS c FROM document WHERE base_id = ?').get('b1') as { c: number }).c).toBe(0)
+      expect((check.prepare('SELECT COUNT(*) AS c FROM document WHERE base_id = ?').get('b2') as { c: number }).c).toBe(1)
+    } finally {
+      check.close()
+    }
+  })
+})

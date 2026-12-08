@@ -29,7 +29,9 @@ function causes(error: unknown): object[] {
 export class MetadataWriter {
   private chain: Promise<void> = Promise.resolve()
 
-  run<T>(operation: () => Promise<T>): Promise<T> {
+  /** Accepts synchronous SQLite writes too: the retry queue is about failure
+   *  handling and ordering, not about the operation being async. */
+  run<T>(operation: () => Promise<T> | T): Promise<T> {
     const next = this.chain.then(async () => {
       for (let attempt = 0; ; attempt += 1) {
         try {

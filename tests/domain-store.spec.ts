@@ -561,33 +561,18 @@ describe('DomainStore wiring', () => {
   it('cleans up documents an interrupted import left behind', async () => {
     const dir = await tempDir()
     try {
-      // First run: seed a crashed state — a placeholder (no chunks) and a
-      // half-finished doc (chunkCount > 0 but no chunks) from a previous run.
-      {
-        const domain = fakeDomain()
-        const bases = domain.table('bases') as unknown as FakeTable<string, unknown>
-        const documents = domain.table('documents') as unknown as FakeTable<string, unknown>
-        await bases.put('b1', { id: 'b1', name: 'b1', description: '', createdAt: 1, updatedAt: 1 })
-        await documents.put('ghost', { id: 'ghost', baseId: 'b1', title: 'crash-placeholder', sourceType: 'file', fileName: 'a.pdf', charCount: 0, chunkCount: 0, createdAt: 100, updatedAt: 100 })
-        await documents.put('half', { id: 'half', baseId: 'b1', title: 'crash-half', sourceType: 'file', charCount: 10, chunkCount: 5, createdAt: 200, updatedAt: 200 })
-        await documents.put('fine', { id: 'fine', baseId: 'b1', title: 'complete', sourceType: 'file', charCount: 10, chunkCount: 1, createdAt: 300, updatedAt: 300 })
-        const store = await openStore({ open: async () => domain } as unknown as StorageDomainFacility, {
-          chunkStorePath: join(dir, 'chunks.sqlite'),
-          legacyJsonPath: join(dir, 'missing.json'),
-        })
-        // 'half' claims chunks but has none — give it a chunk so it is real.
-        await store.putChunks([chunk('c1', 'fine', 'b1', 0, 'x')])
-        await store.close()
-      }
-      // Reopen at a later "process start": ghosts with no chunks predating the
-      // start are removed; the completed doc survives.
+      // A crashed previous run leaves document rows (now in SQLite) behind:
+      // a placeholder with no chunks, a document whose metadata claims chunks
+      // it never landed, and one complete document that must survive.
+      const db = new ChunkDatabase(join(dir, 'chunks.sqlite'))
+      db.putDocumentRow({ id: 'ghost', baseId: 'b1', title: 'crash-placeholder', sourceType: 'file', fileName: 'a.pdf', charCount: 0, chunkCount: 0, createdAt: 100, updatedAt: 100 })
+      db.putDocumentRow({ id: 'half', baseId: 'b1', title: 'crash-half', sourceType: 'file', charCount: 10, chunkCount: 5, createdAt: 200, updatedAt: 200 })
+      db.putDocumentRow({ id: 'fine', baseId: 'b1', title: 'complete', sourceType: 'file', charCount: 10, chunkCount: 1, createdAt: 300, updatedAt: 300 })
+      db.putChunks([chunk('c1', 'fine', 'b1', 0, 'x')])
+      db.close()
+
       const domain = fakeDomain()
-      const bases = domain.table('bases') as unknown as FakeTable<string, unknown>
-      const documents = domain.table('documents') as unknown as FakeTable<string, unknown>
-      await bases.put('b1', { id: 'b1', name: 'b1', description: '', createdAt: 1, updatedAt: 1 })
-      await documents.put('ghost', { id: 'ghost', baseId: 'b1', title: 'crash-placeholder', sourceType: 'file', fileName: 'a.pdf', charCount: 0, chunkCount: 0, createdAt: 100, updatedAt: 100 })
-      await documents.put('half', { id: 'half', baseId: 'b1', title: 'crash-half', sourceType: 'file', charCount: 10, chunkCount: 5, createdAt: 200, updatedAt: 200 })
-      await documents.put('fine', { id: 'fine', baseId: 'b1', title: 'complete', sourceType: 'file', charCount: 10, chunkCount: 1, createdAt: 300, updatedAt: 300 })
+      await domain.table('bases').put('b1', { id: 'b1', name: 'b1', description: '', createdAt: 1, updatedAt: 1 })
       const store = await openStore({ open: async () => domain } as unknown as StorageDomainFacility, {
         chunkStorePath: join(dir, 'chunks.sqlite'),
         legacyJsonPath: join(dir, 'missing.json'),
@@ -1863,12 +1848,12 @@ describe('storage failure reporting', () => {
     })
     try {
       const bases = domain.table('bases')
-      const documents = domain.table('documents')
+      const chunkDb = (store as unknown as { chunkDb: ChunkDatabase }).chunkDb
       const putBase = vi.spyOn(bases, 'put').mockRejectedValueOnce(locked())
       await store.putBase({ id: 'b1', name: 'original', description: '', createdAt: 1, updatedAt: 1 })
       expect(putBase).toHaveBeenCalledTimes(2)
       const doc: KnowledgeDocument = { id: 'd1', baseId: 'b1', title: 'original', sourceType: 'text', rawText: 'text', charCount: 4, chunkCount: 0, createdAt: 1 }
-      const putDoc = vi.spyOn(documents, 'put').mockRejectedValueOnce(locked())
+      const putDoc = vi.spyOn(chunkDb, 'putDocumentRow').mockRejectedValueOnce(locked())
       await store.putDocument(doc)
       expect(putDoc).toHaveBeenCalledTimes(2)
       const setGlobal = vi.spyOn(domain.global, 'set').mockRejectedValueOnce(locked())
@@ -1876,7 +1861,7 @@ describe('storage failure reporting', () => {
       expect(setGlobal).toHaveBeenCalledTimes(4)
       expect(store.getConfigOverrides()).toMatchObject({ topK: 5, chunkSize: 100 })
       expect(store.getGroups()).toEqual(['group'])
-      const deleteDoc = vi.spyOn(documents, 'delete').mockRejectedValueOnce(locked())
+      const deleteDoc = vi.spyOn(chunkDb, 'deleteDocumentRow').mockRejectedValueOnce(locked())
       await store.deleteDocument(doc.id)
       expect(deleteDoc).toHaveBeenCalledTimes(2)
       expect(store.getDocument(doc.id)).toBeUndefined()
@@ -1898,7 +1883,10 @@ describe('storage failure reporting', () => {
     try {
       const doc: KnowledgeDocument = { id: 'd1', baseId: 'b1', title: 'original', sourceType: 'text', rawText: 'text', charCount: 4, chunkCount: 0, incomplete: true, createdAt: 1 }
       await store.putDocument(doc)
-      const put = vi.spyOn(domain.table('documents'), 'put').mockRejectedValue(locked())
+      // Documents are SQLite rows now; a locked document write must surface the
+      // same "previous metadata retained" contract.
+      const chunkDb = (store as unknown as { chunkDb: ChunkDatabase }).chunkDb
+      const put = vi.spyOn(chunkDb, 'putDocumentRow').mockRejectedValue(locked())
       await expect(store.putDocument({ ...doc, title: 'unsaved' })).rejects.toMatchObject({ name: 'MetadataWriteError' })
       expect(put).toHaveBeenCalledTimes(6)
       expect(store.getDocument(doc.id)).toEqual(doc)
@@ -1923,7 +1911,10 @@ describe('storage failure reporting', () => {
     const orphanPath = join(dir, 'knowledge-raw', 'b1', 'orphan.txt')
     await mkdir(join(dir, 'knowledge-raw', 'b1'), { recursive: true })
     await writeFile(orphanPath, 'keep until metadata recovery succeeds')
-    const put = vi.spyOn(domain.table('documents'), 'put').mockRejectedValue(locked())
+    // Migration copies the legacy row first; the repair pass that follows must
+    // fail on the document-row write (injected at the class so it also covers
+    // the connection openStore creates).
+    const put = vi.spyOn(ChunkDatabase.prototype, 'putDocumentRow').mockRejectedValue(locked())
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     let store: Store | undefined
     try {
@@ -1939,6 +1930,7 @@ describe('storage failure reporting', () => {
       await store.putDocument({ ...store.getDocument('d1')!, chunkCount: 1 })
       expect(store.getDocument('d1')?.chunkCount).toBe(1)
     } finally {
+      put.mockRestore()
       warn.mockRestore()
       await store?.close()
       await rm(dir, { recursive: true, force: true })

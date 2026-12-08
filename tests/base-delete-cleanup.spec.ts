@@ -90,8 +90,9 @@ describe('startup recovery never resumes documents of a removed base', () => {
     try {
       await store.putBase(base('b1'))
       await store.putDocument(doc('d1', 'b1'))
-      const documents = domain.table('documents')
-      const put = vi.spyOn(documents, 'put').mockRejectedValueOnce(new Error('disk unavailable'))
+      // Documents live in SQLite; fail the row write that follows publication.
+      const documentDb = (store as unknown as { chunkDb: ChunkDatabase }).chunkDb
+      const put = vi.spyOn(documentDb, 'putDocumentRow').mockRejectedValueOnce(new Error('disk unavailable'))
       await expect(store.commitDocumentGeneration(doc('d1', 'b1', { chunkCount: 1 }), [chunk('c1', 'd1', 'b1')]))
         .rejects.toMatchObject({ published: true })
       put.mockRestore()

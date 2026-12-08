@@ -9,6 +9,10 @@
  * - `chunk_fts` is an external-content FTS5 table (trigram tokenizer) over the
  *   search text (context + body), kept in sync by AFTER INSERT/DELETE/UPDATE
  *   triggers — the lexical lane.
+ * - `document` holds whole-document metadata as JSON, one row per document.
+ *   Documents used to live in the storage-domain JSON unit, which rewrites the
+ *   entire unit on every put — O(n²) across an import. Per-row SQLite writes
+ *   are O(1) and `listDocuments` becomes a bounded ordered query.
  * - The vector lane brute-force scans the scope's BLOBs at query time (no ANN
  *   index yet — the same posture as Cherry's first version).
  *
@@ -47,6 +51,14 @@ function dshHome(): string {
 
 /** Max bound parameters per reuse query (SQLite's limit is ~999; Cherry uses 500). */
 const EMBEDDING_HASH_QUERY_BATCH = 500
+
+/** Document rows per migration transaction: bounded WAL growth for a large
+ *  one-time domain→SQLite copy, and each batch is independently committed, so
+ *  a crash resumes with an idempotent upsert instead of restarting. */
+const DOCUMENT_MIGRATION_BATCH = 500
+
+/** Payloads fetched per document-cache fill query (under SQLite's parameter cap). */
+const DOCUMENT_CACHE_BATCH = 500
 
 /** Chunk rows deleted per statement (each row fires the FTS tombstone trigger). */
 const DELETE_BATCH_SIZE = 2000
@@ -296,6 +308,18 @@ export class ChunkDatabase implements RetrievalLane {
   /** `PRAGMA data_version` observed when each base's cache was loaded, so a
    *  write from another connection invalidates it instead of being invisible. */
   private readonly vectorCacheDataVersion = new Map<string, number>()
+  /** Prepared upsert reused by single-row and bulk document writes. */
+  private documentUpsertStatement: ReturnType<DatabaseSync['prepare']> | undefined
+  /**
+   * Decoded document payloads keyed by id. Reading a base's whole document
+   * list is on the import hot path (duplicate/name checks), and decoding a
+   * 135 MB JSON column per call would reintroduce quadratic work even though
+   * writes are now O(1). The cache is process-local; `PRAGMA data_version`
+   * clears it when ANOTHER connection commits, so a second profile cannot
+   * leave stale metadata behind. Our own writes update it in place.
+   */
+  private readonly documentCache = new Map<string, KnowledgeDocument>()
+  private documentCacheDataVersion: number | undefined
 
   private static readonly SELECT_COLUMNS = 'chunk_id, doc_id, base_id, idx, text, heading, context, embedding, embedding_model, source_spans, processing_revision'
 
@@ -339,6 +363,17 @@ export class ChunkDatabase implements RetrievalLane {
       );
       CREATE INDEX IF NOT EXISTS chunk_doc_idx ON chunk(doc_id);
       CREATE INDEX IF NOT EXISTS chunk_base_idx ON chunk(base_id);
+      -- Whole-document metadata (JSON payload) kept beside its chunks. The
+      -- domain JSON unit used to own these rows and rewrote the whole unit on
+      -- every put; one indexed row per document keeps imports O(n).
+      CREATE TABLE IF NOT EXISTS document (
+        id TEXT PRIMARY KEY,
+        base_id TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS document_base_idx ON document(base_id);
       CREATE VIRTUAL TABLE IF NOT EXISTS chunk_fts USING fts5(
         search_text, content='chunk', content_rowid='fts_rowid', tokenize='trigram'
       );
@@ -647,6 +682,144 @@ export class ChunkDatabase implements RetrievalLane {
     const placeholders = scope.map(() => '?').join(',')
     const rows = this.db.prepare(`SELECT doc_id, COUNT(*) AS c FROM chunk WHERE base_id IN (${placeholders}) GROUP BY doc_id`).all(...scope) as Array<{ doc_id: string; c: number }>
     return new Map(rows.map(row => [row.doc_id, row.c]))
+  }
+
+  // ── document metadata rows ────────────────────────────────────────────────
+  // The whole KnowledgeDocument is the payload: every optional field must
+  // survive a write/reopen unchanged, so mapping columns per field would only
+  // duplicate the schema and lose forward-compatible fields on round-trip.
+
+  /** Drop the payload cache when another connection has committed. */
+  private syncDocumentCache(): void {
+    const version = this.readPragmaInt('data_version')
+    if (this.documentCacheDataVersion === version) return
+    this.documentCache.clear()
+    this.documentCacheDataVersion = version
+  }
+
+  private runDocumentUpsert(doc: KnowledgeDocument): void {
+    this.documentUpsertStatement ??= this.db.prepare(
+      `INSERT INTO document (id, base_id, payload, created_at, updated_at) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         base_id = excluded.base_id, payload = excluded.payload,
+         created_at = excluded.created_at, updated_at = excluded.updated_at`,
+    )
+    this.documentUpsertStatement.run(
+      doc.id,
+      doc.baseId,
+      JSON.stringify(doc),
+      Math.trunc(doc.createdAt),
+      Math.trunc(doc.updatedAt ?? doc.createdAt),
+    )
+  }
+
+  /** Insert/replace one document row (single O(1) SQLite statement). */
+  putDocumentRow(doc: KnowledgeDocument): void {
+    this.syncDocumentCache()
+    this.runDocumentUpsert(doc)
+    this.documentCache.set(doc.id, doc)
+  }
+
+  /** Read one document row by id (payload decoded from JSON). */
+  getDocumentRow(id: string): KnowledgeDocument | undefined {
+    this.syncDocumentCache()
+    const cached = this.documentCache.get(id)
+    if (cached !== undefined) return cached
+    const row = this.db.prepare('SELECT payload FROM document WHERE id = ?').get(id) as { payload?: string } | undefined
+    if (row?.payload === undefined) return undefined
+    const doc = JSON.parse(row.payload) as KnowledgeDocument
+    this.documentCache.set(id, doc)
+    return doc
+  }
+
+  /**
+   * Ordered metadata rows, optionally scoped to one base. `created_at` is the
+   * document's own creation timestamp (stable across generations); `rowid`
+   * breaks millisecond ties by insertion order, which is what the old domain
+   * JSON object iteration produced (parent directory rows precede children
+   * created by the same scan).
+   */
+  listDocumentRows(baseId?: string): KnowledgeDocument[] {
+    this.syncDocumentCache()
+    const ids = (baseId === undefined
+      ? this.db.prepare('SELECT id FROM document ORDER BY created_at, rowid').all()
+      : this.db.prepare('SELECT id FROM document WHERE base_id = ? ORDER BY created_at, rowid').all(baseId)) as Array<{ id: string }>
+    const missing = ids.filter(row => !this.documentCache.has(row.id)).map(row => row.id)
+    for (let start = 0; start < missing.length; start += DOCUMENT_CACHE_BATCH) {
+      const batch = missing.slice(start, start + DOCUMENT_CACHE_BATCH)
+      const placeholders = batch.map(() => '?').join(',')
+      const rows = this.db.prepare(`SELECT id, payload FROM document WHERE id IN (${placeholders})`)
+        .all(...batch) as Array<{ id: string; payload: string }>
+      for (const row of rows) this.documentCache.set(row.id, JSON.parse(row.payload) as KnowledgeDocument)
+    }
+    const documents: KnowledgeDocument[] = []
+    for (const row of ids) {
+      const doc = this.documentCache.get(row.id)
+      // A concurrent connection can delete a row between the id scan and the
+      // payload fill; omit it rather than returning a partial record.
+      if (doc !== undefined) documents.push(doc)
+    }
+    return documents
+  }
+
+  /** Delete one document row; true when the row existed. */
+  deleteDocumentRow(id: string): boolean {
+    this.syncDocumentCache()
+    const deleted = Number(this.db.prepare('DELETE FROM document WHERE id = ?').run(id).changes) > 0
+    this.documentCache.delete(id)
+    return deleted
+  }
+
+  /** One base's document ids without decoding their JSON payloads (base delete). */
+  documentIdsByBase(baseId: string): string[] {
+    const rows = this.db.prepare('SELECT id FROM document WHERE base_id = ? ORDER BY rowid').all(baseId) as Array<{ id: string }>
+    return rows.map(row => row.id)
+  }
+
+  /** Total document rows, optionally scoped to one base. */
+  countDocumentRows(baseId?: string): number {
+    const row = baseId === undefined
+      ? this.db.prepare('SELECT COUNT(*) AS c FROM document').get()
+      : this.db.prepare('SELECT COUNT(*) AS c FROM document WHERE base_id = ?').get(baseId)
+    return Number((row as { c: number }).c)
+  }
+
+  /**
+   * One-time bulk copy from the legacy storage-domain unit. Batched commits
+   * keep the WAL bounded while moving a 50k-document library, and the
+   * idempotent upsert makes an interrupted migration resumable.
+   *
+   * @returns the number of rows written by this call.
+   */
+  insertDocumentRows(documents: readonly KnowledgeDocument[], batchSize = DOCUMENT_MIGRATION_BATCH): number {
+    if (documents.length === 0) return 0
+    this.syncDocumentCache()
+    const size = Math.max(1, Math.trunc(batchSize))
+    let inserted = 0
+    for (let start = 0; start < documents.length; start += size) {
+      const batch = documents.slice(start, start + size)
+      this.db.exec('BEGIN IMMEDIATE')
+      try {
+        for (const doc of batch) this.runDocumentUpsert(doc)
+        this.db.exec('COMMIT')
+      } catch (error) {
+        this.db.exec('ROLLBACK')
+        throw error
+      }
+      // Only cache rows whose transaction committed.
+      for (const doc of batch) this.documentCache.set(doc.id, doc)
+      inserted += batch.length
+    }
+    return inserted
+  }
+
+  /** True once the legacy domain-json documents were copied into this store. */
+  documentsMigrated(): boolean {
+    return this.readMeta('documents-migrated') === '1'
+  }
+
+  markDocumentsMigrated(): void {
+    this.writeMeta('documents-migrated', '1')
   }
 
   putChunks(chunks: KnowledgeChunk[]): void {

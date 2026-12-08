@@ -329,6 +329,9 @@ export const knowledgeDomainSpec = defineDomain({
   },
   tables: {
     bases: domainTable<string, KnowledgeBase>(baseSchema),
+    /** Legacy document rows only: documents moved to the SQLite store. Kept
+     *  in the spec so an old unit file still validates and `openStore` can
+     *  migrate its rows once; the store stops writing here after the copy. */
     documents: domainTable<string, KnowledgeDocument>(documentSchema),
   },
 })

@@ -73,8 +73,8 @@ The implementation is deliberately split:
 
 | Piece | Where |
 |---|---|
-| Durable domain (`bases`, `documents`, global slot) | `src/knowledge/domain.ts` over DSH `storageDomain` |
-| Chunk index (SQLite + FTS5 + float32 vectors) | `src/knowledge/chunkdb.ts` |
+| Durable domain (`bases`, global slot; legacy `documents` read once for migration) | `src/knowledge/domain.ts` over DSH `storageDomain` |
+| Document metadata + chunk index (SQLite + FTS5 + float32 vectors) | `src/knowledge/chunkdb.ts` |
 | Original bytes and parsed artifacts | `src/knowledge/store.ts`, `src/knowledge/artifacts.ts` |
 | Parsing, OCR, MinerU, captioning | `src/knowledge/parse.ts`, `ocr.ts`, `ovis.ts`, `document-processing.ts` |
 | Embeddings and reranking | `src/knowledge/embed.ts`, `local-rerank.ts`, `search-rerank.ts` |
@@ -113,7 +113,7 @@ The implementation is deliberately split:
 │                                      │                                   │
 │                                      ▼                                   │
 │  storageDomain ───────────────► KnowledgeService (src/knowledge/index.ts)│
-│    bases/documents/global            │          │          │             │
+│    bases/global                      │          │          │             │
 │                                      │          │          └──► tools     │
 │                                      │          │                (tool-knowledge)
 │                                      │          └──► auto-retrieve (agent/pre-step)
@@ -151,8 +151,11 @@ failure is reported rather than silently serving an empty library
   (`src/knowledge/store.ts`). This is useful for tests but is a silent
   data-loss path in a misconfigured host; see the review.
 - Startup does, in order: open the domain; open/heal the chunk SQLite; migrate
-  legacy chunks from `knowledge.json`; reconcile documents, chunk counts, raw
-  files, and orphan chunks; restore startup recovery for interrupted imports;
+  legacy chunks from `knowledge.json`; move any documents the domain unit still
+  holds into the SQLite document table (one time, marker
+  `documents-migrated=1`) and remove the copied rows from the unit; reconcile
+  documents, chunk counts, raw files, and orphan chunks; restore startup
+  recovery for interrupted imports;
   reapply persisted runtime overrides (`localModelCacheDir`, `hfEndpoint`,
   worker idle timeout); configure directory sync schedules; validate configured
   local rerankers in the background; start interrupted-import recovery; and arm
@@ -168,13 +171,14 @@ The durable domain is one DSH storage-domain record:
 | Table/slot | Contents |
 |---|---|
 | `bases` | id, name, description, group, per-base `config`, timestamps |
-| `documents` | id, baseId, title, source type, source metadata, raw text, hashes, chunk count, processing info, Graph ACL snapshot |
+| `documents` | **Legacy only.** Old units still validate; `openStore` copies these rows into SQLite once, then removes them from the unit (one `deleteMany` write) so base touches no longer rewrite a multi-megabyte payload. |
 | global slot | runtime config overrides, groups list, invocation toggle and enabled base ids, default base id, scrypt admin password hash |
 
 The chunk database is a separate SQLite file owned by the plugin:
 
 | Table | Purpose |
 |---|---|
+| `document` | one row per document: id, indexed base id, the full `KnowledgeDocument` as JSON, created/updated timestamps |
 | `chunk` | one row per chunk: text, heading/context, source spans, float32 embedding, embedding model, FTS surrogate key |
 | `chunk_fts` | external-content FTS5 table with the trigram tokenizer, kept in sync by triggers |
 | `document_generation_stage` / `_chunk` / `_commit` | generation journal for crash-safe publication |
@@ -184,13 +188,18 @@ The vector lane is a brute-force scan over per-base in-memory caches of the
 BLOBs; there is no ANN index (`src/knowledge/chunkdb.ts`). This is the main
 memory-scaling caveat for large libraries.
 
+Downgrade caveat: after the one-time migration, documents live only in
+`knowledge-chunks.sqlite`. A build that still reads `documents` from the
+storage-domain unit will show an empty document list. Keep a pre-upgrade backup
+of both files if you may roll back.
+
 Default filesystem layout (all relative to `DSH_HOME`, which defaults to
 `~/.dsh`):
 
 | Path | Contents |
 |---|---|
-| `storages/knowledge.json` | storage-domain unit with the JSON backend (the domain's metadata); confirm your profile's backend |
-| `storages/knowledge-chunks.sqlite` | chunk database; WAL mode, so `-wal` and `-shm` are part of a consistent copy |
+| `storages/knowledge.json` | storage-domain unit with the JSON backend (bases, global config, and any pre-migration document rows); confirm your profile's backend |
+| `storages/knowledge-chunks.sqlite` | document metadata + chunk database; WAL mode, so `-wal` and `-shm` are part of a consistent copy |
 | `storages/knowledge-raw/<baseId>/...` | original uploaded/path/file bytes |
 | `storages/knowledge-artifacts/<baseId>/<docId>/<revision>/...` | parsed manifests, blocks, assets |
 | `storages/knowledge-ocr3/ocr3` | Managed OvisOCR3 install created by the plugin (`ocrInstallDir` overrides); auto-discovered and preferred over the legacy path |
@@ -1307,9 +1316,9 @@ Back up **all** of these as one set:
 
 1. The storage-domain metadata for the knowledge domain (with the JSON backend,
    `<DSH_HOME>/storages/knowledge.json`; confirm your backend/profile).
-2. `knowledge-chunks.sqlite` **plus** `knowledge-chunks.sqlite-wal` and `-shm`,
-   or use a SQLite backup/checkpoint while the service is stopped. Copying only
-   the main file can lose recent WAL commits.
+2. `knowledge-chunks.sqlite` **plus** `knowledge-chunks.sqlite-wal` and `-shm`
+   (document metadata and chunks), or use a SQLite backup/checkpoint while the
+   service is stopped. Copying only the main file can lose recent WAL commits.
 3. `knowledge-raw/` and `knowledge-artifacts/`.
 4. Deployment config and, if you do not want to re-enter them, the domain
    secrets (SharePoint client secret, embedding/rerank/MinerU keys). These are
@@ -1937,7 +1946,7 @@ The exact permission map is `requiredPermission` in `src/knowledge/http.ts`.
 ## Deleting bases and recovering from interruptions
 
 - **Delete cancels its own work first.** Deleting a base marks every directory-import and reindex job for that base `cancelled`, aborts active index/processing controllers, then waits only for the current file boundary on the base lock. A base that is mid-import therefore deletes in milliseconds instead of waiting for the whole import; chunks, raw files and artifacts are swept by base id.
-- **Interrupted writes self-heal at boot.** If a hard shutdown interrupts a chunk/vector write, the source documents remain in the domain store but may have zero chunks. With `resumeInterruptedOnStartup` enabled (default), startup finds file documents with `chunkCount === 0` and launches a reindex for their base, rebuilding chunks and embeddings from the stored text — no re-import needed. Directory container documents are skipped because they legitimately have no chunks.
+- **Interrupted writes self-heal at boot.** If a hard shutdown interrupts a chunk/vector write, the document rows remain in the SQLite store but may have zero chunks. With `resumeInterruptedOnStartup` enabled (default), startup finds file documents with `chunkCount === 0` and launches a reindex for their base, rebuilding chunks and embeddings from the stored text — no re-import needed. Directory container documents are skipped because they legitimately have no chunks.
 - **Long imports can be interrupted at any time.** Committed documents stay; an uncommitted batch is discarded by SQLite's WAL recovery and reindexed. Re-running the same Path import is idempotent: unchanged files are skipped by content hash.
 - **Do not measure progress from an in-flight `stats` call alone.** The importing connection can report chunks that are not yet committed; after an abrupt stop those rows disappear. Verify with a reindex/status sweep before declaring an import complete.
 

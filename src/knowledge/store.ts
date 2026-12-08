@@ -1,11 +1,16 @@
 /**
  * Store abstraction over the knowledge data. The service reads and writes
  * plain data through one interface; implementations back it:
- * - a durable `DomainStore` — business state (bases, documents, runtime
- *   config) over `ctx.storageDomain`, chunks in a dedicated SQLite file
+ * - a durable `DomainStore` — bases and runtime config over
+ *   `ctx.storageDomain`, documents and chunks in a dedicated SQLite file
  *   (`ChunkDatabase`) so writes stay O(1) no matter how much data grows;
  * - an in-memory `MemoryStore` used when the storage backend is unavailable
  *   (e.g. a headless profile without a configured storage route, or tests).
+ *
+ * Documents used to live in the storage-domain JSON unit, which is rewritten
+ * in full on every put (O(n²) across an import). They now share the chunk
+ * database; `openStore` copies any rows left in the domain unit once, records
+ * `documents-migrated=1`, and thereafter only reads SQLite.
  * @module dsh-knowledge/knowledge/store
  */
 
@@ -14,7 +19,7 @@ import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { knowledgeDomainSpec, TABLES } from './domain.js'
 import type { ConfigOverrides } from './domain.js'
-import { isMetadataWriteFailure, MetadataWriter } from './metadata-write.js'
+import { isMetadataWriteFailure, MetadataWriteError, MetadataWriter } from './metadata-write.js'
 import { ChunkDatabase, hashEmbeddingText, legacyChunkFilePath, migrateLegacyChunkFile, resolveChunkStorePath, searchTextOf, validateDocumentGeneration } from './chunkdb.js'
 import type { RetrievalLane, StagedDocumentGeneration, UsageTimeseriesPoint } from './chunkdb.js'
 import type {
@@ -155,11 +160,13 @@ export interface Store {
   getDocument(id: string): KnowledgeDocument | undefined
   putDocument(doc: KnowledgeDocument): Promise<void>
   deleteDocument(id: string): Promise<void>
+  /** Delete every document row of one base (chunk rows are swept separately). */
+  deleteDocumentsByBase(baseId: string): Promise<void>
   /** Incremental candidate batches, invisible until commit; same revision upserts. */
   stageDocumentGeneration(doc: KnowledgeDocument, chunks: KnowledgeChunk[]): Promise<void>
   discardStagedDocumentGeneration(docId: string): Promise<void>
   getStagedDocumentGeneration(docId: string): StagedDocumentGeneration | undefined
-  /** Publish complete chunks + recovery metadata, then reconcile DomainKV. */
+  /** Publish complete chunks + recovery metadata, then persist the document row. */
   commitDocumentGeneration(doc: KnowledgeDocument, chunks: KnowledgeChunk[]): Promise<void>
   recoverDocumentGenerations(): Promise<number>
 
@@ -308,6 +315,7 @@ export async function openStore(
     // material store): `<chunkStoreDir>/knowledge-raw`.
     const raw = new RawFileStorage(join(dirname(chunkStorePath), 'knowledge-raw'))
     const store = new DomainStore(domain, chunkDb, raw)
+    await store.initialize()
     let recovery: InterruptedImportRecovery | undefined
     try {
       await store.recoverDocumentGenerations()
@@ -373,8 +381,67 @@ class DomainStore implements Store {
     return this.domain.table(TABLES.bases)
   }
 
-  private get documents() {
+  /** Legacy document unit, read only by the one-time migration. */
+  private get legacyDocuments() {
     return this.domain.table(TABLES.documents)
+  }
+
+  /**
+   * Called by {@link openStore} before any recovery pass reads documents.
+   * Moves the rows an old build kept in the domain JSON unit into SQLite and
+   * then clears them from the unit: leaving them there would keep the 27 MB
+   * (1k-document) JSON file on every `putBase` — `touchBase` runs once per
+   * imported document, which is exactly the O(n²) this move removes.
+   */
+  async initialize(): Promise<void> {
+    await this.migrateLegacyDocuments()
+  }
+
+  /**
+   * One-time domain-JSON → SQLite copy. Runs while the SQLite table has fewer
+   * rows than the legacy unit; a completed copy records `documents-migrated=1`
+   * and the domain table is never read again.
+   *
+   * The unit may already hold more rows than the legacy table when an older
+   * build has been writing new documents into the domain: those are copied
+   * too, so the move loses nothing in either direction.
+   */
+  private async migrateLegacyDocuments(): Promise<number> {
+    let migrated = 0
+    if (!this.chunkDb.documentsMigrated()) {
+      const legacy = [...this.legacyDocuments.entries()].map(([, doc]) => doc)
+      if (legacy.length > 0) {
+        if (this.chunkDb.countDocumentRows() >= legacy.length) {
+          // A previous migration committed but its marker write was lost (or a
+          // newer store already owns more rows): adopt SQLite instead of
+          // copying stale JSON over live rows.
+          this.chunkDb.markDocumentsMigrated()
+        } else {
+          migrated = this.chunkDb.insertDocumentRows(legacy)
+          this.chunkDb.markDocumentsMigrated()
+          console.warn(`dsh-knowledge: migrated ${migrated} document(s) from the domain unit to the SQLite store`)
+        }
+      }
+    }
+    if (migrated > 0 || this.chunkDb.documentsMigrated()) await this.clearLegacyDocuments()
+    return migrated
+  }
+
+  /**
+   * Drop the copied rows from the domain unit in ONE write (`deleteMany` is a
+   * single backend slot). Best-effort: the rows are already durable in SQLite,
+   * so a locked unit must not block startup — the next open retries.
+   */
+  private async clearLegacyDocuments(): Promise<void> {
+    const count = this.legacyDocuments.size
+    if (count === 0) return
+    const keys = [...this.legacyDocuments.keys()]
+    try {
+      await this.metadata.run(() => this.legacyDocuments.deleteMany(keys))
+      console.warn(`dsh-knowledge: removed ${count} migrated document row(s) from the domain unit`)
+    } catch (error) {
+      console.warn(`dsh-knowledge: could not remove migrated document rows from the domain unit; will retry on the next start: ${error instanceof Error ? error.message : String(error)}`)
+    }
   }
 
   listBases(): KnowledgeBase[] {
@@ -392,24 +459,31 @@ class DomainStore implements Store {
   deleteBase(id: string): Promise<void> {
     return this.writeDocuments(async () => {
       await this.metadata.run(() => this.bases.delete(id))
-      // Collect the base's document rows too. They live in the shared domain
-      // table, so removing only the base row leaves unreachable records behind
-      // that startup recovery would re-queue forever. Copy the entries because
-      // the loop below mutates the same table.
-      for (const [docId, doc] of [...this.documents.entries()]) {
-        if (doc.baseId !== id) continue
-        this.chunkDb.discardDocumentGenerations(docId)
-        await this.metadata.run(() => this.documents.delete(docId))
-      }
+      // Collect the base's document rows too. Removing only the base row
+      // would leave unreachable records behind that startup recovery would
+      // re-queue forever.
+      await this.removeDocumentsByBase(id)
       if (this.getDefaultBaseId() === id) await this.setDefaultBaseId(undefined)
     })
+  }
+
+  deleteDocumentsByBase(baseId: string): Promise<void> {
+    return this.writeDocuments(() => this.removeDocumentsByBase(baseId))
+  }
+
+  /** Drop every document row of a base plus its staged/published generations. */
+  private async removeDocumentsByBase(baseId: string): Promise<void> {
+    // Ids only: a large base delete must not decode every document payload.
+    for (const docId of this.chunkDb.documentIdsByBase(baseId)) {
+      this.chunkDb.discardDocumentGenerations(docId)
+      await this.writeDocumentRowDeletion(docId)
+    }
   }
 
   listDocuments(baseId?: string): KnowledgeDocument[] {
     const pending = new Map(this.chunkDb.pendingDocumentGenerations().map(item => [item.document.id, item]))
     const documents: KnowledgeDocument[] = []
-    for (const [, value] of this.documents.entries()) {
-      if (baseId !== undefined && value.baseId !== baseId) continue
+    for (const value of this.chunkDb.listDocumentRows(baseId)) {
       const next = pending.get(value.id)
       documents.push(next !== undefined && next.previousCreatedAt === value.createdAt && next.document.baseId === value.baseId
         ? next.document : value)
@@ -418,11 +492,35 @@ class DomainStore implements Store {
   }
 
   getDocument(id: string): KnowledgeDocument | undefined {
-    const current = this.documents.get(id)
+    const current = this.chunkDb.getDocumentRow(id)
     if (current === undefined) return undefined
     const pending = this.chunkDb.pendingDocumentGeneration(id)
     return pending !== undefined && pending.previousCreatedAt === current.createdAt && pending.document.baseId === current.baseId
       ? pending.document : current
+  }
+
+  /**
+   * Document rows are the authoritative knowledge metadata now, so their
+   * failures share the domain write contract: transient filesystem locks are
+   * retried, and the caller sees a {@link MetadataWriteError} that means
+   * "previous metadata retained".
+   */
+  private async writeDocumentRow(doc: KnowledgeDocument): Promise<void> {
+    try {
+      await this.metadata.run(() => this.chunkDb.putDocumentRow(doc))
+    } catch (error) {
+      if (isMetadataWriteFailure(error)) throw error
+      throw new MetadataWriteError(error)
+    }
+  }
+
+  private async writeDocumentRowDeletion(id: string): Promise<void> {
+    try {
+      await this.metadata.run(() => this.chunkDb.deleteDocumentRow(id))
+    } catch (error) {
+      if (isMetadataWriteFailure(error)) throw error
+      throw new MetadataWriteError(error)
+    }
   }
 
   putDocument(doc: KnowledgeDocument): Promise<void> {
@@ -431,7 +529,7 @@ class DomainStore implements Store {
       if (pending !== undefined && doc.processing?.revision !== pending.document.processing?.revision) {
         throw new Error('stale_document_generation')
       }
-      await this.metadata.run(() => this.documents.put(doc.id, doc))
+      await this.writeDocumentRow(doc)
       if (pending !== undefined) this.chunkDb.acknowledgeDocumentGeneration(doc.id)
     })
   }
@@ -440,7 +538,7 @@ class DomainStore implements Store {
     return this.writeDocuments(async () => {
       // Delete the authoritative object first. A crash before journal cleanup
       // is safe: recovery never recreates a missing object.
-      await this.metadata.run(() => this.documents.delete(id))
+      await this.writeDocumentRowDeletion(id)
       this.chunkDb.discardDocumentGenerations(id)
     })
   }
@@ -453,7 +551,7 @@ class DomainStore implements Store {
 
   stageDocumentGeneration(doc: KnowledgeDocument, chunks: KnowledgeChunk[]): Promise<void> {
     return this.writeDocuments(async () => {
-      const current = this.documents.get(doc.id)
+      const current = this.chunkDb.getDocumentRow(doc.id)
       if (current === undefined || current.baseId !== doc.baseId || current.createdAt !== doc.createdAt || this.getBase(doc.baseId) === undefined) {
         throw new Error('document_generation_target_missing')
       }
@@ -474,14 +572,18 @@ class DomainStore implements Store {
 
   commitDocumentGeneration(doc: KnowledgeDocument, chunks: KnowledgeChunk[]): Promise<void> {
     return this.writeDocuments(async () => {
-      const current = this.documents.get(doc.id)
+      const current = this.chunkDb.getDocumentRow(doc.id)
       if (current === undefined || current.baseId !== doc.baseId || current.createdAt !== doc.createdAt || this.getBase(doc.baseId) === undefined) {
         throw new Error('document_generation_target_missing')
       }
       this.chunkDb.stageDocumentGeneration(doc, chunks)
+      // Chunks + the recovery journal publish in one SQLite transaction; the
+      // document row follows immediately (a single O(1) statement). A crash
+      // between the two leaves the journal row, which openStore's recovery
+      // replays into the document table before any import is resumed.
       this.chunkDb.publishDocumentGeneration(doc, chunks, current.createdAt)
       try {
-        await this.metadata.run(() => this.documents.put(doc.id, doc))
+        await this.writeDocumentRow(doc)
         this.chunkDb.acknowledgeDocumentGeneration(doc.id)
       } catch (error) { throw new DocumentGenerationCommitError({ cause: error }) }
     })
@@ -492,7 +594,7 @@ class DomainStore implements Store {
       let recovered = 0
       for (const pending of this.chunkDb.pendingDocumentGenerations()) {
         const doc = pending.document
-        const current = this.documents.get(doc.id)
+        const current = this.chunkDb.getDocumentRow(doc.id)
         if (current === undefined || this.getBase(doc.baseId) === undefined) {
           await this.chunkDb.deleteChunks(doc.id, doc.baseId)
           this.chunkDb.discardDocumentGenerations(doc.id)
@@ -502,12 +604,12 @@ class DomainStore implements Store {
           this.chunkDb.discardPublishedGeneration(doc)
           continue
         }
-        await this.metadata.run(() => this.documents.put(doc.id, doc))
+        await this.writeDocumentRow(doc)
         this.chunkDb.acknowledgeDocumentGeneration(doc.id)
         recovered += 1
       }
       for (const staged of this.chunkDb.stagedDocumentHeaders()) {
-        const current = this.documents.get(staged.id)
+        const current = this.chunkDb.getDocumentRow(staged.id)
         if (current === undefined || this.getBase(staged.baseId) === undefined
           || current.baseId !== staged.baseId || current.createdAt !== staged.createdAt) this.chunkDb.discardDocumentGenerations(staged.id)
       }
@@ -593,13 +695,14 @@ class DomainStore implements Store {
   ): Promise<InterruptedImportRecovery> {
     let removed = 0
     const resume: string[] = []
-    for (const [id, doc] of [...this.documents.entries()]) {
+    for (const doc of this.chunkDb.listDocumentRows()) {
+      const id = doc.id
       // A document whose base no longer exists can never be re-indexed: it is a
       // leftover of a base removal, not a crash mid-import. Collect it instead
       // of resuming it (and rewriting the whole metadata unit) on every boot.
       if (this.getBase(doc.baseId) === undefined) {
         await this.chunkDb.deleteChunks(id)
-        await this.metadata.run(() => this.documents.delete(id))
+        await this.writeDocumentRowDeletion(id)
         this.chunkDb.discardDocumentGenerations(id)
         removed += 1
         continue
@@ -637,7 +740,7 @@ class DomainStore implements Store {
       // A stale placeholder without a source or committed index is unrecoverable.
       if ((doc.updatedAt ?? doc.createdAt) >= startedAt) continue
       await this.chunkDb.deleteChunks(id)
-      await this.metadata.run(() => this.documents.delete(id))
+      await this.writeDocumentRowDeletion(id)
       removed += 1
     }
     return { removed, resume }
@@ -645,13 +748,12 @@ class DomainStore implements Store {
 
   /**
    * Write back the actual chunk count onto document records whose `chunkCount`
-   * drifted from the chunk store (historical stale metadata). Also the first
-   * domain write after a legacy-format upgrade, which trims the JSON unit file.
+   * drifted from the chunk store (historical stale metadata).
    */
   async reconcileChunkCounts(actual: ReadonlyMap<string, number>): Promise<void> {
-    for (const [id, doc] of [...this.documents.entries()]) {
-      if ((doc.chunkCount ?? 0) !== (actual.get(id) ?? 0)) {
-        await this.metadata.run(() => this.documents.put(id, { ...doc, chunkCount: actual.get(id) ?? 0 }))
+    for (const doc of this.chunkDb.listDocumentRows()) {
+      if ((doc.chunkCount ?? 0) !== (actual.get(doc.id) ?? 0)) {
+        await this.writeDocumentRow({ ...doc, chunkCount: actual.get(doc.id) ?? 0 })
       }
     }
   }
@@ -668,7 +770,7 @@ class DomainStore implements Store {
     // Only pending revisions can hold another raw snapshot. Reading their
     // headers avoids loading staged chunks and vectors for a path comparison.
     for (const staged of this.chunkDb.stagedDocumentHeaders()) {
-      const live = this.documents.get(staged.id)
+      const live = this.chunkDb.getDocumentRow(staged.id)
       if (staged.rawFilePath !== undefined && live?.baseId === staged.baseId
           && live.createdAt === staged.createdAt && this.getBase(staged.baseId) !== undefined) {
         referenced.add(staged.rawFilePath)
@@ -690,7 +792,9 @@ class DomainStore implements Store {
 
   async reconcileOrphanChunks(): Promise<number> {
     const known = new Set<string>()
-    for (const [id, doc] of this.documents.entries()) if (this.getBase(doc.baseId) !== undefined) known.add(id)
+    for (const doc of this.chunkDb.listDocumentRows()) {
+      if (this.getBase(doc.baseId) !== undefined) known.add(doc.id)
+    }
     let removed = 0
     for (const docId of this.chunkDb.docIdsWithChunks()) {
       if (known.has(docId)) continue
@@ -845,13 +949,17 @@ class MemoryStore implements Store {
 
   async deleteBase(id: string): Promise<void> {
     this.bases.delete(id)
-    for (const [docId, generation] of this.staged) if (generation.document.baseId === id) this.staged.delete(docId)
+    await this.deleteDocumentsByBase(id)
+    if (this.defaultBaseId === id) this.defaultBaseId = undefined
+  }
+
+  async deleteDocumentsByBase(baseId: string): Promise<void> {
     for (const [docId, doc] of [...this.documents.entries()]) {
-      if (doc.baseId !== id) continue
+      if (doc.baseId !== baseId) continue
       this.staged.delete(docId)
       this.documents.delete(docId)
     }
-    if (this.defaultBaseId === id) this.defaultBaseId = undefined
+    for (const [docId, generation] of this.staged) if (generation.document.baseId === baseId) this.staged.delete(docId)
   }
 
   listDocuments(baseId?: string): KnowledgeDocument[] {
