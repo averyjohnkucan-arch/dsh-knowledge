@@ -312,4 +312,19 @@ describe('document metadata in SQLite', () => {
       check.close()
     }
   })
+
+  it('reports documents whose chunk rows are missing, ignoring directory containers', async () => {
+    const path = await storagePath()
+    const { domain } = fakeDomain()
+    const store = await mount(path, domain)
+    stores.push(store)
+    await store.putBase({ id: 'b1', name: 'b1', description: '', createdAt: 1, updatedAt: 1 })
+    await store.putDocument({ id: 'd1', baseId: 'b1', title: 'd1', sourceType: 'text', charCount: 4, chunkCount: 1, createdAt: 1 })
+    await store.putChunks([{ id: 'c-d1', docId: 'd1', baseId: 'b1', index: 0, text: 'text' }])
+    await store.putDocument({ id: 'd2', baseId: 'b1', title: 'd2', sourceType: 'text', charCount: 4, chunkCount: 1, createdAt: 2 })
+    await store.putDocument({ id: 'dir', baseId: 'b1', title: 'dir', sourceType: 'directory', charCount: 0, chunkCount: 0, createdAt: 3 })
+
+    expect(store.documentsWithoutChunks(['b1'])).toBe(1)
+    expect(store.documentsWithoutChunks(['missing'])).toBe(0)
+  })
 })

@@ -1227,6 +1227,26 @@ export class ChunkDatabase implements RetrievalLane {
     }
   }
 
+  /** Documents whose chunk rows are missing.
+   *
+   *  Document metadata keeps its own historical `chunkCount`, so it cannot be
+   *  trusted after an index loss: ask SQLite which documents actually have no
+   *  chunk rows. Directories are excluded because a directory container has no
+   *  chunks by design.
+   */
+  documentsWithoutChunks(baseIds: readonly string[]): number {
+    const scope = [...baseIds]
+    if (scope.length === 0) return 0
+    const placeholders = scope.map(() => '?').join(',')
+    const row = this.db.prepare(
+      `SELECT COUNT(*) AS c FROM document d
+       WHERE d.base_id IN (${placeholders})
+         AND json_extract(d.payload, '$.sourceType') <> 'directory'
+         AND NOT EXISTS (SELECT 1 FROM chunk c WHERE c.doc_id = d.id)`,
+    ).get(...scope) as { c: number }
+    return row.c
+  }
+
   // ── retrieval lanes ────────────────────────────────────────────────────────
 
   async lexical(query: string, baseIds: readonly string[], limit: number, filter?: RetrievalDocumentFilter, deadlineAt?: number): Promise<LaneResult> {

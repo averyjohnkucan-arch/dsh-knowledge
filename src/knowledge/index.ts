@@ -4396,6 +4396,7 @@ export class KnowledgeService extends Service {
     const charCount = documents.reduce((sum, doc) => sum + doc.charCount, 0)
     const tokenCount = documents.reduce((sum, doc) => sum + (doc.tokenCount ?? 0), 0)
     const chunkStats = store.chunkStats(bases.map(base => base.id))
+    const chunklessDocumentCount = store.documentsWithoutChunks(bases.map(base => base.id))
     // Staleness: an embedded chunk is stale when it was produced by a different
     // embedding source than the base's currently resolved configuration.
     let staleChunkCount = 0
@@ -4413,6 +4414,7 @@ export class KnowledgeService extends Service {
       documentCount: documents.length,
       storedDocCount: documents.reduce((sum, doc) => sum + (doc.rawFilePath !== undefined ? 1 : 0), 0),
       chunkCount: chunkStats.count,
+      ...(chunklessDocumentCount > 0 ? { chunklessDocumentCount } : {}),
       charCount,
       tokenCount,
       embedded: chunkStats.embedded,

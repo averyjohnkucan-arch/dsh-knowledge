@@ -226,6 +226,7 @@ export interface Store {
   reconcileOrphanChunks(): Promise<number>
   /** Aggregate chunk stats without loading chunk rows. */
   chunkStats(baseIds: readonly string[]): ChunkStats
+  documentsWithoutChunks(baseIds: readonly string[]): number
   /** SQL-backed retrieval lanes (FTS5 + vector scan); absent on in-memory stores. */
   readonly retrievalLane?: RetrievalLane
   /** Original source bytes of uploaded documents (absent on in-memory stores). */
@@ -791,6 +792,10 @@ class DomainStore implements Store {
     return this.chunkDb.chunkStats(baseIds)
   }
 
+  documentsWithoutChunks(baseIds: readonly string[]): number {
+    return this.chunkDb.documentsWithoutChunks(baseIds)
+  }
+
   async reconcileOrphanChunks(): Promise<number> {
     const known = new Set<string>()
     for (const doc of this.chunkDb.listDocumentRows()) {
@@ -1167,6 +1172,10 @@ class MemoryStore implements Store {
       if (chunk.embedding === undefined) missingEmbedding.add(chunk.docId)
     }
     return { withChunks, missingEmbedding }
+  }
+
+  documentsWithoutChunks(_baseIds: readonly string[]): number {
+    return 0
   }
 
   chunkStats(baseIds: readonly string[]): ChunkStats {
