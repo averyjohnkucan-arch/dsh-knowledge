@@ -1926,3 +1926,14 @@ The exact permission map is `requiredPermission` in `src/knowledge/http.ts`.
 - **Interrupted writes self-heal at boot.** If a hard shutdown interrupts a chunk/vector write, the source documents remain in the domain store but may have zero chunks. With `resumeInterruptedOnStartup` enabled (default), startup finds file documents with `chunkCount === 0` and launches a reindex for their base, rebuilding chunks and embeddings from the stored text — no re-import needed. Directory container documents are skipped because they legitimately have no chunks.
 - **Long imports can be interrupted at any time.** Committed documents stay; an uncommitted batch is discarded by SQLite's WAL recovery and reindexed. Re-running the same Path import is idempotent: unchanged files are skipped by content hash.
 - **Do not measure progress from an in-flight `stats` call alone.** The importing connection can report chunks that are not yet committed; after an abrupt stop those rows disappear. Verify with a reindex/status sweep before declaring an import complete.
+
+### Import progress API
+
+`GET /knowledge/imports` returns every active or recently finished background job:
+
+```json
+[{"jobId":"…","baseId":"…","kind":"directory","imported":123,"skipped":4,
+  "total":50255,"current":"…/Arts/…md","errors":0,"done":false,"cancelled":false}]
+```
+
+Use `imported/total` for progress and ETA, `current` for the file being processed, and `errors`/`cancelled` to distinguish failure from user cancellation. Directory imports and whole-base reindexes share the same shape.
