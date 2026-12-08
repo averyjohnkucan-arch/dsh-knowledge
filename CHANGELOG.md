@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.1
+
+- **Linear document storage**: document metadata moved from the DSH domain JSON unit (whole-file rewrite per document) into SQLite (`knowledge-chunks.sqlite`), with a one-time migration. 5,000 documents now write in ~350 ms instead of growing quadratically; `knowledge.json` drops to config only (~1 KB). Recovery, staged generations and delete-by-base preserved.
+- **Import throughput**: parser queue scales with `importConcurrency`; import progress estimates remaining time from the observed rate.
+- **Reliability**: startup no longer competes silently — reindex and import jobs are visible separately and can be cancelled.
+
 ## 0.9.0
 
 - **Hardware-aware embeddings**: optional OpenVINO iGPU worker (`localEmbeddingDevice: igpu`, `ovModelDir`, `ovPython`), pinned to `GPU.0`; refuses the discrete GPU. Measured 6.1× on a 16-text batch with cosine 0.999981 vs CPU.
