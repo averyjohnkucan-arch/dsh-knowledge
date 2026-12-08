@@ -1,7 +1,7 @@
 # dsh-knowledge 0.8.x: user, administrator, and developer guide
 
 This guide describes the plugin as implemented in this checkout (`package.json`
-version `0.9.0`, branch `ovis-integration`). **Review snapshot:** HEAD
+version `0.9.1`, branch `ovis-integration`). **Review snapshot:** HEAD
 `5ec5372` (`5ec53727ff8a2c006c3b398a12a7e9055c0a7cd2`), 2026-12-07 13:11 PT,
 with a dirty working tree: a parallel code-review loop was landing changes in
 `src/` and `tests/` while this guide was written. Findings describe that
@@ -33,7 +33,7 @@ says so instead of presenting it as verified.
 
 ### 0.2 Version and artifacts
 
-- Package version: `0.9.0` (`package.json`).
+- Package version: `0.9.1` (`package.json`).
 - Bundle patch: `cordis.patch.yml` inserts the three rows and deployment
   defaults.
 - Client bundle: `lib/client.js`, built from `src/ui/client/index.tsx` and
@@ -365,12 +365,20 @@ to `true` unless the OCR path changes.
 
 ### 3.2 Fresh profile install
 
+**Profile bootstrap gotcha.** A brand-new profile has no `pnpm-workspace.yaml`,
+so the first `dsh plugin --profile <name> add <tarball>` can stop at
+`Run "pnpm approve-builds"` after it has already created the profile and linked
+the package. Write the workspace policy file (section 3.1) into
+`~/.dsh/profiles/<name>/pnpm-workspace.yaml`, then run the same `add` again — it
+then installs cleanly. This was observed with 0.9.1 on a fresh profile.
+
+
 ```sh
 # 1. Choose or create a profile.
 dsh plugin --profile kb-test add dsh-knowledge
 
 # 2. If testing a locally packed candidate:
-dsh plugin --profile kb-test add ./dsh-knowledge-0.9.0.tgz
+dsh plugin --profile kb-test add ./dsh-knowledge-0.9.1.tgz
 
 # 3. Start the profile's Web service, then open its URL and refresh the page.
 ```
