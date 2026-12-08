@@ -1953,7 +1953,7 @@ export class KnowledgeService extends Service {
       baseId,
       scanning: { total: job?.total ?? docs.length, done: job !== undefined || docs.length > 0 },
       import: job === undefined ? null : {
-        imported: job.imported, skipped: job.skipped, total: job.total, current: job.current, done: job.done, cancelled: job.cancelled,
+        imported: job.imported, skipped: job.skipped, doneCount: Math.max(job.imported + job.skipped, docs.length), total: job.total, current: job.current, done: job.done, cancelled: job.cancelled,
         errors: job.errors.slice(0, 50),
       },
       embedding: { documents: stats.documentCount, chunks: stats.chunkCount, embedded: stats.embedded, dimensions: stats.embeddingDimensions },
@@ -1997,7 +1997,10 @@ export class KnowledgeService extends Service {
         await this.ingestPathFile(job.baseId, file, basename(file))
         job.imported += 1
       } catch (error) {
-        job.errors.push({ file, error: error instanceof Error ? error.message : String(error) })
+        const message = error instanceof Error ? error.message : String(error)
+        // Re-importing an already-indexed file is a skip, not a failure.
+        if (/already contains identical content|duplicate document/i.test(message)) job.skipped += 1
+        else job.errors.push({ file, error: message })
       }
     }
     job.done = true

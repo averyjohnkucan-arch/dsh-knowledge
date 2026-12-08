@@ -3,7 +3,7 @@ import type { JSX } from 'react'
 
 interface PipelineSnapshot {
   scanning: { total: number; done: boolean }
-  import: null | { imported: number; skipped: number; total: number; current: string; done: boolean; cancelled: boolean; errors: Array<{ file: string; error: string }> }
+  import: null | { imported: number; skipped: number; doneCount: number; total: number; current: string; done: boolean; cancelled: boolean; errors: Array<{ file: string; error: string }> }
   embedding: { documents: number; chunks: number; embedded: boolean; dimensions?: number }
   active: Array<{ documentId: string; title: string; stage: string; progress: number }>
 }
@@ -46,7 +46,7 @@ export function BasePipelinePanel({ baseId }: { baseId: string }): JSX.Element |
   if (failed || snapshot === null) return null
   const job = snapshot.import
   const scanningPct = job !== null ? 100 : (snapshot.scanning.total > 0 ? 100 : 0)
-  const importPct = job === null ? (snapshot.scanning.total > 0 ? 100 : 0) : job.total === 0 ? 0 : (job.imported + job.skipped) / job.total * 100
+  const importPct = job === null ? (snapshot.scanning.total > 0 ? 100 : 0) : job.total === 0 ? 0 : job.doneCount / job.total * 100
   const embeddingActive = snapshot.active.filter(item => item.stage === 'embedding')
   const parsingActive = snapshot.active.filter(item => item.stage === 'parsing' || item.stage === 'checking' || item.stage === 'normalizing')
   const embedPct = snapshot.embedding.embedded && embeddingActive.length === 0 ? 100
@@ -59,7 +59,7 @@ export function BasePipelinePanel({ baseId }: { baseId: string }): JSX.Element |
     <div style={{ border: '1px solid #e5e7eb', borderRadius: 10, padding: '10px 12px', margin: '10px 0 12px', background: '#fbfcfe' }}>
       <div style={{ fontSize: 12, fontWeight: 600, color: '#111827', marginBottom: 8 }}>Pipeline</div>
       <Line label="Scanning folders" detail={`${snapshot.scanning.total} files${job?.done ? ' · done' : ''}`} value={scanningPct} color="#6366f1" />
-      <Line label="Importing documents" detail={job === null ? 'idle' : `${job.imported + job.skipped}/${job.total}`} value={importPct} color="#2563eb" />
+      <Line label="Importing documents" detail={job === null ? 'idle' : `${job.doneCount}/${job.total} (${job.total - job.doneCount} left)`} value={importPct} color="#2563eb" />
       <Line label="Extracting / OCR pages" detail={parsingActive.length > 0 ? `${parsingActive.length} active` : (job?.done ? 'idle' : 'waiting')} value={parsePct} color="#f59e0b" />
       <Line label="Vectorizing chunks" detail={`${snapshot.embedding.chunks} chunks${snapshot.embedding.embedded ? ' · embedded' : ''}`} value={embedPct} color="#10b981" />
       {current !== null && (
