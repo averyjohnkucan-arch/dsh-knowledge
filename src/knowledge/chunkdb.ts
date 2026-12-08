@@ -185,6 +185,14 @@ function decodeEmbeddingFloat32(blob: Buffer | null | undefined): Float32Array |
 
 /** Cosine similarity between two equal-length float32 vectors (true cosine,
  *  correct for raw and unit-normalized vectors alike; NaN-safe). */
+function signBits(vector: Float32Array): Uint8Array {
+  const bits = new Uint8Array(Math.ceil(vector.length / 8))
+  for (let i = 0; i < vector.length; i += 1) {
+    if (vector[i]! > 0) bits[i >> 3]! |= 1 << (i & 7)
+  }
+  return bits
+}
+
 function cosineFloat32(a: Float32Array, b: Float32Array): number {
   if (a.length === 0 || a.length !== b.length) return 0
   let dot = 0
@@ -305,6 +313,8 @@ export class ChunkDatabase implements RetrievalLane {
    * exact (per doc / per base), never a whole-store flush.
    */
   private readonly vectorCache = new Map<string, Array<{ id: string; docId: string; vector: Float32Array }>>()
+  /** Coarse 1-bit cache for bases too large to hold full vectors. */
+  private readonly binaryCache = new Map<string, { ids: string[]; docIds: string[]; signs: Uint8Array; dims: number; dataVersion: number }>()
   /** `PRAGMA data_version` observed when each base's cache was loaded, so a
    *  write from another connection invalidates it instead of being invisible. */
   private readonly vectorCacheDataVersion = new Map<string, number>()
@@ -320,7 +330,7 @@ export class ChunkDatabase implements RetrievalLane {
    */
   private readonly documentCache = new Map<string, KnowledgeDocument>()
   private static readonly DOCUMENT_CACHE_LIMIT = 1000
-  private static readonly VECTOR_CACHE_LIMIT = 400_000
+  private static readonly VECTOR_CACHE_LIMIT = Number(process.env.KB_VECTOR_CACHE_LIMIT ?? 400_000)
   private documentCacheDataVersion: number | undefined
 
   private static readonly SELECT_COLUMNS = 'chunk_id, doc_id, base_id, idx, text, heading, context, embedding, embedding_model, source_spans, processing_revision'
@@ -1316,10 +1326,10 @@ export class ChunkDatabase implements RetrievalLane {
     let total = 0
     let scanned = 0
     for (const baseId of scope) {
-      const cached = this.vectorScanOrCache(baseId, query, allowed, excluded, limit, deadlineAt)
-      if (cached !== undefined) {
-        total += cached.total
-        for (const hit of cached.scored) scored.push(hit)
+      const binary = this.binaryLane(baseId, query, allowed, excluded, limit, deadlineAt)
+      if (binary !== undefined) {
+        total += binary.total
+        for (const hit of binary.scored) scored.push(hit)
         continue
       }
       for (const entry of this.ensureVectorCache(baseId)) {
@@ -1339,6 +1349,92 @@ export class ChunkDatabase implements RetrievalLane {
       if (chunk !== undefined) hits.push({ ...chunk, score: candidate.score })
     }
     return { total, hits }
+  }
+
+  /** Approximate lane for bases above the full-vector cache limit: keep one
+   *  sign bit per dimension, find candidates by Hamming distance, then rescore
+   *  only those candidates exactly from SQLite. */
+  private binaryLane(
+    baseId: string,
+    query: Float32Array | null,
+    allowed: Set<string> | undefined,
+    excluded: Set<string>,
+    limit: number,
+    deadlineAt: number | undefined,
+  ): { total: number; scored: Array<{ id: string; score: number }> } | undefined {
+    const count = (this.db.prepare('SELECT count(*) AS n FROM chunk WHERE base_id = ? AND embedding IS NOT NULL').get(baseId) as { n: number }).n
+    if (count <= ChunkDatabase.VECTOR_CACHE_LIMIT) return undefined
+    if (query === null) return { total: count, scored: [] }
+    const cache = this.ensureBinaryCache(baseId)
+    if (cache.dims !== query.length) return { total: count, scored: [] }
+    const querySigns = signBits(query)
+    const bytes = querySigns.length
+    const candidates: Array<{ index: number; distance: number }> = []
+    const maxCandidates = 512
+    let worst = Number.POSITIVE_INFINITY
+    let scanned = 0
+    for (let i = 0; i < cache.ids.length; i += 1) {
+      if ((scanned++ & 1023) === 0) throwIfDeadlineExpired(deadlineAt)
+      const docId = cache.docIds[i]!
+      if ((allowed !== undefined && !allowed.has(docId)) || excluded.has(docId)) continue
+      let distance = 0
+      const offset = i * bytes
+      for (let b = 0; b < bytes; b += 1) {
+        let x = cache.signs[offset + b]! ^ querySigns[b]!
+        while (x !== 0) { distance += 1; x &= x - 1 }
+      }
+      if (candidates.length < maxCandidates) {
+        candidates.push({ index: i, distance })
+        if (candidates.length === maxCandidates) { candidates.sort((a, b) => a.distance - b.distance); worst = candidates[candidates.length - 1]!.distance }
+      } else if (distance < worst) {
+        candidates[candidates.length - 1] = { index: i, distance }
+        candidates.sort((a, b) => a.distance - b.distance)
+        worst = candidates[candidates.length - 1]!.distance
+      }
+    }
+    const ids = candidates.map(candidate => cache.ids[candidate.index]!)
+    const exact = new Map<string, number>()
+    for (let i = 0; i < ids.length; i += 400) {
+      const batch = ids.slice(i, i + 400)
+      const placeholders = batch.map(() => '?').join(',')
+      const rows = this.db.prepare(`SELECT chunk_id, embedding FROM chunk WHERE chunk_id IN (${placeholders})`).all(...batch) as Array<{ chunk_id: string; embedding: Buffer | null }>
+      for (const row of rows) {
+        const vector = decodeEmbeddingFloat32(row.embedding)
+        if (vector !== undefined && vector.length === query.length) exact.set(row.chunk_id, cosineFloat32(query, vector))
+      }
+    }
+    const scored = [...exact.entries()].map(([id, score]) => ({ id, score })).sort((a, b) => b.score - a.score).slice(0, limit)
+    return { total: count, scored }
+  }
+
+  private ensureBinaryCache(baseId: string): { ids: string[]; docIds: string[]; signs: Uint8Array; dims: number; dataVersion: number } {
+    const dataVersion = this.readPragmaInt('data_version')
+    const cached = this.binaryCache.get(baseId)
+    if (cached !== undefined && cached.dataVersion === dataVersion) return cached
+    const rows = this.db.prepare('SELECT chunk_id, doc_id, embedding FROM chunk WHERE base_id = ? AND embedding IS NOT NULL').iterate(baseId) as Iterable<{ chunk_id: string; doc_id: string; embedding: Buffer | null }>
+    const ids: string[] = []
+    const docIds: string[] = []
+    let signs = new Uint8Array(1024)
+    let dims = 0
+    let bytesPerRow = 0
+    for (const row of rows) {
+      const vector = decodeEmbeddingFloat32(row.embedding)
+      if (vector === undefined) continue
+      if (bytesPerRow === 0) { dims = vector.length; bytesPerRow = Math.ceil(dims / 8) }
+      if (vector.length !== dims) continue
+      if (ids.length * bytesPerRow + bytesPerRow > signs.length) {
+        const grown = new Uint8Array(Math.max(signs.length * 2, (ids.length + 1) * bytesPerRow))
+        grown.set(signs.subarray(0, ids.length * bytesPerRow))
+        signs = grown
+      }
+      signs.set(signBits(vector), ids.length * bytesPerRow)
+      ids.push(row.chunk_id)
+      docIds.push(row.doc_id)
+    }
+    const trimmed = signs.slice(0, ids.length * bytesPerRow)
+    const entry = { ids, docIds, signs: trimmed, dims, dataVersion }
+    this.binaryCache.set(baseId, entry)
+    return entry
   }
 
   /** Large bases skip the in-memory vector cache: a 50k-document library
