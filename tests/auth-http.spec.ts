@@ -271,8 +271,9 @@ describe('HTTP authentication and ACLs (AD mock)', () => {
     expect(Buffer.from(await pubRaw.arrayBuffer()).toString('utf8')).toBe('needle public alpha')
     expect((await call(root, 'GET', `/documents/${noteId}`, { cookie: alice })).status).toBe(200)
 
-    // Readers cannot administer bases or read the raw policy file.
-    expect((await call(root, 'POST', '/bases', { cookie: alice, body: { name: 'nope' } })).status).toBe(403)
+    // Readers may create a private base for themselves, but cannot administer
+    // existing bases or read the raw policy file.
+    expect((await call(root, 'POST', '/bases', { cookie: alice, body: { name: 'reader-private' } })).status).toBe(200)
     expect((await call(root, 'PATCH', `/bases/${engineeringBaseId}`, { cookie: alice, body: { config: { shared: true } } })).status).toBe(403)
     expect((await call(root, 'GET', '/auth/policy', { cookie: alice })).status).toBe(403)
 
