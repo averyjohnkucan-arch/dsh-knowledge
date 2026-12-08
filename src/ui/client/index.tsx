@@ -15,6 +15,7 @@ import { en, zh } from './locales.js'
 import { createKnowledgePanelStore } from './panel-store.js'
 import { createDirectoryActions } from './directory-actions.js'
 import { installKnowledgeSource } from './source-viewer.js'
+import { installWorkingCollapse } from './working-collapse.js'
 
 /** Dictionary namespace owned by this plugin. */
 const NS = 'settings.knowledge'
@@ -37,10 +38,18 @@ export function apply(ctx: Context): void {
   installKnowledgeSource(ctx)
   const slots = ctx.get('slots') as SlotsService | undefined
   const locale = ctx.get('locale') as LocaleService | undefined
-  if (slots === undefined || locale === undefined) return
+  if (slots === undefined || locale === undefined) {
+    // The collapse observer is independent of the panel slots; keep it active
+    // even on an app generation that lacks the settings services.
+    installWorkingCollapse(ctx)
+    return
+  }
 
   ctx.effect(() => locale.register(NS, { zh, en }), 'ui-knowledge: dictionaries')
   const t = locale.bind(NS) as Translate
+  // Always loaded, independent of the panel: hides per-turn metadata rows and
+  // exposes the per-conversation "Show working details" menu entry.
+  installWorkingCollapse(ctx, t)
   const store = createKnowledgePanelStore()
   const api = new KnowledgeApi()
 

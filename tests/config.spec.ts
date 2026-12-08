@@ -61,6 +61,7 @@ describe('resolveConfig', () => {
       injectUsagePrompt: true,
       autoRetrieveCitation: true,
       acknowledgeFirst: true,
+      collapseWorking: true,
       sharepointTenantId: '',
       sharepointClientId: '',
       sharepointClientSecret: '',
@@ -91,6 +92,17 @@ describe('resolveConfig', () => {
     expect(resolveConfig(base, { acknowledgeFirst: false }).acknowledgeFirst).toBe(false)
     expect(resolveConfigFor(base, { acknowledgeFirst: false }, { acknowledgeFirst: true }).acknowledgeFirst).toBe(true)
     expect(() => configOverridesSchema.parse({ acknowledgeFirst: 'false' })).toThrow()
+  })
+  it('persists the working-details collapse switch and defaults it on', () => {
+    // Browser-only display preference, but the override must survive the
+    // durable boundary: a missing key here is stripped on save and the
+    // checkbox silently snaps back to the default.
+    expect(configOverridesSchema.parse({ collapseWorking: false })).toEqual({ collapseWorking: false })
+    expect(resolveConfig(base, {}).collapseWorking).toBe(true)
+    expect(resolveConfig(base, { collapseWorking: false }).collapseWorking).toBe(false)
+    // A base cannot override it; it is a global conversation setting.
+    expect(baseConfigSchema.parse({ collapseWorking: false })).toEqual({})
+    expect(() => configOverridesSchema.parse({ collapseWorking: 'false' })).toThrow()
   })
   it('persists and resolves the citation switch independently of auto-retrieval', () => {
     expect(configOverridesSchema.parse({ autoRetrieveCitation: false })).toEqual({ autoRetrieveCitation: false })

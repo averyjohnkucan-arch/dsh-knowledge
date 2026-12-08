@@ -238,6 +238,10 @@ export type KnowledgeKey =
   | 'autoRetrieveCitationHint'
   | 'injectUsagePrompt'
   | 'injectUsagePromptHint'
+  | 'collapseWorking'
+  | 'collapseWorkingHint'
+  | 'showWorkingDetails'
+  | 'hideWorkingDetails'
   | 'autoRetrieveWeight'
   | 'autoRetrieveWeightHint'
   | 'localWorkerIdleTimeoutMs'
@@ -684,6 +688,10 @@ export const zh: Record<KnowledgeKey, string> = {
   autoRetrieve: '自动检索（用户消息进来时预检索并注入相关背景）',
   injectUsagePrompt: '可用知识库提示',
   injectUsagePromptHint: '每次请求仅提示库名；关闭不影响知识库工具或自动检索',
+  collapseWorking: '折叠工作详情',
+  collapseWorkingHint: '将上下文注入、思考与工具调用折叠为一行不可展开的 Working 行（默认）',
+  showWorkingDetails: '显示工作详情',
+  hideWorkingDetails: '隐藏工作详情',
   autoRetrieveHint: '开启后，模型回答事实性问题时自动使用知识库内容，无需显式提到“知识库”；关闭后仅按需调用（knowledge_search 工具 + 显式请求）',
   autoRetrieveMode: '自动检索时机',
   autoRetrieveModeHint: '每条消息自动检索、仅首条消息检索，或完全手动（只在模型调用 knowledge_search 时检索）',
@@ -1145,6 +1153,10 @@ export const en: Record<KnowledgeKey, string> = {
   autoRetrieve: 'Auto-retrieve (pre-search user messages and inject relevant background)',
   injectUsagePrompt: 'Available knowledge-base prompt',
   injectUsagePromptHint: 'Lists base names on each request; turning it off keeps tools and auto-retrieval available',
+  collapseWorking: 'Collapse working details',
+  collapseWorkingHint: 'Collapse context injections, thinking and tool calls into one non-expandable Working row (default).',
+  showWorkingDetails: 'Show working details',
+  hideWorkingDetails: 'Hide working details',
   autoRetrieveHint: 'When on, the model automatically uses knowledge-base content for factual questions without an explicit "knowledge base" mention; when off, only on-demand calls (knowledge_search tool + explicit requests)',
   autoRetrieveMode: 'Automatic retrieval',
   autoRetrieveModeHint: 'Search automatically on every message, only the first message, or never (only when the model calls knowledge_search)',

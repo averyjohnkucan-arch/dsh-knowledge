@@ -222,6 +222,8 @@ export const configOverridesSchema = z.object({
   acknowledgeFirst: z.boolean().optional(),
   autoRetrieveCitation: z.boolean().optional(),
   injectUsagePrompt: z.boolean().optional(),
+  /** Collapse per-turn working rows into one non-expandable `Working` row. */
+  collapseWorking: z.boolean().optional(),
   autoRetrieveWeight: z.number().int().gte(0).lte(5).optional(),
   localModelCacheDir: z.string().optional(),
   localWorkerIdleTimeoutMs: z.number().int().gte(0).optional(),
@@ -279,6 +281,8 @@ export interface ConfigOverrides {
   acknowledgeFirst?: boolean
   autoRetrieveCitation?: boolean
   injectUsagePrompt?: boolean
+  /** Collapse per-turn working rows into one non-expandable `Working` row. */
+  collapseWorking?: boolean
   autoRetrieveWeight?: number
   localModelCacheDir?: string
   localWorkerIdleTimeoutMs?: number

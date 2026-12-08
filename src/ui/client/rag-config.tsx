@@ -12,6 +12,7 @@ import type { BaseConfig, BaseSummary, EmbeddingProvider, KnowledgeConfig, Knowl
 import { accentSoft, C, style } from './theme.js'
 import { IconRefresh } from './icons.js'
 import { ModelRuntimeStatus } from './ModelRuntimeStatus.js'
+import { WORKING_CONFIG_EVENT } from './working-collapse-model.js'
 import type { KnowledgeKey, Translate } from './locales.js'
 
 const SEARCH_MODE_LABEL: Record<SearchMode, KnowledgeKey> = {
@@ -324,7 +325,12 @@ export function RagConfigPanel(props: PanelProps): JSX.Element {
         if (values[key] !== initial[key]) patch[key] = values[key]
       }
       try {
-        await api.setConfig(patch as Partial<KnowledgeConfig>)
+        const next = await api.setConfig(patch as Partial<KnowledgeConfig>)
+        if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+          window.dispatchEvent(new CustomEvent(WORKING_CONFIG_EVENT, {
+            detail: { collapseWorking: next.collapseWorking !== false },
+          }))
+        }
         onSaved()
       } catch (err) {
         setSaveError(err instanceof Error ? err.message : String(err))
@@ -951,6 +957,16 @@ export function RagConfigPanel(props: PanelProps): JSX.Element {
                   onChange={(e) => patch({ injectUsagePrompt: e.target.checked })}
                 />
               </FieldRow>
+              {scope === 'global' && (
+                <FieldRow label={t('collapseWorking')} hint={t('collapseWorkingHint')}>
+                  <input
+                    type="checkbox"
+                    aria-label={t('collapseWorking')}
+                    checked={values.collapseWorking !== false}
+                    onChange={(e) => patch({ collapseWorking: e.target.checked })}
+                  />
+                </FieldRow>
+              )}
               <FieldRow label={t('chunkSeparator')} hint={t('chunkSeparatorHint')}>
                 <input
                   style={{ ...style.input, width: 140 }}

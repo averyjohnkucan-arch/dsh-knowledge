@@ -349,6 +349,11 @@ export interface KnowledgeConfig {
   /** Ask the model to cite auto-retrieve source labels (default true). */
   autoRetrieveCitation?: boolean
   injectUsagePrompt?: boolean
+  /**
+   * Fold each turn's context injections, thinking, tool calls and progress
+   * lines into one small non-expandable `Working` row (default true).
+   */
+  collapseWorking?: boolean
   autoRetrieveWeight: number
   /** Local-model worker idle timeout in ms (0 = never release; keeps the
    *  model hot and avoids an onnxruntime binding reload on respawn). */

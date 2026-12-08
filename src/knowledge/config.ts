@@ -98,6 +98,12 @@ export interface Config {
   /** Include the short available-base list in the system prompt. */
   injectUsagePrompt?: boolean
   /**
+   * Collapse per-turn working rows (context injections, thinking, tool calls
+   * and progress lines) into one small non-expandable `Working` row. Browser
+   * rendering preference; default true.
+   */
+  collapseWorking?: boolean
+  /**
    * Auto-retrieve seat cap per base (0–5, default 3; 0 excludes a base):
    * how many of THIS base's chunks may enter one injection.
    */
@@ -190,6 +196,7 @@ export const Config: Schema<Config> = Schema.object({
   acknowledgeFirst: Schema.boolean().default(true),
   autoRetrieveCitation: Schema.boolean().default(true),
   injectUsagePrompt: Schema.boolean().default(true),
+  collapseWorking: Schema.boolean().default(true),
   autoRetrieveWeight: Schema.number().default(3),
   localWorkerIdleTimeoutMs: Schema.number().default(60000),
   authMode: Schema.union(['none', 'local', 'ad']).default('none'),
@@ -265,6 +272,7 @@ export function resolveConfig(config: Config, overrides: ConfigOverrides): Knowl
     acknowledgeFirst: overrides.acknowledgeFirst ?? config.acknowledgeFirst ?? true,
     autoRetrieveCitation: overrides.autoRetrieveCitation ?? config.autoRetrieveCitation ?? true,
     injectUsagePrompt: overrides.injectUsagePrompt ?? config.injectUsagePrompt ?? true,
+    collapseWorking: overrides.collapseWorking ?? config.collapseWorking ?? true,
     autoRetrieveWeight: clampInt(overrides.autoRetrieveWeight ?? config.autoRetrieveWeight, 0, 5, 3),
     localWorkerIdleTimeoutMs: clampInt(overrides.localWorkerIdleTimeoutMs ?? config.localWorkerIdleTimeoutMs, 0, 24 * 3600 * 1000, 60000),
     localModelCacheDir: overrides.localModelCacheDir ?? config.localModelCacheDir,
@@ -332,6 +340,7 @@ export function resolveConfigFor(config: Config, overrides: ConfigOverrides, bas
     acknowledgeFirst: baseConfig.acknowledgeFirst ?? resolved.acknowledgeFirst ?? true,
     autoRetrieveCitation: resolved.autoRetrieveCitation,
     injectUsagePrompt: baseConfig.injectUsagePrompt ?? resolved.injectUsagePrompt,
+    collapseWorking: resolved.collapseWorking,
     autoRetrieveWeight: clampInt(baseConfig.autoRetrieveWeight ?? resolved.autoRetrieveWeight, 0, 5, 3),
   }
 }

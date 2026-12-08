@@ -43,6 +43,7 @@ function renderer(exportName: string, props: Record<string, unknown>) {
     './theme.js': { accentSoft, C, style },
     './icons.js': { IconRefresh: () => null },
     './ModelRuntimeStatus.js': { ModelRuntimeStatus: () => null },
+    './working-collapse-model.js': { WORKING_CONFIG_EVENT: 'dsh-knowledge:config-changed' },
   }
   runInNewContext(compiled.get('rag-config')!, {
     module,

@@ -514,6 +514,12 @@ export interface KnowledgeConfig {
   readonly autoRetrieveCitation?: boolean
   /** Include the available-base list in the system prompt (default true). */
   readonly injectUsagePrompt?: boolean
+  /**
+   * Collapse each conversation turn's context injections, thinking and tool
+   * calls into one small non-expandable `Working` row (default true). Purely a
+   * browser rendering preference; the host only stores/returns it.
+   */
+  readonly collapseWorking: boolean
   /** Auto-retrieve seat cap per base (0–5, 0 = excluded; see BaseConfig). */
   readonly autoRetrieveWeight: number
   /** Local-model worker idle timeout in ms (0 = never release; see Config). */

@@ -35,6 +35,7 @@ function renderer(name: string, exportName: string, props: Record<string, unknow
     react, 'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'fragment' },
     './theme.js': { C, style }, './icons.js': { IconRefresh: () => null },
     './ModelRuntimeStatus.js': { ModelRuntimeStatus: () => null },
+    './working-collapse-model.js': { WORKING_CONFIG_EVENT: 'dsh-knowledge:config-changed' },
   }
   runInNewContext(compiled.get(name)!, { module, exports: module.exports, Date,
     require: (id: string) => { if (!(id in modules)) throw new Error(`Unexpected UI dependency ${id}`); return modules[id] },
