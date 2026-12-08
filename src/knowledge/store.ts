@@ -697,7 +697,21 @@ class DomainStore implements Store {
   ): Promise<InterruptedImportRecovery> {
     let removed = 0
     const resume: string[] = []
-    for (const doc of this.chunkDb.listDocumentRows()) {
+    const documents = this.chunkDb.listDocumentRows()
+    // The same metadata-transient hazard as orphan-chunk cleanup: if the base
+    // table did not load, every document looks like the leftover of a removed
+    // base and recovery would delete the whole library. Refuse to delete on an
+    // empty base table, and cap one recovery pass at max(50, 10% of documents).
+    if (this.listBases().length === 0 && documents.length > 0) {
+      console.warn(`dsh-knowledge: refusing interrupted-import recovery for ${documents.length} document(s): base metadata is empty`)
+      return { removed: 0, resume: [] }
+    }
+    const removalCap = Math.max(50, Math.floor(documents.length * 0.1))
+    for (const doc of documents) {
+      if (removed >= removalCap) {
+        console.warn(`dsh-knowledge: stop interrupted-import recovery after ${removed} removal(s) (limit ${removalCap})`)
+        break
+      }
       const id = doc.id
       // A document whose base no longer exists can never be re-indexed: it is a
       // leftover of a base removal, not a crash mid-import. Collect it instead

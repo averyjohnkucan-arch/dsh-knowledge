@@ -313,6 +313,18 @@ describe('document metadata in SQLite', () => {
     }
   })
 
+  it('does not delete documents when the base table failed to load', async () => {
+    const path = await storagePath()
+    const { domain } = fakeDomain()
+    const store = await mount(path, domain)
+    stores.push(store)
+    await store.putDocument({ id: 'd1', baseId: 'b1', title: 'd1', sourceType: 'text', rawText: 'text', charCount: 4, chunkCount: 1, createdAt: 1 })
+
+    const recovery = await store.recoverInterruptedImports(Date.now())
+    expect(recovery.removed).toBe(0)
+    expect(store.getDocument('d1')).toBeDefined()
+  })
+
   it('refuses to delete chunks when document metadata did not load', async () => {
     const path = await storagePath()
     const { domain } = fakeDomain()
