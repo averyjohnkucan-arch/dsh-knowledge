@@ -219,7 +219,12 @@ class OvisWorker {
 let worker: OvisWorker | undefined
 
 /** The OCR worker needs the discrete GPU; leave room for interactive models. */
-const OCR_MIN_FREE_GPU_MIB = 4096
+const OCR_MIN_FREE_GPU_MIB_DEFAULT = 4096
+
+function ocrMinFreeGpuMiB(): number {
+  const configured = Number(process.env.DSH_KNOWLEDGE_OCR_MIN_FREE_MIB ?? OCR_MIN_FREE_GPU_MIB_DEFAULT)
+  return Number.isFinite(configured) ? configured : OCR_MIN_FREE_GPU_MIB_DEFAULT
+}
 
 function gpuFreeMiB(): Promise<number | undefined> {
   return new Promise(resolve => {
@@ -244,9 +249,10 @@ export async function ovisOcrPdfText(bytes: Uint8Array): Promise<string> {
   if (install === undefined) {
     throw ocrError('ocr_unavailable', 'OvisOCR3 is not installed for this Harness')
   }
-  const free = await gpuFreeMiB()
-  if (free !== undefined && free < OCR_MIN_FREE_GPU_MIB) {
-    throw ocrError('ocr_gpu_busy', `OCR pauses while the GPU serves interactive models (${free} MiB free, ${OCR_MIN_FREE_GPU_MIB} MiB required)`)
+  const limit = ocrMinFreeGpuMiB()
+  const free = limit > 0 ? await gpuFreeMiB() : undefined
+  if (free !== undefined && free < limit) {
+    throw ocrError('ocr_gpu_busy', `OCR pauses while the GPU serves interactive models (${free} MiB free, ${limit} MiB required)`)
   }
   worker ??= new OvisWorker(install)
   try {

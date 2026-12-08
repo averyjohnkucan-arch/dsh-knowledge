@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { deflateSync } from 'node:zlib'
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -137,6 +137,12 @@ describe('rgbaToPng', () => {
 })
 
 describe('local OCR fallback', () => {
+  beforeEach(() => {
+    // The GPU admission guard is exercised on real hardware, not the fake
+    // worker below; disable it so these tests measure the worker path.
+    vi.stubEnv('DSH_KNOWLEDGE_OCR_MIN_FREE_MIB', '0')
+  })
+
   it('returns empty when the OCR models are not downloaded (caller keeps its error)', async () => {
     // Point the cache at an EMPTY directory so this asserts the gate rather than
     // whatever happens to be installed on the machine running the suite: the same
