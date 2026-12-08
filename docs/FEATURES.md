@@ -547,7 +547,7 @@ exist; progress is reported per document stage.
 | Surface | Data |
 |---|---|
 | `GET /knowledge/pipeline?baseId=` | `scanning`, `import` job (counts, current file, ETA seconds, first 50 errors), `embedding` totals and chunkless count, `active` per-document stage and percentage. |
-| `GET /knowledge/imports` | All live and recent background jobs with base, kind, imported, skipped, total, current, error count, done, cancelled, start time. |
+| `GET /knowledge/imports` | All live and recent background jobs with base, kind, imported, skipped, total, current, error count, done, cancelled, start time, and `queuePosition` (1-based among active jobs by start time, null when finished). |
 | `GET /knowledge/indexing-status` | Live per-document phase (`parsing` or `embedding`), progress, current processing stage, lingering final progress for 60 s, and terminal failures for 10 minutes. |
 | `GET /knowledge/import-directory/:jobId` | One import job record. |
 | `GET /knowledge/reindex/:jobId` | One reindex job record. |

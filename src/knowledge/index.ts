@@ -2072,7 +2072,11 @@ export class KnowledgeService extends Service {
   }
 
   /** Active and recently finished background imports/reindexes, for progress UI. */
-  importJobs(): Array<{ jobId: string; baseId: string; kind: string; imported: number; skipped: number; total: number; current: string; errors: number; done: boolean; cancelled: boolean; startedAt: number }> {
+  importJobs(): Array<{ jobId: string; baseId: string; kind: string; imported: number; skipped: number; total: number; current: string; errors: number; done: boolean; cancelled: boolean; startedAt: number; queuePosition: number | null }> {
+    const active = [...this.jobs.entries()]
+      .filter(([, job]) => !job.done && !job.cancelled)
+      .sort((a, b) => a[1].startedAt - b[1].startedAt)
+      .map(([jobId]) => jobId)
     return [...this.jobs.entries()].map(([jobId, job]) => ({
       jobId,
       baseId: job.baseId,
@@ -2085,6 +2089,7 @@ export class KnowledgeService extends Service {
       done: job.done,
       cancelled: job.cancelled,
       startedAt: job.startedAt,
+      queuePosition: job.done || job.cancelled ? null : active.indexOf(jobId) + 1,
     }))
   }
 
