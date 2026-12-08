@@ -21,8 +21,8 @@ export interface WorkingConfigEventDetail {
 /**
  * Decide whether a conversation turn should fold its working rows.
  *
- * Precedence: the global setting defaults to ON (an absent or legacy value
- * collapses); an explicit `false` shows every row. A per-conversation "Show
+ * Precedence: collapse only when the global setting is explicitly ON; an
+ * absent/legacy value keeps every row visible. A per-conversation "Show
  * working details" override can only reveal rows — it cannot re-enable folding
  * when the global setting is off.
  * @param collapseWorking - global `collapseWorking` setting, possibly absent on older payloads.
@@ -33,7 +33,7 @@ export function shouldCollapseWorking(
   collapseWorking: boolean | undefined,
   threadShowWorking: boolean | undefined,
 ): boolean {
-  return collapseWorking !== false && threadShowWorking !== true
+  return collapseWorking === true && threadShowWorking !== true
 }
 
 /**
@@ -50,7 +50,6 @@ const WORKING_LABELS: ReadonlySet<string> = new Set([
   'working',
   'working…',
   'deep diving',
-  'completed',
   // Chinese UI labels (zh dictionary of the installed DSH chat clients).
   '上下文注入',
   '思考',
@@ -63,7 +62,6 @@ const WORKING_LABELS: ReadonlySet<string> = new Set([
 
 /** Progress labels that carry a duration suffix. */
 const WORKING_PREFIXES: readonly string[] = [
-  'completed in ',
   'deep diving for ',
   '已完成，用时 ',
   '深度求索中，用时 ',

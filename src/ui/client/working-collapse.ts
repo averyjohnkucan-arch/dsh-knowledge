@@ -237,6 +237,8 @@ function collectCandidates(flow: Element): Candidate[] {
     const group = element.matches('[data-chat-running]')
       ? precedingTurnKey(element) ?? '__running__'
       : turnKeyOf(element)
+    const text = (element.textContent ?? '').trim().toLowerCase()
+    if (text.startsWith('completed in ') || text.startsWith('已完成，用时')) continue
     if (group === undefined) continue
     candidates.push({ element, group })
   }
@@ -402,8 +404,7 @@ export function installWorkingCollapse(ctx: Context, translate?: Translate): voi
       timer = undefined
       reconcile()
     }
-    if (typeof requestAnimationFrame === 'function') frame = requestAnimationFrame(run)
-    else timer = setTimeout(run, 50)
+    timer = setTimeout(run, 120)
   }
 
   const setGlobalEnabled = (next: boolean): void => {
@@ -418,7 +419,7 @@ export function installWorkingCollapse(ctx: Context, translate?: Translate): voi
     refreshing = true
     try {
       const config = await new KnowledgeApi().getConfig()
-      if (!disposed) setGlobalEnabled(config.collapseWorking !== false)
+      if (!disposed) setGlobalEnabled(config.collapseWorking === true)
     } catch {
       // The panel may be unavailable during sign-in; keep the default/last value.
     } finally {
