@@ -2100,6 +2100,11 @@ export class KnowledgeService extends Service {
     // but the final job (counts and error list) stays identical to a sequential
     // run; counters still advance as each file settles, so one slow file cannot
     // freeze the progress display. A hole means "not settled yet".
+    const store = this.requireStore()
+    const known = new Map<string, KnowledgeDocument>()
+    for (const doc of store.listDocuments(job.baseId)) {
+      if (doc.sourcePath !== undefined && doc.chunkCount > 0) known.set(doc.sourcePath, doc)
+    }
     const failedByIndex: Array<string | undefined> = new Array(files.length)
     let flushCursor = 0
     const flushErrors = (): void => {
@@ -2130,8 +2135,26 @@ export class KnowledgeService extends Service {
         // With several files in flight, `current` shows the most recently
         // started one (the panel has always shown a single filename).
         job.current = file
+        // Fast path: unchanged size+mtime means the file need not be re-read or
+        // re-hashed on a rescan; a touched file still falls through to the
+        // content-hash path below.
+        const existing = known.get(file)
+        if (existing?.fileSize !== undefined && existing.fileMtime !== undefined) {
+          try {
+            const info = await stat(file)
+            if (info.size === existing.fileSize && Math.floor(info.mtimeMs) === existing.fileMtime) {
+              job.skipped += 1
+              failedByIndex[index] = undefined
+              flushErrors()
+              continue
+            }
+          } catch {
+            // stat failure falls through to the normal import path
+          }
+        }
         try {
-          await this.ingestPathFile(job.baseId, file, basename(file))
+          const ingested = await this.ingestPathFile(job.baseId, file, basename(file))
+          known.set(file, ingested)
           job.imported += 1
           failedByIndex[index] = undefined
         } catch (error) {
@@ -2140,6 +2163,17 @@ export class KnowledgeService extends Service {
           if (/already contains identical content|duplicate document/i.test(message)) {
             job.skipped += 1
             failedByIndex[index] = undefined
+            const duplicate = known.get(file)
+            if (duplicate !== undefined) {
+              try {
+                const info = await stat(file)
+                const stamped = { ...duplicate, fileSize: info.size, fileMtime: Math.floor(info.mtimeMs) }
+                await store.putDocument(stamped)
+                known.set(file, stamped)
+              } catch {
+                // backfill is best-effort
+              }
+            }
           } else {
             failedByIndex[index] = message
           }
@@ -3346,7 +3380,7 @@ export class KnowledgeService extends Service {
         sourcePath, rawFilePath, sourceHash: sha256Bytes(buffer), parentDirectoryId, charCount: 0, chunkCount: 0, createdAt: Date.now(), incomplete: true })
       this.indexing.set(documentId, { baseId, title: fileName, phase: 'parsing', total: 0, progress: 0, controller })
       const processed = await this.extractDocumentText({ baseId, documentId, bytes: buffer, fileName, ...(mimeType !== undefined ? { mimeType } : {}), signal: controller.signal })
-      return await this.ingestDocument({
+      const ingested = await this.ingestDocument({
         baseId,
         title: fileName,
         sourceType: 'file',
@@ -3360,6 +3394,14 @@ export class KnowledgeService extends Service {
         sourcePath,
         text: processed.text,
       }, controller.signal)
+      try {
+        const info = await stat(sourcePath)
+        const withStat = { ...ingested, fileSize: info.size, fileMtime: Math.floor(info.mtimeMs) }
+        await store.putDocument(withStat)
+        return withStat
+      } catch {
+        return ingested
+      }
     } catch (error) {
       // A published SQLite generation is authoritative even if DomainKV needs
       // startup reconciliation. Never delete its referenced raw source.

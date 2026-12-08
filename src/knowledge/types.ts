@@ -375,6 +375,8 @@ export interface KnowledgeDocument {
    *  (Cherry's pathStorage): reindexing the container rescans the path and
    *  picks up new/removed files. Absent on legacy/created containers. */
   readonly sourcePath?: string
+  readonly fileSize?: number
+  readonly fileMtime?: number
   /** Microsoft Graph drive/item coordinates for a SharePoint/OneDrive document. */
   readonly sharePointDriveId?: string
   readonly sharePointItemId?: string

@@ -132,6 +132,8 @@ export const documentProcessingInfoSchema = z.object({
   parsedAt: z.number(),
   completeness: z.enum(['complete', 'partial', 'unknown']),
   pageCount: z.number().int().gte(0).optional(),
+  fileSize: z.number().int().gte(0).optional(),
+  fileMtime: z.number().int().gte(0).optional(),
   processedPages: z.array(z.number().int().gte(0)).optional(),
   warnings: z.array(z.object({ code: z.string(), message: z.string() })),
   reused: z.boolean().optional(),
