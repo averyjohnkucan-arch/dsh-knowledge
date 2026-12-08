@@ -82,7 +82,8 @@ export function registerToolAccess(ctx: Context): void {
         + 'exactly as supplied (the [title](…chunk=…) link opens the highlighted passage in the sidebar; the [↗ original](…) link opens '
         + 'the file). Never put one citation for a whole list, and never quote without its link. '
         + 'Exception: when the user asks for help producing, editing, converting or formatting a file/dataset rather than a factual '
-        + 'question, use the matching skill or tool instead of searching the knowledge bases.',
+        + 'question, use the matching skill or tool instead of searching the knowledge bases. If no file path or attachment is given, '
+        + 'ask for it directly instead of scanning unrelated workspace folders.',
       )
     },
   })
