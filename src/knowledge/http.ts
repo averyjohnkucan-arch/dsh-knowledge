@@ -233,6 +233,9 @@ async function handleAuth(
     const password = body.password
     if (typeof password !== 'string' || password.length === 0) throw new InvalidRequestError('password is required')
     const bootstrap = service.authStatus(req).bootstrap
+    if (bootstrap && !isLoopbackAddress(req.socket.remoteAddress)) {
+      throw new AuthError(403, 'forbidden', 'first-run admin setup is only allowed from this machine')
+    }
     if (!bootstrap) service.requirePermission(req, 'settings')
     const actor = service.auth.authenticate(req)
     const user = await service.setAdminPassword(password, actor)
@@ -1039,6 +1042,12 @@ function bodyLimitFor(segments: string[]): number {
  * a loopback peer may be a TLS-terminating reverse proxy, so its
  * `X-Forwarded-Proto` is trusted (a remote peer's is not).
  */
+function isLoopbackAddress(address: string | undefined): boolean {
+  if (address === undefined) return false
+  const normalized = address.startsWith('::ffff:') ? address.slice('::ffff:'.length) : address
+  return normalized === '::1' || normalized === '127.0.0.1' || normalized.startsWith('127.')
+}
+
 function requestIsSecure(req: IncomingMessage): boolean {
   if ((req.socket as { encrypted?: boolean }).encrypted === true) return true
   const peer = req.socket?.remoteAddress ?? ''
