@@ -655,6 +655,10 @@ async function route(
     if (segments.length === 1) {
       if (method === 'GET') {
         const baseId = service.getDefaultBaseId()
+        // A reader must not learn about a default base their account cannot read.
+        if (baseId !== undefined && !(await canAccessBase(service, user, baseId))) {
+          return { baseId: null, base: null }
+        }
         return { baseId: baseId ?? null, base: baseId === undefined ? null : service.listBases([baseId])[0] ?? null }
       }
       if (method === 'PUT') {

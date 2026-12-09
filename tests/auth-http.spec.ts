@@ -485,6 +485,18 @@ describe('HTTP authentication and ACLs (AD mock)', () => {
     expect(rescan.status).toBe(404)
   }, 30_000)
 
+  it('hides a default base the reader cannot access', async () => {
+    const { root, hrBaseId } = await adFixture()
+    const bob = await login(root, 'bob', 'bob-pw')
+    const alice = await login(root, 'alice', 'alice-pw')
+    const set = await call(root, 'PUT', '/default-base', { cookie: bob, body: { baseId: hrBaseId } })
+    expect(set.status).toBe(200)
+    const visible = await call(root, 'GET', '/default-base', { cookie: alice })
+    expect(visible.body.value).toEqual({ baseId: null, base: null })
+    const admin = await call(root, 'GET', '/default-base', { cookie: bob })
+    expect((admin.body.value as { baseId?: string }).baseId).toBe(hrBaseId)
+  }, 30_000)
+
   it('does not let a models operator switch the document processor', async () => {
     const { root } = await adFixture()
     const erin = await login(root, 'erin', 'erin-pw')

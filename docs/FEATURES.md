@@ -1545,7 +1545,7 @@ never as filesystem paths.
 |---|---|---|---|
 | `POST /knowledge/search` | `read` | `SearchRequest`: `query` (1 to 2,000 chars), `queries[]` (up to 16, each 2,000), `baseId?`, `baseIds?`, `topK?`, `mode?`, `threshold?`, `mmr?`, `filter?` | `SearchResult`: query, mode, scoreKind, retrieval status, total, reranked, rerank status, ACL status, elapsedMs, hits. |
 | `POST /knowledge/import` | `settings` | `{files[], baseId?, conflict?, parentDirectoryId?}` | `DefaultImportResult` with `baseId`, `baseName`, `baseCreated`. Creates the default base when needed. |
-| `GET /knowledge/default-base` | `read` | none | `{baseId: string or null, base: BaseSummary or null}`. |
+| `GET /knowledge/default-base` | `read` + base access | none | `{baseId: string or null, base: BaseSummary or null}`. Returns nulls when the default base is not readable by the caller. |
 | `PUT /knowledge/default-base` | `settings` | `{baseId: string or null}` | Same shape. |
 | `POST /knowledge/default-base/ensure` | `settings` | `{nameHint?}` | `{baseId, baseName, baseCreated, base}`. |
 | `GET /knowledge/pipeline` | `read` + base access | query `baseId` required | Pipeline snapshot described in section 2.12. |
