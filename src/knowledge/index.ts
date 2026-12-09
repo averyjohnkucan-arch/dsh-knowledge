@@ -532,7 +532,10 @@ export class KnowledgeService extends Service {
       let affectedDocuments = 0
       for (const base of store.listBases()) {
         const all = store.listDocuments(base.id)
-        const docs = all.filter(doc => doc.sourceType !== 'directory' && doc.chunkCount === 0)
+        // Interrupted documents (incomplete) are resumed by the recovery pass;
+        // reindexing them here as well would start a second indexer for the
+        // same document and fail with "still being indexed".
+        const docs = all.filter(doc => doc.sourceType !== 'directory' && doc.chunkCount === 0 && doc.incomplete !== true)
         if (docs.length === 0) continue
         damagedCount += docs.length
         // Repair runs a whole-base reindex, so the ceiling must consider the

@@ -18,7 +18,7 @@ was observed; unrun checks are listed separately rather than assumed.
 | 2026-12-09 | One-command install | `scripts/install-plugin.sh kbtest ./dsh-knowledge-0.9.10.tgz` in an empty `DSH_HOME` installed offline with build approvals and resolved `dsh-knowledge/knowledge` |
 | 2026-12-09 | SIGKILL after rebuild | `kill -9` at 55,685 chunks; restart reported 55,685 chunks. Reindex resumed at 4,808 remaining |
 | 2026-12-09 | Citation integrity after rebuild | 250 lexical + 50 hybrid queries: every top hit had an existing document and chunk, and chunk text matched the stored raw text |
-| 2026-12-09 | Full test suite | 864 passing, 3 known environment failures (jsdom panel harness, three startup-permission simulations) |
+| 2026-12-09 | Full test suite | 867 passing, 1 skipped; the panel suite cannot load because jsdom is absent in this checkout |
 
 ## Not yet verified
 
