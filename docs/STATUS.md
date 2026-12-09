@@ -1,4 +1,4 @@
-# Status — 2026-12-09 (0.9.11 pre-release)
+# Status — 2026-12-09 (0.9.12 pre-release)
 
 ## Shipped and verified
 
@@ -39,7 +39,7 @@
 - **Install**: fresh profile installs without interactive build approval using
   only the documented `allowBuilds` entries; packaged install → boot → base →
   import → search verified. Uninstall round-trip passes.
-- **Tests**: 867 pass, 1 skipped, 1 suite that cannot load because its jsdom
+- **Tests**: 868 pass, 1 skipped, 1 suite that cannot load because its jsdom
   harness is not installed in this checkout.
 
 ## Open work
