@@ -317,6 +317,9 @@ function requiredPermission(method: string, segments: string[]): Permission | un
   if (method === 'POST' && first === 'notifications' && segments.length === 3 && segments[2] === 'read') return 'read'
   // A sync operator who can start a directory import may also cancel it.
   if (method === 'POST' && first === 'import-directory' && segments.length === 3 && segments[2] === 'cancel') return 'sync'
+  // Switching the document processor rewrites configuration, so it is an
+  // administrative action even though the rest of /processors is a models route.
+  if (first === 'processors' && segments[1] === 'managed' && segments[2] === 'use') return 'settings'
   if (['local-models', 'local-ocr', 'local-ollama', 'processors', 'model-suggestions', 'probe-embedding-dimensions'].includes(first)) {
     return 'models'
   }

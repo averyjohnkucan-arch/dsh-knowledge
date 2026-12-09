@@ -1564,9 +1564,8 @@ Permission quirks that follow from the map, not from intent:
 - `POST /reindex/:jobId/cancel` requires `settings`, matching the start route.
 - `POST /import` (base-less) requires `settings`, while `files-batch` on an
   owned base is allowed to a reader.
-- `POST /processors/managed/use` is a `models` route that calls `setConfig`
-  internally, so a models-only operator can change the global processor
-  provider and tier without the `settings` permission.
+- `POST /processors/managed/use` rewrites global configuration and therefore
+  requires `settings`; the other `/processors` routes remain `models`.
 
 ### 7.7 Model, OCR, and Ollama routes
 
@@ -1614,7 +1613,7 @@ non-GET methods.
 | `POST /knowledge/processors/managed/start` | `models` | none | Start service. |
 | `POST /knowledge/processors/managed/stop` | `models` | none | Stop service. |
 | `POST /knowledge/processors/managed/cancel` | `models` | none | Cancel current task. |
-| `POST /knowledge/processors/managed/use` | `models` | none | Sets `documentProcessorProvider: mineru-local` and tier `basic`. |
+| `POST /knowledge/processors/managed/use` | `settings` | none | Sets `documentProcessorProvider: mineru-local` and tier `basic`. |
 
 `POST /knowledge/processors/check` is a normal `models` route, not a managed
 route. It probes the saved MinerU endpoint (version, tiers, latency class) and

@@ -151,10 +151,11 @@ async function adFixture(): Promise<{
       bob: { password: 'bob-pw', groups: ['KB-Readers', 'KB-Admins'], paths: ['**'] },
       carol: { password: 'carol-pw', groups: ['KB-Readers'], paths: ['**'] },
       dave: { password: 'dave-pw', groups: ['KB-Sync'], paths: ['Engineering', 'Engineering/**'] },
+      erin: { password: 'erin-pw', groups: ['KB-Models'], paths: ['**'] },
     },
   }))
   await writeFile(policy, JSON.stringify({
-    read: ['KB-Readers'], settings: ['KB-Admins'], sync: ['KB-Admins', 'KB-Sync'], models: ['KB-Admins'], policy: ['KB-Admins'],
+    read: ['KB-Readers'], settings: ['KB-Admins'], sync: ['KB-Admins', 'KB-Sync'], models: ['KB-Admins', 'KB-Models'], policy: ['KB-Admins'],
   }))
   const service = await mountService({
     authMode: 'ad',
@@ -482,6 +483,13 @@ describe('HTTP authentication and ACLs (AD mock)', () => {
     const dave = await login(root, 'dave', 'dave-pw')
     const rescan = await call(root, 'POST', `/documents/${hrId}/rescan`, { cookie: dave, body: {} })
     expect(rescan.status).toBe(404)
+  }, 30_000)
+
+  it('does not let a models operator switch the document processor', async () => {
+    const { root } = await adFixture()
+    const erin = await login(root, 'erin', 'erin-pw')
+    const used = await call(root, 'POST', '/processors/managed/use', { cookie: erin, body: {} })
+    expect(used.status).toBe(403)
   }, 30_000)
 
   it('lets a sync operator cancel a directory import', async () => {
