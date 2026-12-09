@@ -1356,7 +1356,7 @@ therefore cannot match. This is narrower than "AD groups" in general.
 
 `GET /knowledge/admin/users` returns metered and storage estimates plus
 `disabled` and `storageLimitBytes` for every known or managed user.
-`PATCH /knowledge/admin/users/:id` accepts `disabled` and/or
+`GET /knowledge/admin/auth-events` returns recent sign-in attempts with user id, outcome, and reason. `PATCH /knowledge/admin/users/:id` accepts `disabled` and/or
 `storageLimitBytes` (a non-negative number or null to clear).
 
 - Disabled AD accounts cannot sign in and lose existing sessions on the next
@@ -1490,6 +1490,7 @@ never as filesystem paths.
 | `GET /knowledge/usage` | `settings` | none | `{users[], totals}`; per-user searches, tokens, totalMs, avgMs, lastAt, storageBytes, bases, documents, chunks, disabled, optional storageLimitBytes. |
 | `GET /knowledge/usage/timeseries` | `settings` | `days` 1 to 366, default 30 | Zero-filled UTC daily buckets `{date, searches, tokens, totalMs}`. Only `search` events count. |
 | `GET /knowledge/admin/users` | `settings` | none | Array of overview rows plus `disabled` and `storageLimitBytes`. |
+| `GET /knowledge/admin/auth-events` | `settings` | `limit` (1–1,000; default 100) | Array of `{userId, kind, ok, detail, at}` sign-in attempts, newest first. |
 | `PATCH /knowledge/admin/users/:id` | `settings` | `{disabled?, storageLimitBytes?}` | `{userId, disabled, storageLimitBytes}`. 400 for invalid types or no fields. |
 | `GET /knowledge/groups` | `read` | none | Sorted group names. |
 | `POST /knowledge/groups` | `settings` | `{name}` | Sorted group names after creation. A duplicate or empty name raises a generic error (HTTP 500). |

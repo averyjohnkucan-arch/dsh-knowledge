@@ -440,6 +440,12 @@ async function route(
     return undefined
   }
 
+  // /admin/auth-events — recent sign-in attempts, administrators only.
+  if (segments[0] === 'admin' && segments[1] === 'auth-events' && method === 'GET') {
+    const limit = readIntQuery(query, 'limit') ?? 100
+    return service.authEvents(limit)
+  }
+
   // /admin/users — account controls (enable/disable, storage ceiling).
   if (segments[0] === 'admin' && segments[1] === 'users') {
     if (!user.permissions.includes('settings')) {

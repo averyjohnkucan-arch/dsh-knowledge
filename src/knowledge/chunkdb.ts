@@ -480,6 +480,8 @@ export class ChunkDatabase implements RetrievalLane {
     this.db.exec('CREATE INDEX IF NOT EXISTS usage_event_user ON usage_event(user_id, at)')
     this.db.exec('CREATE TABLE IF NOT EXISTS notification (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, at INTEGER NOT NULL, read INTEGER NOT NULL DEFAULT 0)')
     this.db.exec('CREATE TABLE IF NOT EXISTS managed_user (user_id TEXT PRIMARY KEY, disabled INTEGER NOT NULL DEFAULT 0, storage_limit_bytes INTEGER, updated_at INTEGER NOT NULL)')
+    this.db.exec('CREATE TABLE IF NOT EXISTS auth_event (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL, kind TEXT NOT NULL, ok INTEGER NOT NULL, detail TEXT NOT NULL, at INTEGER NOT NULL)')
+    this.db.exec('CREATE INDEX IF NOT EXISTS auth_event_at ON auth_event(at DESC)')
     this.db.exec('CREATE INDEX IF NOT EXISTS notification_user ON notification(user_id, at)')
     if (this.readMeta('fts_rowid_migrated') === '1') return
 
@@ -603,6 +605,17 @@ export class ChunkDatabase implements RetrievalLane {
     this.db.prepare(
       'INSERT INTO managed_user (user_id, disabled, storage_limit_bytes, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET disabled = excluded.disabled, storage_limit_bytes = excluded.storage_limit_bytes, updated_at = excluded.updated_at',
     ).run(userId, disabled ? 1 : 0, normalizedLimit, Date.now())
+  }
+
+  recordAuthEvent(event: { userId: string; kind: string; ok: boolean; detail: string; at: number }): void {
+    this.db.prepare('INSERT INTO auth_event(user_id, kind, ok, detail, at) VALUES (?, ?, ?, ?, ?)')
+      .run(event.userId, event.kind, event.ok ? 1 : 0, event.detail, event.at)
+  }
+
+  listAuthEvents(limit = 100): Array<{ userId: string; kind: string; ok: boolean; detail: string; at: number }> {
+    return (this.db.prepare('SELECT user_id AS userId, kind, ok, detail, at FROM auth_event ORDER BY at DESC, id DESC LIMIT ?')
+      .all(Math.max(1, Math.min(1_000, limit))) as Array<{ userId: string; kind: string; ok: number; detail: string; at: number }>)
+      .map(row => ({ ...row, ok: row.ok === 1 }))
   }
 
   addNotification(notification: { id: string; userId: string; kind: string; title: string; body: string; at: number }): void {

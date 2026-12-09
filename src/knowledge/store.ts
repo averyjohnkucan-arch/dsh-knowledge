@@ -205,6 +205,8 @@ export interface Store {
   setManagedUser(userId: string, controls: { disabled?: boolean; storageLimitBytes?: number | null }): void
   addNotification(notification: { id: string; userId: string; kind: string; title: string; body: string; at: number }): void
   listNotifications(userId: string, limit?: number): Array<{ id: string; userId: string; kind: string; title: string; body: string; at: number; read: boolean }>
+  recordAuthEvent(event: { userId: string; kind: string; ok: boolean; detail: string; at: number }): void
+  listAuthEvents(limit?: number): Array<{ userId: string; kind: string; ok: boolean; detail: string; at: number }>
   markNotificationRead(id: string, userId: string): void
   usageTimeseries(days: number): UsageTimeseriesPoint[]
   /** Per-doc chunk presence + embedding coverage in one pass (document lists). */
@@ -694,6 +696,14 @@ class DomainStore implements Store {
     return this.chunkDb.listNotifications(userId, limit)
   }
 
+  recordAuthEvent(event: { userId: string; kind: string; ok: boolean; detail: string; at: number }): void {
+    this.chunkDb.recordAuthEvent(event)
+  }
+
+  listAuthEvents(limit = 100): Array<{ userId: string; kind: string; ok: boolean; detail: string; at: number }> {
+    return this.chunkDb.listAuthEvents(limit)
+  }
+
   markNotificationRead(id: string, userId: string): void {
     this.chunkDb.markNotificationRead(id, userId)
   }
@@ -1171,6 +1181,17 @@ class MemoryStore implements Store {
 
   addNotification(_notification: { id: string; userId: string; kind: string; title: string; body: string; at: number }): void {}
   listNotifications(_userId: string, _limit = 50): Array<{ id: string; userId: string; kind: string; title: string; body: string; at: number; read: boolean }> { return [] }
+
+  private readonly authEvents: Array<{ userId: string; kind: string; ok: boolean; detail: string; at: number }> = []
+
+  recordAuthEvent(event: { userId: string; kind: string; ok: boolean; detail: string; at: number }): void {
+    this.authEvents.unshift(event)
+    if (this.authEvents.length > 1_000) this.authEvents.length = 1_000
+  }
+
+  listAuthEvents(limit = 100): Array<{ userId: string; kind: string; ok: boolean; detail: string; at: number }> {
+    return this.authEvents.slice(0, Math.max(1, Math.min(1_000, limit)))
+  }
   markNotificationRead(_id: string, _userId: string): void {}
 
   usageTimeseries(_days: number): UsageTimeseriesPoint[] {

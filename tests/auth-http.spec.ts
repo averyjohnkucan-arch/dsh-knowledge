@@ -485,6 +485,18 @@ describe('HTTP authentication and ACLs (AD mock)', () => {
     expect(rescan.status).toBe(404)
   }, 30_000)
 
+  it('records sign-in history for administrators only', async () => {
+    const { root } = await adFixture()
+    const bob = await login(root, 'bob', 'bob-pw')
+    const alice = await login(root, 'alice', 'alice-pw')
+    const events = await call(root, 'GET', '/admin/auth-events', { cookie: bob })
+    expect(events.status).toBe(200)
+    const items = (events.body.value as Array<{ userId: string; ok: boolean }>)
+    expect(items.some(item => item.userId === 'bob' && item.ok)).toBe(true)
+    const denied = await call(root, 'GET', '/admin/auth-events', { cookie: alice })
+    expect(denied.status).toBe(403)
+  }, 30_000)
+
   it('rejects an unbounded chunk page', async () => {
     const { root, pubId } = await adFixture()
     const alice = await login(root, 'alice', 'alice-pw')

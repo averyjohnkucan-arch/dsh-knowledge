@@ -4773,6 +4773,10 @@ export class KnowledgeService extends Service {
   }
 
   /** Admin view of accounts: metered usage plus explicit enable/disable and quota controls. */
+  authEvents(limit = 100): Array<{ userId: string; kind: string; ok: boolean; detail: string; at: number }> {
+    return this.requireStore().listAuthEvents(limit)
+  }
+
   adminUsers(): Array<{
     userId: string
     searches: number

@@ -215,7 +215,7 @@ export class AuthService {
         throw new AuthError(409, 'password_required', 'Set the admin password before signing in')
       }
       if (!verifyPassword(String(password ?? ''), stored)) {
-        this.recordFailure(throttleUser, peer)
+        this.recordFailure(throttleUser, peer, 'invalid_credentials')
         throw new AuthError(401, 'invalid_credentials', 'Incorrect password')
       }
       user = this.localAdminUser()
@@ -228,7 +228,7 @@ export class AuthService {
       try {
         result = await this.ad.login(username, password)
       } catch {
-        this.recordFailure(throttleUser, peer)
+        this.recordFailure(throttleUser, peer, 'invalid_credentials')
         throw new AuthError(401, 'invalid_credentials', 'Domain sign-in failed')
       }
       const ticket = result.ticket
@@ -244,7 +244,7 @@ export class AuthService {
       const permissions = permissionsFor(groups, this.policy)
       if (permissions.length === 0) {
         await this.ad.dispose(ticket).catch(() => undefined)
-        this.recordFailure(throttleUser, peer)
+        this.recordFailure(throttleUser, peer, 'no_permissions')
         throw new AuthError(403, 'no_permissions', 'Your account is not in a Knowledge group')
       }
       const accountId = result.principal.toLowerCase()
@@ -265,6 +265,7 @@ export class AuthService {
     const ttlMs = maxAgeSeconds * 1_000
     const record = this.sessions.create(user, ttlMs)
     this.failures.delete(attemptKey(throttleUser, peer))
+    this.recordAuth(user.id, true, 'login')
     return { token: record.token, expiresAt: record.expiresAt, user, maxAgeSeconds }
   }
 
@@ -363,8 +364,16 @@ export class AuthService {
     }
   }
 
-  private recordFailure(username: string, peer: string): void {
+  /** Best-effort audit trail; a storage failure must never block sign-in. */
+  private recordAuth(userId: string, ok: boolean, detail: string): void {
+    try {
+      this.deps.store()?.recordAuthEvent({ userId, kind: 'login', ok, detail, at: Date.now() })
+    } catch { /* audit is best-effort */ }
+  }
+
+  private recordFailure(username: string, peer: string, detail = 'invalid_credentials'): void {
     const now = Date.now()
+    this.recordAuth(username || 'local-admin', false, detail)
     for (const key of attemptKeys(username, peer)) {
       const entry = this.failures.get(key)
       this.failures.set(key, entry !== undefined && entry.until > now
