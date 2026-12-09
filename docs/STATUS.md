@@ -1,4 +1,4 @@
-# Status — 2026-12-09 (0.9.14 pre-release)
+# Status — 2026-12-09 (0.9.15 pre-release)
 
 ## Shipped and verified
 
@@ -17,7 +17,10 @@
   progress, cancel/remove and legacy protection. OCR pauses when free discrete
   GPU memory is below the reserve (`DSH_KNOWLEDGE_OCR_MIN_FREE_MIB` overrides).
   Scanned raster PDFs produce searchable text and a vectorized chunk.
-- **Embeddings**: multi-lane OpenVINO pool; `auto` runs iGPU (`GPU.0`), NPU,
+- **Embeddings**: multi-lane OpenVINO pool; accelerator lanes are calibrated
+  against the CPU reference (cosine 0.99) and the discrete GPU is gated on free
+  memory (`localEmbeddingMainGpuMinFreeMiB`, default 2 GiB). `auto` runs iGPU
+  (`GPU.0`), NPU,
   discrete `GPU.1` (opt out with `localEmbeddingMainGpu: false`), and CPU
   workers from a single queue. CPU lanes size themselves to
   `cores - localEmbeddingCpuReserve`, use four threads each, and get disjoint
@@ -46,7 +49,7 @@
 - **Install**: fresh profile installs without interactive build approval using
   only the documented `allowBuilds` entries; packaged install → boot → base →
   import → search verified. Uninstall round-trip passes.
-- **Tests**: 884 pass, 7 skipped. The panel interaction suite and one
+- **Tests**: 891 pass, 7 skipped. The panel interaction suite and one
   platform-specific case are skipped when their harnesses are unavailable.
 
 ## Open work

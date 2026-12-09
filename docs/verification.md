@@ -44,3 +44,4 @@ unprocessed and can be rescanned when the model is unloaded. No iGPU or CPU
 fallback exists for OvisOCR3, so this is a pause, not a downgrade. The guard was
 added on 2026-12-08 while a 22 GB model server held the GPU; it has not yet been
 exercised with a scanned PDF under that condition.
+| 2026-12-09 | Lane calibration and GPU admission | GPU.0 cosine 0.999698 and GPU.1 0.999734 against the CPU reference; main lane queued correctly below reserve |

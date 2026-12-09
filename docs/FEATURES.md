@@ -2182,7 +2182,10 @@ worker processes:
 - one NPU worker with batch size 1, because the NPU plugin only accepts static
   1x512 shapes;
 - one NVIDIA discrete-GPU worker (`GPU.1`, batch 8) when `localEmbeddingMainGpu`
-  is true; the worker accepts `GPU.1` only with `DSH_KNOWLEDGE_ALLOW_MAIN_GPU=1`;
+  is true; the worker accepts `GPU.1` only with `DSH_KNOWLEDGE_ALLOW_MAIN_GPU=1`.
+  Before pulling each batch it reads free GPU memory from `nvidia-smi` (cached
+  5 s) and queues work while below `localEmbeddingMainGpuMinFreeMiB` (default
+  2048 MiB), protecting OCR and interactive workloads;
 - CPU workers with batch 8. Each worker uses `localEmbeddingCpuThreads` threads
   (default 4) and gets a disjoint `taskset` core range. The count is
   `floor((cores - localEmbeddingCpuReserve) / threads)`, capped at 16, so the
@@ -2197,7 +2200,10 @@ are L2 normalized.
 
 Lanes start lazily on the first embed request. Each lane is qualified with one
 short text; an unavailable or failed lane is logged and disabled while the
-others continue. A lane that fails later is marked dead, its worker killed, and
+others continue. When a CPU lane is present, the GPU.0, GPU.1 and NPU lanes are
+then calibrated: one fixed passage is embedded by the CPU reference and by
+each accelerator, and cosine below 0.99 disables that lane. Calibration is
+cached for the pool lifetime and reported as `calibrated`/`cosine`. A lane that fails later is marked dead, its worker killed, and
 its in-flight texts are requeued to another live lane once. If every lane is
 dead the embed call rejects. Disposal kills all children. The parent applies a
 300 s per-request timeout per lane.

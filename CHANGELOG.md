@@ -1,3 +1,13 @@
+## 0.9.15
+
+- Accelerator lanes are calibrated against the CPU reference; cosine below 0.99
+  disables the lane. Status reports `calibrated` and `cosine`.
+- The discrete-GPU lane reads free memory from `nvidia-smi` before pulling work
+  and queues while below `localEmbeddingMainGpuMinFreeMiB` (default 2048 MiB).
+- Per-lane status now includes `texts`, `textsPerSecond`, `blockedReason`, and
+  `freeMiB`.
+- Tests: 891 passing, 7 skipped.
+
 ## 0.9.14
 
 - The embedding pool adds the discrete NVIDIA GPU as its own lane (`GPU.1`,
