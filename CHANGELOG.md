@@ -1,3 +1,15 @@
+## 0.9.10
+
+- Refactor: removed the dead PaddleOCR child path and the `ppu-paddle-ocr` dependency. OvisOCR3 is the only recognition path; `/local-ocr/download` still serves legacy model files.
+- Test: packaged-install smoke passes install, boot, and official remove against a warm offline pnpm store.
+- Feat: source viewer renders the whole document as Markdown and shows a line badge on hover.
+- Feat: reindex jobs expose progress and ETA in the pipeline panel.
+- Feat: optional `notificationWebhookUrl` sink for completion notices.
+- Feat: admin recent-sign-ins history (`GET /knowledge/admin/auth-events`) and a usage-panel list.
+- Security: notification read is owner-only; sync document routes honor document access; a sync operator may cancel their own directory import; processor switching requires `settings`; `GET /default-base` hides unreadable bases; chunk page size is bounded.
+- Prompt: citations scale to the evidence and avoid repeating one source after every bullet in a section.
+- Tests: 864 passing (3 known environment failures).
+
 ## 0.9.9
 
 - Fix: search queries use the OpenVINO worker, so `auto` runs query embeddings on the NPU instead of the ONNX CPU query process. `/knowledge/embeddings/status` reports the active device.
