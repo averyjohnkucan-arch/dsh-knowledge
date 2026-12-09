@@ -14,7 +14,8 @@ was observed; unrun checks are listed separately rather than assumed.
 | 2026-12-08 | Fresh-profile install | Tarball installs, boots, creates a base, imports a file, returns a hybrid hit |
 | 2026-12-08 | Reranker devices | CPU 57–100 ms/pair; NPU 272 ms/pair; iGPU and CPU OpenVINO paths reject the converted int8 graph |
 | 2026-12-08 | Query embedding device | `[kb-embed] worker device NPU`; `/knowledge/embeddings/status` reports `lastDevice: NPU` |
-| 2026-12-08 | Full test suite | 847–848 passing, 4 known environment failures (jsdom panel harness, three startup-permission simulations) |
+| 2026-12-09 | Packed install and removal (offline pnpm shim, warm store) | `smoke-packed-install.mjs` packs 0.9.9, installs with `--offline --store-dir`, boots `:31879`, and official DSH removal leaves no `dsh-knowledge` entry |
+| 2026-12-09 | Full test suite | 864 passing, 3 known environment failures (jsdom panel harness, three startup-permission simulations) |
 
 ## Not yet verified
 
