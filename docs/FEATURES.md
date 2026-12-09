@@ -1552,7 +1552,7 @@ never as filesystem paths.
 | `GET /knowledge/imports` | `read` | none | Job list; non-settings callers see only jobs for bases they can access. |
 | `GET /knowledge/indexing-status` | `read` | none | Live and lingering indexing rows; AD filters by document access. |
 | `GET /knowledge/import-directory/:jobId` | `read` + base access | none | Job record. A job for an inaccessible base answers 404. |
-| `POST /knowledge/import-directory/:jobId/cancel` | `settings` | none | `{cancelled: true}`. |
+| `POST /knowledge/import-directory/:jobId/cancel` | `sync`, plus base access | none | `{cancelled: true}`. Unknown job ids are ignored; jobs from bases the caller cannot read answer 404. |
 | `GET /knowledge/reindex/:jobId` | `read` + base access | none | Job record. |
 | `POST /knowledge/reindex/:jobId/cancel` | `settings` | none | `{cancelled: true}`. |
 | `GET /knowledge/notifications` | `read` | none | Current user's notifications, newest first, 50 default. `authMode: none` uses the `public` bucket. |
@@ -1561,10 +1561,7 @@ never as filesystem paths.
 Permission quirks that follow from the map, not from intent:
 
 - The settings panel only shows notifications to `canConfigure` users.
-- `POST /import-directory/:jobId/cancel` and `POST /reindex/:jobId/cancel`
-  require `settings` while the corresponding start routes require `sync` or
-  `settings`. A sync-only operator can start a directory import with `sync` but
-  cannot cancel it.
+- `POST /reindex/:jobId/cancel` requires `settings`, matching the start route.
 - `POST /import` (base-less) requires `settings`, while `files-batch` on an
   owned base is allowed to a reader.
 - `POST /processors/managed/use` is a `models` route that calls `setConfig`

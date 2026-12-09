@@ -315,6 +315,8 @@ function requiredPermission(method: string, segments: string[]): Permission | un
   if (method === 'POST' && first === 'bases' && segments[2] === 'files-batch') return 'read'
   // Readers may mark their own in-app notices read.
   if (method === 'POST' && first === 'notifications' && segments.length === 3 && segments[2] === 'read') return 'read'
+  // A sync operator who can start a directory import may also cancel it.
+  if (method === 'POST' && first === 'import-directory' && segments.length === 3 && segments[2] === 'cancel') return 'sync'
   if (['local-models', 'local-ocr', 'local-ollama', 'processors', 'model-suggestions', 'probe-embedding-dimensions'].includes(first)) {
     return 'models'
   }
@@ -620,6 +622,9 @@ async function route(
       return job
     }
     if (segments[2] === 'cancel' && method === 'POST') {
+      const job = service.directoryImportStatus(jobId)
+      // Same visibility rule as the status route: a job belongs to its base.
+      if (job !== undefined && !(await canAccessBase(service, user, job.baseId))) throw new NotFoundError('import job not found')
       service.cancelDirectoryImport(jobId)
       return { cancelled: true }
     }
