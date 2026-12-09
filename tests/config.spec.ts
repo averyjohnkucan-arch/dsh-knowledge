@@ -66,6 +66,8 @@ describe('resolveConfig', () => {
       autoRetrieveMode: undefined,
       rerankCandidates: undefined,
       localEmbeddingDevice: 'auto',
+      localEmbeddingLanes: 'auto',
+      localEmbeddingCpuInstances: 2,
       ovModelDir: '',
       ovPython: '',
       collapseWorking: false,
@@ -129,6 +131,22 @@ describe('resolveConfig', () => {
     expect(resolveConfig(base, { mineruPythonIndexUrl: 'https://mirror.example/simple' }).mineruPythonIndexUrl).toBe('https://mirror.example/simple')
     expect(configOverridesSchema.parse({ mineruPythonIndexUrl: 'https://mirror.example/simple' })).toEqual({ mineruPythonIndexUrl: 'https://mirror.example/simple' })
     expect(baseConfigSchema.parse({ mineruPythonIndexUrl: 'https://mirror.example/simple' })).toEqual({})
+  })
+
+  it('clamps the embedding CPU lane count and persists the lane topology', () => {
+    expect(resolveConfig(base, {}).localEmbeddingLanes).toBe('auto')
+    expect(resolveConfig(base, { localEmbeddingLanes: 'cpu:3' }).localEmbeddingLanes).toBe('cpu:3')
+    expect(resolveConfig(base, { localEmbeddingCpuInstances: 0 }).localEmbeddingCpuInstances).toBe(1)
+    expect(resolveConfig(base, { localEmbeddingCpuInstances: 99 }).localEmbeddingCpuInstances).toBe(8)
+    expect(resolveConfigFor(base, {}, { localEmbeddingLanes: 'npu', localEmbeddingCpuInstances: 3 })).toMatchObject({
+      localEmbeddingLanes: 'npu',
+      localEmbeddingCpuInstances: 3,
+    })
+    // The runtime override must survive the durable boundary, or the panel
+    // silently snaps back to the default lane topology.
+    expect(configOverridesSchema.parse({ localEmbeddingLanes: 'cpu:2' })).toEqual({ localEmbeddingLanes: 'cpu:2' })
+    expect(baseConfigSchema.parse({ localEmbeddingCpuInstances: 4 })).toEqual({ localEmbeddingCpuInstances: 4 })
+    expect(() => configOverridesSchema.parse({ localEmbeddingCpuInstances: 9 })).toThrow()
   })
 
   it('clamps out-of-range values', () => {

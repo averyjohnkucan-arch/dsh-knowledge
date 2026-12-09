@@ -11,6 +11,8 @@ export interface IgpuEmbedderOptions {
   readonly workerPath: string
   readonly device?: string
   readonly timeoutMs?: number
+  /** Extra worker environment; defaults to the parent process environment. */
+  readonly env?: NodeJS.ProcessEnv
 }
 
 interface Pending {
@@ -26,6 +28,7 @@ export class IgpuEmbedder {
   private sequence = 0
   private buffer = ''
   private disposed = false
+  private readonly closed = new WeakSet<ChildProcess>()
 
   constructor(private readonly options: IgpuEmbedderOptions) {}
 
@@ -35,15 +38,22 @@ export class IgpuEmbedder {
 
   private ensure(): ChildProcess {
     if (this.disposed) throw new Error('iGPU embedder disposed')
-    if (this.child !== undefined && this.child.exitCode === null) return this.child
+    if (this.child !== undefined && this.child.exitCode === null && this.child.signalCode === null) return this.child
     const child = spawn(this.options.python, [this.options.workerPath, this.options.modelDir, this.options.device ?? 'GPU.0'], {
       stdio: ['pipe', 'pipe', 'ignore'],
+      env: this.options.env ?? process.env,
     })
     if (child.stdout === null || child.stdin === null) throw new Error('iGPU worker stdio unavailable')
+    this.buffer = ''
     child.stdout.setEncoding('utf8')
     child.stdout.on('data', (chunk: string) => this.onData(chunk))
+    // A worker that exits immediately (unsupported device, missing model) can
+    // make a late stdin write fail with EPIPE; surface it as a request error
+    // instead of an unhandled stream event.
+    child.stdin.on('error', error => this.failAll(error))
     child.on('exit', () => this.failAll(new Error('iGPU embedding worker exited')))
     child.on('error', error => this.failAll(error))
+    child.once('close', () => { this.closed.add(child) })
     this.child = child
     return child
   }
@@ -114,7 +124,26 @@ export class IgpuEmbedder {
     this.failAll(new Error('iGPU embedder disposed'))
     const child = this.child
     this.child = undefined
-    if (child !== undefined) await new Promise<void>(resolve => { child.once('exit', () => resolve()); child.kill('SIGTERM') })
+    if (child === undefined || this.closed.has(child) || child.exitCode !== null || child.signalCode !== null) return
+    await new Promise<void>(resolve => {
+      let escalation: NodeJS.Timeout | undefined
+      let fallback: NodeJS.Timeout | undefined
+      const finish = (): void => {
+        if (escalation !== undefined) clearTimeout(escalation)
+        if (fallback !== undefined) clearTimeout(fallback)
+        resolve()
+      }
+      // `close` also fires when spawn itself failed (ENOENT), where `exit`
+      // never does; without it teardown would wait forever.
+      child.once('close', finish)
+      escalation = setTimeout(() => { child.kill('SIGKILL') }, 2_000)
+      escalation.unref?.()
+      // A missed close (already emitted before this listener) must not hang
+      // plugin teardown forever.
+      fallback = setTimeout(finish, 3_000)
+      fallback.unref?.()
+      try { child.kill('SIGTERM') } catch { finish() }
+    })
   }
 }
 

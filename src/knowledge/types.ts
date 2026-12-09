@@ -154,6 +154,10 @@ export interface BaseConfig {
   readonly rerankApiKey?: string
   /** Total local rerank budget, including queue wait (10–300 seconds). */
   readonly localEmbeddingDevice?: 'auto' | 'npu' | 'igpu' | 'cpu'
+  /** Lane topology for local OpenVINO embeddings: `auto`, comma-separated `igpu,npu,cpu`, optional `cpu:3`; empty disables the pool. */
+  readonly localEmbeddingLanes?: string
+  /** CPU worker instances for a bare `cpu` lane (1–8, default 2). */
+  readonly localEmbeddingCpuInstances?: number
   readonly ovModelDir?: string
   readonly ovPython?: string
   readonly localRerankTimeoutMs?: number
@@ -464,6 +468,10 @@ export interface KnowledgeConfig {
   readonly rerankApiKey: string
   /** Total local rerank budget, including queue wait (10–300 seconds). */
   readonly localEmbeddingDevice?: 'auto' | 'npu' | 'igpu' | 'cpu'
+  /** Lane topology for local OpenVINO embeddings: `auto`, comma-separated `igpu,npu,cpu`, optional `cpu:3`; empty disables the pool. */
+  readonly localEmbeddingLanes?: string
+  /** CPU worker instances for a bare `cpu` lane (1–8, default 2). */
+  readonly localEmbeddingCpuInstances?: number
   readonly ovModelDir?: string
   readonly ovPython?: string
   readonly localRerankTimeoutMs: number

@@ -1,0 +1,62 @@
+// Hermetic OpenVINO worker stand-in for tests/multilane-embed.spec.ts.
+//
+// Invoked exactly like lib/runtime/embed/ov_embed.py:
+//   <python> fake-embed-worker.mjs <modelDir> <device>
+// It speaks the same line-delimited JSON protocol and never loads a model.
+// Vectors encode the first integer in the text, so tests can assert that
+// results come back in caller order.
+import { appendFileSync } from 'node:fs'
+
+const device = process.argv[3] ?? 'cpu'
+const logFile = process.env.FAKE_EMBED_LOG
+const pidFile = process.env.FAKE_EMBED_PID_FILE
+if (pidFile !== undefined) appendFileSync(pidFile, `${process.pid}\n`)
+if (process.env.FAKE_EMBED_DISABLE_DEVICE === device) process.exit(2)
+
+function record(texts) {
+  if (logFile === undefined) return
+  appendFileSync(logFile, JSON.stringify({ device, texts }) + '\n')
+}
+
+function vectorFor(text) {
+  const match = /(\d+)/.exec(text)
+  const value = match === null ? 1 : Number(match[1]) + 1
+  return [value, value + 1000]
+}
+
+function reply(message) {
+  process.stdout.write(JSON.stringify(message) + '\n')
+}
+
+let buffer = ''
+process.stdin.setEncoding('utf8')
+process.stdin.on('data', chunk => {
+  buffer += chunk
+  for (;;) {
+    const newline = buffer.indexOf('\n')
+    if (newline < 0) return
+    const line = buffer.slice(0, newline).trim()
+    buffer = buffer.slice(newline + 1)
+    if (line === '') continue
+    let request
+    try { request = JSON.parse(line) } catch { continue }
+    const texts = Array.isArray(request.texts) ? request.texts.map(String) : []
+    record(texts)
+    if (device === 'igpu' && texts.some(text => text.includes('__fail_igpu__'))) {
+      reply({ id: request.id, error: 'fake igpu failure' })
+      continue
+    }
+    if (device === 'npu' && texts.some(text => text.includes('__hang_npu__'))) {
+      // Exercise the per-lane request timeout without answering.
+      continue
+    }
+    const vectors = texts.map(vectorFor)
+    reply({
+      id: request.id,
+      vectors,
+      dims: vectors[0]?.length ?? 0,
+      device: device === 'igpu' ? 'GPU.0' : device.toUpperCase(),
+    })
+  }
+})
+process.stdin.on('end', () => process.exit(0))

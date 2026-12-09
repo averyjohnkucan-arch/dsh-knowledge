@@ -44,6 +44,8 @@ export const baseConfigSchema = z.object({
   rerankBaseUrl: z.string().optional(),
   rerankApiKey: z.string().optional(),
   localEmbeddingDevice: z.enum(['auto', 'npu', 'igpu', 'cpu']).optional(),
+  localEmbeddingLanes: z.string().optional(),
+  localEmbeddingCpuInstances: z.number().int().gte(1).lte(8).optional(),
   ovModelDir: z.string().optional(),
   ovPython: z.string().optional(),
   localRerankTimeoutMs: z.number().int().gte(10_000).lte(300_000).optional(),
@@ -195,6 +197,8 @@ export const configOverridesSchema = z.object({
   rerankBaseUrl: z.string().optional(),
   rerankApiKey: z.string().optional(),
   localEmbeddingDevice: z.enum(['auto', 'npu', 'igpu', 'cpu']).optional(),
+  localEmbeddingLanes: z.string().optional(),
+  localEmbeddingCpuInstances: z.number().int().gte(1).lte(8).optional(),
   ovModelDir: z.string().optional(),
   ovPython: z.string().optional(),
   localRerankTimeoutMs: z.number().int().gte(10_000).lte(300_000).optional(),
@@ -262,6 +266,10 @@ export interface ConfigOverrides {
   rerankBaseUrl?: string
   rerankApiKey?: string
   localEmbeddingDevice?: 'auto' | 'npu' | 'igpu' | 'cpu'
+  /** Lane topology for local OpenVINO embeddings; empty disables the pool. */
+  localEmbeddingLanes?: string
+  /** CPU worker instances for a bare `cpu` lane (1–8). */
+  localEmbeddingCpuInstances?: number
   ovModelDir?: string
   ovPython?: string
   localRerankTimeoutMs?: number

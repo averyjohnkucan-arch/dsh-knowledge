@@ -46,6 +46,7 @@ import {
   setLocalEmbedOverride,
 } from './embed.js'
 import { IgpuEmbedder, defaultIgpuWorkerPath, resolveIgpuModelDir, resolveIgpuPython } from './igpu-embed.js'
+import { MultiLaneEmbedder, type MultiLaneLaneStatus } from './multilane-embed.js'
 import type { LocalModelStatus } from './embed.js'
 import { cancelLocalModelDownload, deleteLocalModel, downloadLocalModel, hasActiveLocalRerankDownload, listLocalModels, LOCAL_MODELS, registerCustomLocalReranker, selfTestLocalModel } from './localModels.js'
 import type { LocalModelSummary } from './localModels.js'
@@ -471,16 +472,24 @@ export class KnowledgeService extends Service {
     return authSession.tokenFromCookie(req.headers.cookie)
   }
 
-  /** Route local embeddings through the Intel iGPU when configured. */
-  private igpuEmbedder: IgpuEmbedder | undefined
+  /** Route local embeddings through the Intel iGPU (or the multi-lane pool). */
+  private localEmbedder: IgpuEmbedder | MultiLaneEmbedder | undefined
 
-  embeddingStatus(): { configured: string; modelDir?: string; device?: string; lastDevice?: string } {
+  embeddingStatus(): {
+    configured: string
+    modelDir?: string
+    device?: string
+    lastDevice?: string
+    lanes?: readonly MultiLaneLaneStatus[]
+    texts?: number
+    throughput?: number
+  } {
     const config = this.getConfig()
-    if (this.igpuEmbedder === undefined) return { configured: 'cpu' }
-    return { configured: config.localEmbeddingDevice ?? 'auto', ...this.igpuEmbedder.status() }
+    if (this.localEmbedder === undefined) return { configured: 'cpu' }
+    return { configured: config.localEmbeddingDevice ?? 'auto', ...this.localEmbedder.status() }
   }
 
-  private configureIgpuEmbedding(): void {
+  private configureLocalEmbedding(): void {
     const config = this.getConfig()
     if (config.embeddingProvider !== 'local' || config.localEmbeddingDevice === 'cpu' || config.localEmbeddingDevice === undefined) {
       setLocalEmbedOverride(null)
@@ -488,23 +497,39 @@ export class KnowledgeService extends Service {
     }
     const modelDir = resolveIgpuModelDir(config.ovModelDir ?? '')
     if (modelDir === undefined) {
-      this.ctx.logger.warn('knowledge: iGPU embeddings requested but no OpenVINO model was found (set ovModelDir or place one under <DSH_HOME>/storages/knowledge-igpu/model); using CPU')
+      this.ctx.logger.warn('knowledge: local OpenVINO embeddings requested but no model was found (set ovModelDir or place one under <DSH_HOME>/storages/knowledge-igpu/model); using CPU')
       return
     }
-    const embedder = new IgpuEmbedder({
-      python: resolveIgpuPython(config.ovPython ?? ''),
-      modelDir,
-      workerPath: defaultIgpuWorkerPath(),
-      device: config.localEmbeddingDevice,
-    })
-    this.igpuEmbedder = embedder
+    const python = resolveIgpuPython(config.ovPython ?? '')
+    const workerPath = defaultIgpuWorkerPath()
+    const lanes = (config.localEmbeddingLanes ?? 'auto').trim()
+    const multi = config.localEmbeddingDevice === 'auto' && lanes !== ''
+    const embedder = multi
+      ? new MultiLaneEmbedder({
+          python,
+          modelDir,
+          workerPath,
+          lanes,
+          cpuInstances: config.localEmbeddingCpuInstances ?? 2,
+          device: 'auto',
+          logger: this.ctx.logger,
+        })
+      : new IgpuEmbedder({
+          python,
+          modelDir,
+          workerPath,
+          device: config.localEmbeddingDevice,
+        })
+    this.localEmbedder = embedder
     setLocalEmbedOverride(texts => embedder.embed(texts))
     this.ctx.effect(() => () => {
-      this.igpuEmbedder = undefined
+      this.localEmbedder = undefined
       setLocalEmbedOverride(null)
       void embedder.dispose()
-    }, 'knowledge: iGPU embed worker')
-    this.ctx.logger.info(`knowledge: local embeddings accelerated on OpenVINO (${config.localEmbeddingDevice})`)
+    }, 'knowledge: local embedding workers')
+    this.ctx.logger.info(multi
+      ? `knowledge: local embeddings accelerated by the multi-lane OpenVINO pool (${lanes})`
+      : `knowledge: local embeddings accelerated on OpenVINO (${config.localEmbeddingDevice})`)
   }
 
   /**
@@ -607,7 +632,7 @@ export class KnowledgeService extends Service {
     this.ctx.effect(() => () => disposeLocalModelWorker(), 'knowledge: dispose local model worker')
     this.processingQueue = new ProcessingQueue(Math.min(8, this.getConfig().importConcurrency ?? 2))
     void this.autoProvisionLocalModels()
-    this.configureIgpuEmbedding()
+    this.configureLocalEmbedding()
     void this.repairChunklessDocuments()
     this.ctx.effect(() => () => disposeLocalRerankProcess(), 'knowledge: dispose local rerank process')
     this.ctx.effect(() => () => disposeOcrWorker(), 'knowledge: dispose OCR worker')

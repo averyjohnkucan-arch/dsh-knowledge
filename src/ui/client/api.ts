@@ -98,6 +98,10 @@ export interface BaseConfig {
   embeddingBaseUrl?: string
   embeddingModel?: string
   embeddingApiKey?: string
+  /** Lane topology for local OpenVINO embeddings; empty disables the pool. */
+  localEmbeddingLanes?: string
+  /** CPU worker instances for a bare `cpu` lane (1–8, default 2). */
+  localEmbeddingCpuInstances?: number
   rerankModel?: string
   rerankBaseUrl?: string
   rerankApiKey?: string
@@ -326,6 +330,10 @@ export interface KnowledgeConfig {
   embeddingBaseUrl: string
   embeddingModel: string
   embeddingApiKey: string
+  /** Lane topology for local OpenVINO embeddings; empty disables the pool. */
+  localEmbeddingLanes?: string
+  /** CPU worker instances for a bare `cpu` lane (1–8, default 2). */
+  localEmbeddingCpuInstances?: number
   rerankModel: string
   rerankBaseUrl: string
   rerankApiKey: string
