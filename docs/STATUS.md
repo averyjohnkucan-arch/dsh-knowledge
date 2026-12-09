@@ -1,4 +1,4 @@
-# Status — 2026-12-09 (0.9.9 tagged locally; 0.9.8 published)
+# Status — 2026-12-09 (0.9.10 pre-release)
 
 ## Shipped and verified
 
