@@ -504,6 +504,13 @@ describe('HTTP authentication and ACLs (AD mock)', () => {
     expect(response.status).toBe(400)
   }, 30_000)
 
+  it('restricts first-run setup to administrators', async () => {
+    const { root } = await adFixture()
+    const alice = await login(root, 'alice', 'alice-pw')
+    const response = await call(root, 'POST', '/setup-ensure', { cookie: alice })
+    expect(response.status).toBe(403)
+  }, 30_000)
+
   it('hides a default base the reader cannot access', async () => {
     const { root, hrBaseId } = await adFixture()
     const bob = await login(root, 'bob', 'bob-pw')
