@@ -58,3 +58,7 @@
    import; those documents need one reindex pass before final accept.
 6. **Session UI automation**: creating a session through DOM clicks is not
    reliable in this build; use the API or human interaction for matrix runs.
+7. **Host-owned metrics**: first-token latency, model tokens-per-second, and
+   chat queueing belong to the DSH LLM and turn scheduler. The plugin reports
+   search count/tokens/latency, storage, per-user usage, and import queue
+   position/ETA; it does not report the first two chat metrics.

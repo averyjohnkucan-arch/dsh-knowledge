@@ -1127,9 +1127,9 @@ The viewer:
 3. Finds the chunk by id.
 4. Locates the chunk text in `rawText` by exact `indexOf` first, then by a
    whitespace-normalized search that maps the match back to raw offsets.
-5. Computes start and end line numbers and shows a window of 60 lines before
-   the start and 60 lines after the end.
-6. Renders the window as Markdown blocks (headings, paragraphs, lists,
+5. Computes the cited line range and renders the whole stored document as
+   Markdown, with the cited blocks highlighted.
+6. Renders the document as Markdown blocks (headings, paragraphs, lists,
    tables, fenced code, blockquotes), not as monospaced lines. The cited block
    keeps a persistent amber highlight. Hovering any block shows its starting
    line in a fixed left gutter; the badge disappears on mouse-out. The header
@@ -2253,6 +2253,10 @@ reranker, and device-aware scheduling as unshipped design work.
   readable by every authenticated user.
 - Tool writes are disabled in AD mode. Administration must use the panel.
 - Omitted retrieval results are not removed from already-rendered context.
+- First-token latency and model tokens-per-second are properties of the host's
+  LLM layer, which the plugin does not observe. The admin dashboard reports
+  search counts, estimated search tokens, search/compute time, storage, and
+  import queue position/ETA; it does not report those two LLM metrics.
 
 ### 12.2 Implementation gaps observed in this revision
 
