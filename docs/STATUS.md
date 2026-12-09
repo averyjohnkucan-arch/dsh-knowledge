@@ -39,8 +39,8 @@
 - **Install**: fresh profile installs without interactive build approval using
   only the documented `allowBuilds` entries; packaged install → boot → base →
   import → search verified. Uninstall round-trip passes.
-- **Tests**: 868 pass, 1 skipped, 1 suite that cannot load because its jsdom
-  harness is not installed in this checkout.
+- **Tests**: 868 pass, 7 skipped. The panel interaction suite and one
+  platform-specific case are skipped when their harnesses are unavailable.
 
 ## Open work
 

@@ -6,12 +6,20 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 // The pinned DSH checkout supplies the renderer's React and its test DOM.
 // Bundle the actual panel so portals, refs, effects and focus run together.
 const host = createRequire(new URL('../../dsh/package.json', import.meta.url))
-const { JSDOM } = host('jsdom')
+let JSDOM
+try {
+  ({ JSDOM } = host('jsdom'))
+} catch {
+  // The sibling DSH checkout must provide jsdom; skip the panel suite when it does not.
+  JSDOM = undefined
+}
+const hasJsdom = JSDOM !== undefined
 let fixture
 let page
 let doc
 
 beforeAll(async () => {
+  if (!hasJsdom) return
   const result = await build({
     stdin: {
       loader: 'tsx',
@@ -45,7 +53,7 @@ beforeAll(async () => {
   fixture = result.outputFiles[0].text
 })
 
-describe('bound directory rescan (#84)', () => {
+describe.skipIf(!hasJsdom)('bound directory rescan (#84)', () => {
   it('reconnects after a lost acknowledgement and reattaches after the panel is closed', async () => {
     const source = { sourceId: 'root-doc', kind: 'directory', text: 'Manuals', sourcePath: '/manuals' }
     const totals = {documentCount: 1, storedDocCount: 1, charCount: 42, tokenCount: 10, chunkCount: 1}
@@ -132,6 +140,7 @@ describe('bound directory rescan (#84)', () => {
 })
 
 beforeEach(async () => {
+  if (!hasJsdom) return
   page = new JSDOM('<!doctype html><html data-platform="darwin"><body><div id="root"></div></body></html>', {
     runScripts: 'outside-only', url: 'http://localhost/', pretendToBeVisual: true,
   })
@@ -144,6 +153,7 @@ beforeEach(async () => {
 })
 
 afterEach(() => {
+  if (!hasJsdom) return
   page.window.unmount()
   page.window.close()
 })
@@ -154,7 +164,7 @@ function escape(options = {}) {
   return event
 }
 
-describe('desktop knowledge panel (#83)', () => {
+describe.skipIf(!hasJsdom)('desktop knowledge panel (#83)', () => {
   it('owns a body layer after the host frame and returns focus on dismissal', async () => {
     const panel = doc.querySelector('.kb-panel-in')
     expect(panel.parentElement).toBe(doc.body)

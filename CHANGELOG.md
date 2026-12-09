@@ -4,7 +4,7 @@
 
 - Feat: the first-run banner offers **Set up missing models**, which starts configured local embedding and reranker downloads plus the managed OCR install. `POST /knowledge/setup-ensure` is admin-only and returns the steps it started.
 - Fix: startup chunk repair skips documents marked `incomplete`, so interrupted-import recovery no longer collides with a second indexer.
-- Tests: 868 passing, 1 skipped. The panel interaction suite cannot load because jsdom is absent in this checkout.
+- Tests: 868 passing, 7 skipped. The panel interaction suite skips itself when jsdom is absent in this checkout.
 
 ## 0.9.11
 
