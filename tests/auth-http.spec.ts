@@ -150,7 +150,7 @@ async function adFixture(): Promise<{
       alice: { password: 'alice-pw', groups: ['KB-Readers'], paths: ['Engineering', 'Engineering/pub.md'] },
       bob: { password: 'bob-pw', groups: ['KB-Readers', 'KB-Admins'], paths: ['**'] },
       carol: { password: 'carol-pw', groups: ['KB-Readers'], paths: ['**'] },
-      dave: { password: 'dave-pw', groups: ['KB-Sync'], paths: ['**'] },
+      dave: { password: 'dave-pw', groups: ['KB-Sync'], paths: ['Engineering', 'Engineering/**'] },
     },
   }))
   await writeFile(policy, JSON.stringify({
@@ -475,6 +475,13 @@ describe('HTTP authentication and ACLs (AD mock)', () => {
     expect(config.rerankBaseUrl).toBeUndefined()
     expect(config.ovModelDir).toBeUndefined()
     expect(config).toMatchObject({ shared: false, ownerId: 'alice' })
+  }, 30_000)
+
+  it('denies sync routes on documents the operator cannot read', async () => {
+    const { root, hrId } = await adFixture()
+    const dave = await login(root, 'dave', 'dave-pw')
+    const rescan = await call(root, 'POST', `/documents/${hrId}/rescan`, { cookie: dave, body: {} })
+    expect(rescan.status).toBe(404)
   }, 30_000)
 
   it('lets a sync operator cancel a directory import', async () => {

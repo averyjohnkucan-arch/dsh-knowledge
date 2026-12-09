@@ -937,6 +937,12 @@ async function route(
       return undefined
     }
     if (segments.length === 3) {
+      // Sync routes act on one document and must respect the same read access
+      // as the document routes; otherwise a sync operator can rescan or retune
+      // a document their account cannot read.
+      if ((segments[2] === 'rescan' || segments[2] === 'sync-settings') && !(await canAccessDocument(service, user, documentId))) {
+        throw new NotFoundError('document not found')
+      }
       if (segments[2] === 'cancel' && method === 'POST') return service.cancelProcessing(documentId)
       if (segments[2] === 'evidence' && method === 'GET') {
         const pageIndex = strictIntQuery(query, 'pageIndex', 0, 100_000)

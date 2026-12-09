@@ -1387,8 +1387,8 @@ therefore cannot match. This is narrower than "AD groups" in general.
 | POST `bases/:id/sharepoint/sync` | `sync` |
 | GET `bases/:id/sharepoint/status` | `read` |
 | GET `documents/:id/rescan` | `read` |
-| POST `documents/:id/rescan` | `sync`; document ACL is not checked |
-| PUT `documents/:id/sync-settings` | `sync`; document ACL is not checked |
+| POST `documents/:id/rescan` | `sync` + document access |
+| PUT `documents/:id/sync-settings` | `sync` + document access |
 | GET `auth/policy` | `policy` |
 | Everything else | `settings` |
 
@@ -1535,8 +1535,8 @@ never as filesystem paths.
 | `GET /knowledge/documents/:id/delete-impact` | `read` + document access | none | `DeleteImpact`: directories, files, chunks, rawSnapshots, `requiresRecursive`. |
 | `POST /knowledge/documents/:id/refresh` | `settings` | none | `{changed, title, chunkCount}` for a URL document. |
 | `GET /knowledge/documents/:id/rescan` | `read` + document access | none | `{active?: DirectoryScanProgress, last?: DirectorySyncRun}`. |
-| `POST /knowledge/documents/:id/rescan` | `sync`; document ACL is not checked | `{runId?}` | Same snapshot; starts a background rescan if none is active and the run id is new. |
-| `PUT /knowledge/documents/:id/sync-settings` | `sync`; document ACL is not checked | `{intervalMinutes}` 0, 5, 15, or 60 | `{intervalMinutes}`. Top-level path-bound directory only. |
+| `POST /knowledge/documents/:id/rescan` | `sync` + document access | `{runId?}` | Same snapshot; starts a background rescan if none is active and the run id is new. |
+| `PUT /knowledge/documents/:id/sync-settings` | `sync` + document access | `{intervalMinutes}` 0, 5, 15, or 60 | `{intervalMinutes}`. Top-level path-bound directory only. |
 | `GET /knowledge/documents/:id/raw` | `read` + document access | query `inline=1` | Original bytes. See section 5.3. |
 
 ### 7.6 Search, import, pipeline, jobs, notifications
@@ -2277,7 +2277,6 @@ reranker, and device-aware scheduling as unshipped design work.
 | Local admin disable | `managed_user.disabled` is checked for AD login and for session authentication, but local-mode authentication returns the local admin without checking it. |
 | Quotas | Enforced only on `files-batch` for non-settings owners. Other import routes are not checked. |
 | Base statistics in AD | Base stats and pipeline counts are not document-filtered. A reader who can see a base can infer hidden document and chunk counts, and pipeline active titles. |
-| Document sync ACL | `POST /documents/:id/rescan` and `PUT /documents/:id/sync-settings` require `sync` but do not check document read access, so a sync operator can act on a document they cannot read. |
 | UI permission gating | Settings gear, New group, group menus, and save buttons remain visible to readers without `settings`; their requests answer 403. `canConfigure` is true for a `policy`-only account, which then sees the admin usage panel load-failed. |
 | OCR page limits | The 100-page, 200-image, and raster budgets are on the deprecated Paddle/embedded-raster path. The Ovis request sends the whole PDF with only the 15-minute timer, and the plugin does not verify per-page completeness. |
 | Source viewer size | It fetches the full document payload and the first 2,000 chunks. A citation beyond chunk 2,000 shows the document from the top with no explanation. |
