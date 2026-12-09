@@ -35,6 +35,11 @@
 
 # Changelog
 
+## 0.9.11
+
+- Fix: startup chunk repair skips documents marked `incomplete`; the interrupted-import recovery pass resumes those. Previously both paths indexed the same document and the recovery recorded a spurious "still being indexed" failure.
+- Tests: 867 passing, 1 skipped. The panel interaction suite cannot load because jsdom is absent in this checkout.
+
 ## 0.9.6
 
 - Perf: bases above 400k chunks use a 1-bit coarse vector cache (Hamming candidates + exact rescoring), keeping 50k-document libraries within bounded memory.
