@@ -312,8 +312,11 @@ async function parsePdf(buffer: Uint8Array): Promise<string> {
   // indexed. Only when both engines fail does the import fail.
   let primaryError: Error | null = null
   let text = ''
+  let pageLengths: number[] | undefined
   try {
-    text = await parsePdfInWorker(buffer)
+    const parsed = await parsePdfInWorker(buffer)
+    text = parsed.text
+    pageLengths = parsed.pages
   } catch (error) {
     primaryError = error instanceof Error ? error : new Error(String(error))
   }
@@ -323,7 +326,17 @@ async function parsePdf(buffer: Uint8Array): Promise<string> {
     // - per-glyph math layout: reassemble true lines from glyph coordinates;
     // - corrupt encoding (reassembly still yields junk): render + OCR.
     const avgLine = averageLineLength(text)
-    if (avgLine >= 5) return text
+    if (avgLine >= 5) {
+      // A single extraction can mix native-text pages with scanned inserts.
+      // Those inserts have no text layer, so keep the text only for the pages
+      // that produced it and let Ovis fill the empty pages (it reuses native
+      // text page by page). Pure text documents skip OCR entirely.
+      if (pageLengths !== undefined && pageLengths.some(length => length < 20)) {
+        const recognized = await ocrFallback(buffer)
+        if (recognized.trim().length >= text.trim().length * 0.8) return recognized
+      }
+      return text
+    }
     let reassembled = ''
     try {
       reassembled = await extractTextWithLayout(buffer)
@@ -528,7 +541,7 @@ let pdfParseWorker: Worker | null = null
 let pdfParseRequestSeq = 0
 /** Set once the worker bundle is known to be absent (a partial install). */
 let pdfParseWorkerMissing = false
-const pdfParsePending = new Map<number, { resolve(text: string): void; reject(error: Error): void }>()
+const pdfParsePending = new Map<number, { resolve(result: PdfParseResult): void; reject(error: Error): void }>()
 
 function failAllPdfParsePending(error: Error): void {
   for (const { reject } of pdfParsePending.values()) reject(error)
@@ -549,12 +562,12 @@ function ensurePdfParseWorker(): Worker {
   if (pdfParseWorker !== null) return pdfParseWorker
   const worker = new Worker(fileURLToPath(new URL('./pdf-parse-worker.mjs', import.meta.url)))
   worker.unref()
-  worker.on('message', (message: { id?: number; ok?: boolean; text?: string; error?: string }): void => {
+  worker.on('message', (message: { id?: number; ok?: boolean; text?: string; pages?: number[]; error?: string }): void => {
     if (message.id === undefined) return
     const pending = pdfParsePending.get(message.id)
     if (pending === undefined) return
     pdfParsePending.delete(message.id)
-    if (message.ok === true) pending.resolve(message.text ?? '')
+    if (message.ok === true) pending.resolve({ text: message.text ?? '', pages: message.pages })
     else pending.reject(new Error(message.error ?? 'pdf-parse worker failed'))
   })
   const onFailure = (error: Error): void => {
@@ -568,7 +581,12 @@ function ensurePdfParseWorker(): Worker {
   return worker
 }
 
-function postPdfParseRequest(bytes: Uint8Array): Promise<string> {
+interface PdfParseResult {
+  text: string
+  pages?: number[]
+}
+
+function postPdfParseRequest(bytes: Uint8Array): Promise<PdfParseResult> {
   return new Promise((resolve, reject) => {
     const id = ++pdfParseRequestSeq
     const timer = setTimeout(() => {
@@ -581,7 +599,7 @@ function postPdfParseRequest(bytes: Uint8Array): Promise<string> {
     }, PDF_PARSE_WORKER_TIMEOUT_MS)
     timer.unref?.()
     pdfParsePending.set(id, {
-      resolve: text => { clearTimeout(timer); resolve(text) },
+      resolve: result => { clearTimeout(timer); resolve(result) },
       reject: error => { clearTimeout(timer); reject(error) },
     })
     try {
@@ -598,13 +616,13 @@ function postPdfParseRequest(bytes: Uint8Array): Promise<string> {
 
 /** Degraded path for an install with no worker bundle: parsing still works, but
  *  pdf-parse's stray rejection is no longer contained. */
-async function parsePdfInProcess(bytes: Uint8Array): Promise<string> {
+async function parsePdfInProcess(bytes: Uint8Array): Promise<PdfParseResult> {
   const mod = await import('pdf-parse')
   const result = await mod.default(Buffer.from(bytes))
-  return typeof result?.text === 'string' ? result.text : ''
+  return { text: typeof result?.text === 'string' ? result.text : '' }
 }
 
-async function parsePdfInWorker(bytes: Uint8Array): Promise<string> {
+async function parsePdfInWorker(bytes: Uint8Array): Promise<PdfParseResult> {
   if (!pdfParseWorkerMissing && !existsSync(fileURLToPath(new URL('./pdf-parse-worker.mjs', import.meta.url)))) {
     pdfParseWorkerMissing = true
     console.warn('[dsh-knowledge] pdf-parse worker bundle is missing; parsing PDFs in-process')

@@ -37,6 +37,21 @@ process.on('unhandledRejection', reason => {
   console.warn(`[dsh-knowledge] pdf-parse worker ignored a stray rejection: ${message.slice(0, 200)}`)
 })
 
+// Same page renderer pdf-parse uses by default. Supplying it lets the worker
+// report each page's text length, so mixed text/raster documents can send only
+// their empty pages to OCR instead of OCR-ing the whole file.
+async function renderPage(pageData) {
+  const content = await pageData.getTextContent({ normalizeWhitespace: false, disableCombineTextItems: false })
+  let lastY
+  let text = ''
+  for (const item of content.items) {
+    if (lastY === item.transform[5] || !lastY) text += item.str
+    else text += '\n' + item.str
+    lastY = item.transform[5]
+  }
+  return text
+}
+
 parentPort?.on('message', message => {
   if (message?.type === 'shutdown') {
     process.exit(0)
@@ -47,8 +62,19 @@ parentPort?.on('message', message => {
     try {
       // pdf-parse v1 is CommonJS; the default export is the parser function.
       const mod = await import('pdf-parse')
-      const result = await mod.default(Buffer.from(data))
-      parentPort?.postMessage({ id, ok: true, text: typeof result?.text === 'string' ? result.text : '' })
+      const pageLengths = []
+      const result = await mod.default(Buffer.from(data), {
+        pagerender: async pageData => {
+          const text = await renderPage(pageData)
+          pageLengths.push(text.trim().length)
+          return text
+        },
+      })
+      parentPort?.postMessage({
+        id, ok: true,
+        text: typeof result?.text === 'string' ? result.text : '',
+        pages: pageLengths,
+      })
     } catch (error) {
       parentPort?.postMessage({ id, ok: false, error: error instanceof Error ? error.message : String(error) })
     }

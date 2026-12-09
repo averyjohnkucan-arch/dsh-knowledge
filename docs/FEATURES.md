@@ -542,6 +542,15 @@ to the legacy embedded-raster helpers, which recognition no longer uses. The Ovi
 path has only the 15-minute request timer. Page-level progress counters do not
 exist; progress is reported per document stage.
 
+Mixed text and scan PDFs: the worker returns the trimmed character count of every
+page it extracted. If any page yields fewer than 20 characters, the plugin sends
+the whole PDF to Ovis with `ocr_only: false`. Ovis keeps the native text layer on
+text pages and recognizes only raster or blank pages, so the extra call costs one
+OCR pass over the scanned pages instead of the whole document. The result replaces
+the extracted text only when it retains at least 80% of the original text length,
+which prevents a weak OCR response from discarding a good text layer. Pure text
+PDFs never call OCR.
+
 ### 2.12 Progress, pipeline, and ETA
 
 | Surface | Data |

@@ -17,6 +17,7 @@ was observed; unrun checks are listed separately rather than assumed.
 | 2026-12-09 | Packed install and removal (offline pnpm shim, warm store) | `smoke-packed-install.mjs` packs 0.9.9, installs with `--offline --store-dir`, boots `:31879`, and official DSH removal leaves no `dsh-knowledge` entry |
 | 2026-12-09 | One-command install | `scripts/install-plugin.sh kbtest ./dsh-knowledge-0.9.10.tgz` in an empty `DSH_HOME` installed offline with build approvals and resolved `dsh-knowledge/knowledge` |
 | 2026-12-09 | SIGKILL after rebuild | `kill -9` at 55,685 chunks; restart reported 55,685 chunks. Reindex resumed at 4,808 remaining |
+| 2026-12-09 | Mixed text and scan PDF | 11-page PDF, 10 text pages plus one raster sentinel: all text retained and the raster page recognized without a text layer |
 | 2026-12-09 | Citation integrity after rebuild | 250 lexical + 50 hybrid queries: every top hit had an existing document and chunk, and chunk text matched the stored raw text |
 | 2026-12-09 | Full test suite | 868 passing, 7 skipped; the panel suite skips itself when jsdom is absent in this checkout |
 
