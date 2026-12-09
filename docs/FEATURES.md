@@ -1529,7 +1529,7 @@ never as filesystem paths.
 | `POST /knowledge/documents/reindex` | `settings` | `{ids}` | `{reindexed, skipped, failed, items}`. |
 | `POST /knowledge/documents/:id/reindex` | `settings` | `{mode?: 'reparse' or 'rechunk'}` | `ReindexDocumentResult`, with `sync` for a directory rescan. |
 | `POST /knowledge/documents/:id/cancel` | `settings` | none | `{cancelled: boolean}`. |
-| `GET /knowledge/documents/:id/chunks` | `read` + document access | query `limit`, `offset`, `includeEmbeddings` (default true) | `KnowledgeChunk[]`. `limit` is not clamped by the route. |
+| `GET /knowledge/documents/:id/chunks` | `read` + document access | query `limit` (1–10,000; default 2,000), `offset` (0–10,000,000), `includeEmbeddings` (default true) | `KnowledgeChunk[]`. Invalid values answer 400. |
 | `GET /knowledge/documents/:id/evidence` | `read` + document access | query `revision?`, `pageIndex?`, `blockId?`, `blockOffset?`, `maxTokens?` (128 to 4096) | `DocumentEvidence`: blocks, assets, estimatedTokens, truncated, optional next cursor. `blockOffset` requires `blockId`. |
 | `GET /knowledge/documents/:id/artifacts/:assetId` | `read` + document access | query `revision` required | Binary asset, inline. |
 | `GET /knowledge/documents/:id/delete-impact` | `read` + document access | none | `DeleteImpact`: directories, files, chunks, rawSnapshots, `requiresRecursive`. |
@@ -2280,7 +2280,6 @@ reranker, and device-aware scheduling as unshipped design work.
 | OCR page limits | The 100-page, 200-image, and raster budgets are on the deprecated Paddle/embedded-raster path. The Ovis request sends the whole PDF with only the 15-minute timer, and the plugin does not verify per-page completeness. |
 | Source viewer size | It fetches the full document payload and the first 2,000 chunks. A citation beyond chunk 2,000 shows the document from the top with no explanation. |
 | `getDocument` payload | With no `rawTextLimit`, the full `rawText` is returned; the 5M cap applies only when a limit is passed. |
-| Chunk route limits | `GET /documents/:id/chunks` does not clamp `limit` and includes embeddings by default. |
 | MMR request flag | `mmr: true` alone has no effect unless `mmrDiversity > 0`. |
 | Multi-query cap | HTTP accepts 16 variants; the engine keeps 4 and silently drops the rest. |
 | Graph group ACLs | Only policy groups are in the session's group list, so a Graph ACL granting another group cannot match. |

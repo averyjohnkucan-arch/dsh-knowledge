@@ -965,8 +965,11 @@ async function route(
         // `includeEmbeddings=false` drops it from the payload; the default keeps
         // the historical shape for existing callers.
         const withEmbeddings = query.get('includeEmbeddings') !== 'false'
+        // Bound the page: an unbounded limit asks SQLite for every chunk at once.
+        const limit = strictIntQuery(query, 'limit', 1, 10_000) ?? 2_000
+        const offset = strictIntQuery(query, 'offset', 0, 10_000_000) ?? 0
         return service
-          .listChunks(documentId, readIntQuery(query, 'limit'), readIntQuery(query, 'offset'))
+          .listChunks(documentId, limit, offset)
           .map(chunk => withEmbeddings ? chunk : (({ embedding: _embedding, ...rest }) => rest)(chunk))
       }
       if (segments[2] === 'reindex' && method === 'POST') {

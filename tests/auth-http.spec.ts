@@ -485,6 +485,13 @@ describe('HTTP authentication and ACLs (AD mock)', () => {
     expect(rescan.status).toBe(404)
   }, 30_000)
 
+  it('rejects an unbounded chunk page', async () => {
+    const { root, pubId } = await adFixture()
+    const alice = await login(root, 'alice', 'alice-pw')
+    const response = await call(root, 'GET', `/documents/${pubId}/chunks?limit=999999`, { cookie: alice })
+    expect(response.status).toBe(400)
+  }, 30_000)
+
   it('hides a default base the reader cannot access', async () => {
     const { root, hrBaseId } = await adFixture()
     const bob = await login(root, 'bob', 'bob-pw')
