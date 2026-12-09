@@ -1129,8 +1129,11 @@ The viewer:
    whitespace-normalized search that maps the match back to raw offsets.
 5. Computes start and end line numbers and shows a window of 60 lines before
    the start and 60 lines after the end.
-6. Renders monospaced lines with line numbers, an amber highlight block on the
-   cited lines, and a header with `Lines X to Y` and `Open original`.
+6. Renders the window as Markdown blocks (headings, paragraphs, lists,
+   tables, fenced code, blockquotes), not as monospaced lines. The cited block
+   keeps a persistent amber highlight. Hovering any block shows its starting
+   line in a fixed left gutter; the badge disappears on mouse-out. The header
+   shows `Lines X to Y` and `Open original`.
 7. Scrolls the first cited line to the center of the scroll container.
 8. If the chunk cannot be located and the display stays at line 1, shows "The
    cited passage could not be located; showing the document from the top."

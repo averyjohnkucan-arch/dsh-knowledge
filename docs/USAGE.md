@@ -412,10 +412,14 @@ Clicking the title link opens the right sidebar tab named Source. The viewer:
 
 1. fetches the document metadata and its chunks;
 2. locates the cited chunk text inside the stored raw text using whitespace-normalized matching;
-3. scrolls the cited lines into view and applies an amber highlight;
-4. shows the line range and an Open original link.
+3. renders the surrounding text as Markdown (headings, lists, tables, code, blockquotes) rather than raw text;
+4. scrolls the cited block into view and applies an amber highlight;
+5. shows the line range and an Open original link;
+6. shows a line badge (for example `L83`) in the left margin while the pointer is over a block, so any passage's line number can be read; the badge clears on mouse-out.
 
 If the client sees a chunk link without an adjacent original link, it inserts the `↗ original` link. This keeps older model output usable.
+
+Citations scale with the amount of source material. A sentence can carry more than one link when it draws on more than one passage. When several bullets come from the same passage or section, the model is instructed to cite once at the section heading or once at the end of the section instead of repeating the same link after every bullet.
 
 Clicking a link that has no `chunk` parameter opens the original file in a new tab. PDF links can include `#page=N` for the cited page.
 
