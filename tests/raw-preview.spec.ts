@@ -135,6 +135,27 @@ describe('raw file MIME (issue #85)', () => {
     expect(Buffer.from(raw!.bytes).subarray(0, 4).toString()).toBe('%PDF')
   })
 
+  it('reconstructs a missing text original from the stored source', async () => {
+    const service = await mountService()
+    const base = await service.createBase({ name: 'text originals' })
+    const { id } = await service.addFileDocument({
+      baseId: base.id,
+      fileName: 'notes.md',
+      mimeType: 'text/markdown',
+      contentBase64: Buffer.from('# Notes\n\nRestored text.').toString('base64'),
+    })
+    await service.waitForIdle()
+    const store = (service as unknown as {
+      store: { getDocument(id: string): { rawFilePath?: string } | undefined; raw: { delete(path: string): Promise<void> } }
+    }).store
+    const path = store.getDocument(id)?.rawFilePath
+    expect(path).toBeDefined()
+    await store.raw.delete(path!)
+    const raw = await service.getRawFile(id)
+    expect(raw?.mimeType).toBe('text/markdown; charset=utf-8')
+    expect(Buffer.from(raw!.bytes).toString()).toContain('Restored text.')
+  })
+
   it('recognizes PDFs uploaded with the generic MIME used by the panel', async () => {
     const service = await mountService()
     const base = await service.createBase({ name: 'uploaded PDFs' })

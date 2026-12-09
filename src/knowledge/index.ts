@@ -4327,10 +4327,18 @@ export class KnowledgeService extends Service {
     const store = this.requireStore()
     const doc = store.getDocument(id)
     if (doc === undefined || doc.rawFilePath === undefined) return undefined
-    const bytes = await store.raw?.read(doc.rawFilePath)
-    if (bytes === null || bytes === undefined) return undefined
     const fileName = doc.fileName ?? doc.title
-    return { bytes, fileName, mimeType: mimeTypeForFileName(fileName, doc.mimeType) }
+    const bytes = await store.raw?.read(doc.rawFilePath)
+    if (bytes !== null && bytes !== undefined) {
+      return { bytes, fileName, mimeType: mimeTypeForFileName(fileName, doc.mimeType) }
+    }
+    // Text originals can be rebuilt from the extracted source stored with the
+    // document. Binary originals (PDF, Office) cannot, and keep returning
+    // "source unavailable" rather than serving a mislabelled text file.
+    if (doc.rawText !== undefined && /\.(?:md|markdown|txt|csv|json|html?)$/i.test(fileName)) {
+      return { bytes: encodeUtf8(doc.rawText), fileName, mimeType: 'text/markdown; charset=utf-8' }
+    }
+    return undefined
   }
 
   /**

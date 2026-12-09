@@ -122,3 +122,10 @@ old plugin cannot reach them either. Reindex once after moving; rebuilt
 documents restore text-based raw originals from their stored text. PDF
 originals deleted by the old plugin cannot be reconstructed and must be
 re-imported.
+
+Missing text originals do not have to break citation links. When a document's
+stored raw file is gone but its extracted text is present, the raw route serves
+that text as `text/markdown; charset=utf-8` instead of returning "source
+unavailable". The fallback is limited to text formats (`.md`, `.txt`, `.csv`,
+`.json`, `.html`); binary originals such as PDF and Office files still require
+re-import, because extracted text cannot reproduce their bytes.
