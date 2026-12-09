@@ -313,6 +313,8 @@ function requiredPermission(method: string, segments: string[]): Permission | un
   // other bases still requires `settings`.
   if (method === 'POST' && first === 'bases' && segments.length === 1) return 'read'
   if (method === 'POST' && first === 'bases' && segments[2] === 'files-batch') return 'read'
+  // Readers may mark their own in-app notices read.
+  if (method === 'POST' && first === 'notifications' && segments.length === 3 && segments[2] === 'read') return 'read'
   if (['local-models', 'local-ocr', 'local-ollama', 'processors', 'model-suggestions', 'probe-embedding-dimensions'].includes(first)) {
     return 'models'
   }

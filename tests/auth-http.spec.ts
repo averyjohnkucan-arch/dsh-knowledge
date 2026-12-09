@@ -476,6 +476,18 @@ describe('HTTP authentication and ACLs (AD mock)', () => {
     expect(config).toMatchObject({ shared: false, ownerId: 'alice' })
   }, 30_000)
 
+  it('lets a reader mark their own notification read', async () => {
+    const { service, root } = await adFixture()
+    const alice = await login(root, 'alice', 'alice-pw')
+    service.notify('alice', 'import', 'Import finished', 'done')
+    const list = await call(root, 'GET', '/notifications', { cookie: alice })
+    expect(list.status).toBe(200)
+    const items = list.body.value as Array<{ id: string }>
+    expect(items.length).toBeGreaterThan(0)
+    const read = await call(root, 'POST', `/notifications/${items[0]!.id}/read`, { cookie: alice, body: {} })
+    expect(read.status, JSON.stringify(read.body)).toBe(200)
+  }, 30_000)
+
   it('refuses graph-backed base creation for readers', async () => {
     const { service, root } = await adFixture()
     // Configure Graph so the reader would otherwise reach `resolveSharePoint`.
