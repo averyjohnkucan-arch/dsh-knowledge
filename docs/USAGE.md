@@ -1,6 +1,6 @@
 # Using and operating dsh-knowledge
 
-This guide covers `dsh-knowledge` 0.9.7 on the `ovis-integration` branch. It is written for three readers:
+This guide covers `dsh-knowledge` 0.9.10 on the `ovis-integration` branch. It is written for three readers:
 
 - end users who import documents and ask questions in chat;
 - DSH administrators who install the plugin, manage models and OCR, and run a server;
@@ -14,14 +14,14 @@ The source of truth is the code in this checkout. Commands that were actually ru
 | --- | --- |
 | `pnpm run typecheck` | Passed |
 | `pnpm exec vitest run tests/config.spec.ts tests/working-collapse.spec.ts` | 28 tests passed |
-| `pnpm test` | 848 passed, 3 failed, 1 skipped; one suite failed to load because `jsdom` is absent. See [Tests and known environment failures](#96-tests-and-known-environment-failures) |
+| `pnpm test` | 864 passed, 3 failed, 1 skipped; one suite failed to load because `jsdom` is absent. See [Tests and known environment failures](#96-tests-and-known-environment-failures) |
 | `pnpm run verify:workspace` | Passed, 5 explicit build decisions |
-| `pnpm run verify:package` | Passed, packed artifact verified for 0.9.7 |
+| `pnpm run verify:package` | Passed, packed artifact verified for 0.9.10 |
 | `pnpm run verify:release` | Failed on stale release metadata and README version strings. See [Known inconsistencies](#known-inconsistencies) |
 | Live `GET /knowledge/setup-status`, `GET /knowledge/ocr/install-status`, `GET /knowledge/bases`, `POST /knowledge/search` | Passed against the running DSH 0.2.2-rc.4 server on port 3095 |
 | Live `session/list` and `session/page` RPC | Passed; the request envelope and cookie handoff below are taken from that run |
 | Fresh profile creation with `dsh --profile web --dump-config` | Passed in an isolated `DSH_HOME` |
-| Full tarball install | Not validated. The isolated install reached registry downloads, then stopped on repeated `ETIMEDOUT` and `[23] The operation was aborted due to timeout` |
+| Full tarball install | Passed through `scripts/install-plugin.sh` with a warm offline pnpm store: install, boot, and official removal completed |
 | Real Active Directory, SMB file server, SharePoint/OneDrive tenant | Not validated in this environment. The repository records a Samba AD validation on 0.9.1; SharePoint is fixture-tested |
 | Managed OvisOCR3 download and install | Not validated. The live server reports a legacy install and does not modify it |
 | `VACUUM INTO` backup | Command reviewed, not executed during a live 50k-document import |
@@ -40,6 +40,15 @@ The live server used for the HTTP checks was already running. No server was rest
 | Network | Hugging Face or an `hfEndpoint` mirror for local models; the package registry for install; Graph, SMB, LDAP, or KDC only when those features are used |
 
 The install commands below use the profile name `web`. Replace it if you use another profile.
+
+Fast path: one command writes the build approvals, installs the tarball, and adds the profile bundles.
+
+```sh
+sh scripts/install-plugin.sh web dsh-knowledge-0.9.10.tgz
+dsh web
+```
+
+The script uses `$DSH_HOME` when set and otherwise `~/.dsh`. The manual steps in 1.2 and 1.3 remain available when you need to inspect or change the profile policy.
 
 ### 1.2 Create the profile and write the build policy
 
