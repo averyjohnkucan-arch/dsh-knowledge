@@ -24,10 +24,16 @@ export interface Config {
   rerankApiKey: string
   /** Total local rerank budget, including queue wait (10–300 seconds). */
   localEmbeddingDevice?: 'auto' | 'npu' | 'igpu' | 'cpu'
-  /** Lane topology for local OpenVINO embeddings: `auto`, comma-separated `igpu,npu,cpu`, optional `cpu:3`; empty disables the pool. */
+  /** Lane topology for local OpenVINO embeddings: `auto`, comma-separated `igpu,npu,main,cpu`, optional `cpu:3`; empty disables the pool. */
   localEmbeddingLanes?: string
-  /** CPU worker instances for a bare `cpu` lane (1–8, default 2). */
+  /** Explicit CPU worker count; unset derives it from cores minus the reserve. */
   localEmbeddingCpuInstances?: number
+  /** OpenVINO threads per CPU worker (2–64, default 4). */
+  localEmbeddingCpuThreads?: number
+  /** Cores reserved for system/interactive work (0–64, default 4). */
+  localEmbeddingCpuReserve?: number
+  /** Include the discrete NVIDIA GPU (GPU.1) embedding lane (default true). */
+  localEmbeddingMainGpu?: boolean
   ovModelDir?: string
   ovPython?: string
   localRerankTimeoutMs: number
@@ -182,7 +188,10 @@ export const Config: Schema<Config> = Schema.object({
   rerankApiKey: Schema.string().default(''),
   localEmbeddingDevice: Schema.union(['auto', 'npu', 'igpu', 'cpu']).default('auto'),
   localEmbeddingLanes: Schema.string().default('auto'),
-  localEmbeddingCpuInstances: Schema.number().default(2),
+  localEmbeddingCpuInstances: Schema.number(),
+  localEmbeddingCpuThreads: Schema.number().default(4),
+  localEmbeddingCpuReserve: Schema.number().default(4),
+  localEmbeddingMainGpu: Schema.boolean().default(true),
   ovModelDir: Schema.string().default(''),
   ovPython: Schema.string().default(''),
   localRerankTimeoutMs: Schema.number().default(60000),
@@ -259,6 +268,7 @@ export function resolveConfig(config: Config, overrides: ConfigOverrides): Knowl
   const importConcurrency = clampInt(overrides.importConcurrency ?? config.importConcurrency, 1, 8, 2)
   const rrfVectorWeight = clampNumber(overrides.rrfVectorWeight ?? config.rrfVectorWeight, 0.1, 5, 1)
   const siblingChunks = clampInt(overrides.siblingChunks ?? config.siblingChunks, 0, 3, 1)
+  const localEmbeddingCpuInstances = overrides.localEmbeddingCpuInstances ?? config.localEmbeddingCpuInstances
   return {
     embeddingProvider: overrides.embeddingProvider ?? config.embeddingProvider,
     embeddingBaseUrl: overrides.embeddingBaseUrl ?? config.embeddingBaseUrl,
@@ -270,7 +280,10 @@ export function resolveConfig(config: Config, overrides: ConfigOverrides): Knowl
     rerankApiKey,
     localEmbeddingDevice: overrides.localEmbeddingDevice ?? config.localEmbeddingDevice ?? 'auto',
     localEmbeddingLanes: overrides.localEmbeddingLanes ?? config.localEmbeddingLanes ?? 'auto',
-    localEmbeddingCpuInstances: clampInt(overrides.localEmbeddingCpuInstances ?? config.localEmbeddingCpuInstances ?? 2, 1, 8, 2),
+    localEmbeddingCpuInstances: localEmbeddingCpuInstances === undefined ? undefined : clampInt(localEmbeddingCpuInstances, 1, 8, 2),
+    localEmbeddingCpuThreads: clampInt(overrides.localEmbeddingCpuThreads ?? config.localEmbeddingCpuThreads ?? 4, 2, 64, 4),
+    localEmbeddingCpuReserve: clampInt(overrides.localEmbeddingCpuReserve ?? config.localEmbeddingCpuReserve ?? 4, 0, 64, 4),
+    localEmbeddingMainGpu: overrides.localEmbeddingMainGpu ?? config.localEmbeddingMainGpu ?? true,
     ovModelDir: overrides.ovModelDir ?? config.ovModelDir ?? '',
     ovPython: overrides.ovPython ?? config.ovPython ?? '',
     localRerankTimeoutMs: clampInt(overrides.localRerankTimeoutMs ?? config.localRerankTimeoutMs, 10_000, 300_000, 60_000),
@@ -349,7 +362,12 @@ export function resolveConfigFor(config: Config, overrides: ConfigOverrides, bas
     rerankApiKey: baseConfig.rerankApiKey ?? resolved.rerankApiKey,
     localEmbeddingDevice: baseConfig.localEmbeddingDevice ?? resolved.localEmbeddingDevice ?? 'auto',
     localEmbeddingLanes: baseConfig.localEmbeddingLanes ?? resolved.localEmbeddingLanes ?? 'auto',
-    localEmbeddingCpuInstances: clampInt(baseConfig.localEmbeddingCpuInstances ?? resolved.localEmbeddingCpuInstances ?? 2, 1, 8, 2),
+    localEmbeddingCpuInstances: baseConfig.localEmbeddingCpuInstances === undefined && resolved.localEmbeddingCpuInstances === undefined
+      ? undefined
+      : clampInt(baseConfig.localEmbeddingCpuInstances ?? resolved.localEmbeddingCpuInstances ?? 2, 1, 8, 2),
+    localEmbeddingCpuThreads: clampInt(baseConfig.localEmbeddingCpuThreads ?? resolved.localEmbeddingCpuThreads ?? 4, 2, 64, 4),
+    localEmbeddingCpuReserve: clampInt(baseConfig.localEmbeddingCpuReserve ?? resolved.localEmbeddingCpuReserve ?? 4, 0, 64, 4),
+    localEmbeddingMainGpu: baseConfig.localEmbeddingMainGpu ?? resolved.localEmbeddingMainGpu ?? true,
     ovModelDir: baseConfig.ovModelDir ?? resolved.ovModelDir ?? '',
     ovPython: baseConfig.ovPython ?? resolved.ovPython ?? '',
     localRerankTimeoutMs: clampInt(baseConfig.localRerankTimeoutMs ?? resolved.localRerankTimeoutMs, 10_000, 300_000, 60_000),

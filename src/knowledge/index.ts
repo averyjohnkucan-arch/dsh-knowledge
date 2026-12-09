@@ -481,12 +481,26 @@ export class KnowledgeService extends Service {
     device?: string
     lastDevice?: string
     lanes?: readonly MultiLaneLaneStatus[]
+    mainGpuAllowed?: boolean
     texts?: number
     throughput?: number
   } {
     const config = this.getConfig()
     if (this.localEmbedder === undefined) return { configured: 'cpu' }
     return { configured: config.localEmbeddingDevice ?? 'auto', ...this.localEmbedder.status() }
+  }
+
+  /**
+   * Park or resume the discrete-GPU (GPU.1) embedding lane. OCR and
+   * interactive models can call this around their own GPU work; an in-flight
+   * embedding batch is allowed to finish, and queued work waits for resume.
+   * Returns `supported: false` when the pool is disabled or a single explicit
+   * device mode is active.
+   */
+  setEmbeddingMainGpuAllowed(allowed: boolean): { allowed: boolean; supported: boolean } {
+    if (!(this.localEmbedder instanceof MultiLaneEmbedder)) return { allowed, supported: false }
+    this.localEmbedder.setMainGpuAllowed(allowed)
+    return { allowed, supported: true }
   }
 
   private configureLocalEmbedding(): void {
@@ -510,7 +524,10 @@ export class KnowledgeService extends Service {
           modelDir,
           workerPath,
           lanes,
-          cpuInstances: config.localEmbeddingCpuInstances ?? 2,
+          cpuInstances: config.localEmbeddingCpuInstances,
+          cpuThreads: config.localEmbeddingCpuThreads ?? 4,
+          cpuReserve: config.localEmbeddingCpuReserve ?? 4,
+          mainGpu: config.localEmbeddingMainGpu !== false,
           device: 'auto',
           logger: this.ctx.logger,
         })

@@ -100,8 +100,14 @@ export interface BaseConfig {
   embeddingApiKey?: string
   /** Lane topology for local OpenVINO embeddings; empty disables the pool. */
   localEmbeddingLanes?: string
-  /** CPU worker instances for a bare `cpu` lane (1–8, default 2). */
+  /** Explicit CPU worker count; unset derives it from cores minus the reserve. */
   localEmbeddingCpuInstances?: number
+  /** OpenVINO threads per CPU worker (2–64, default 4). */
+  localEmbeddingCpuThreads?: number
+  /** Cores reserved for system/interactive work (0–64, default 4). */
+  localEmbeddingCpuReserve?: number
+  /** Include the discrete GPU (GPU.1) embedding lane (default true). */
+  localEmbeddingMainGpu?: boolean
   rerankModel?: string
   rerankBaseUrl?: string
   rerankApiKey?: string
@@ -332,8 +338,14 @@ export interface KnowledgeConfig {
   embeddingApiKey: string
   /** Lane topology for local OpenVINO embeddings; empty disables the pool. */
   localEmbeddingLanes?: string
-  /** CPU worker instances for a bare `cpu` lane (1–8, default 2). */
+  /** Explicit CPU worker count; unset derives it from cores minus the reserve. */
   localEmbeddingCpuInstances?: number
+  /** OpenVINO threads per CPU worker (2–64, default 4). */
+  localEmbeddingCpuThreads?: number
+  /** Cores reserved for system/interactive work (0–64, default 4). */
+  localEmbeddingCpuReserve?: number
+  /** Include the discrete GPU (GPU.1) embedding lane (default true). */
+  localEmbeddingMainGpu?: boolean
   rerankModel: string
   rerankBaseUrl: string
   rerankApiKey: string

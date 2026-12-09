@@ -13,6 +13,8 @@ export interface IgpuEmbedderOptions {
   readonly timeoutMs?: number
   /** Extra worker environment; defaults to the parent process environment. */
   readonly env?: NodeJS.ProcessEnv
+  /** Linux CPU set for the worker (e.g. `4-7`); applied with taskset. */
+  readonly affinity?: string
 }
 
 interface Pending {
@@ -39,7 +41,19 @@ export class IgpuEmbedder {
   private ensure(): ChildProcess {
     if (this.disposed) throw new Error('iGPU embedder disposed')
     if (this.child !== undefined && this.child.exitCode === null && this.child.signalCode === null) return this.child
-    const child = spawn(this.options.python, [this.options.workerPath, this.options.modelDir, this.options.device ?? 'GPU.0'], {
+    const device = this.options.device ?? 'GPU.0'
+    let command = this.options.python
+    let args = [this.options.workerPath, this.options.modelDir, device]
+    // OpenVINO pins its threads to the first N cores of its allowed set, so
+    // every sibling worker would otherwise pile onto cores 0-3. Restricting
+    // each pool worker to a disjoint CPU set is what makes several CPU lanes
+    // scale instead of contending.
+    const taskset = this.options.affinity !== undefined && process.platform === 'linux' ? tasksetExecutable() : undefined
+    if (taskset !== undefined) {
+      command = taskset
+      args = ['-c', this.options.affinity!, this.options.python, this.options.workerPath, this.options.modelDir, device]
+    }
+    const child = spawn(command, args, {
       stdio: ['pipe', 'pipe', 'ignore'],
       env: this.options.env ?? process.env,
     })
@@ -145,6 +159,13 @@ export class IgpuEmbedder {
       try { child.kill('SIGTERM') } catch { finish() }
     })
   }
+}
+
+function tasksetExecutable(): string | undefined {
+  for (const candidate of ['/usr/bin/taskset', '/bin/taskset']) {
+    if (existsSync(candidate)) return candidate
+  }
+  return undefined
 }
 
 /** Nearest directory containing package.json (works from src/ and lib/). */

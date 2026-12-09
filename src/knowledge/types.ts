@@ -154,10 +154,16 @@ export interface BaseConfig {
   readonly rerankApiKey?: string
   /** Total local rerank budget, including queue wait (10–300 seconds). */
   readonly localEmbeddingDevice?: 'auto' | 'npu' | 'igpu' | 'cpu'
-  /** Lane topology for local OpenVINO embeddings: `auto`, comma-separated `igpu,npu,cpu`, optional `cpu:3`; empty disables the pool. */
+  /** Lane topology for local OpenVINO embeddings: `auto`, comma-separated `igpu,npu,main,cpu`, optional `cpu:3`; empty disables the pool. */
   readonly localEmbeddingLanes?: string
-  /** CPU worker instances for a bare `cpu` lane (1–8, default 2). */
+  /** Explicit CPU worker count; unset derives it from cores minus the reserve. */
   readonly localEmbeddingCpuInstances?: number
+  /** OpenVINO threads per CPU worker (2–64, default 4). */
+  readonly localEmbeddingCpuThreads?: number
+  /** Cores reserved for system/interactive work (0–64, default 4). */
+  readonly localEmbeddingCpuReserve?: number
+  /** Include the discrete NVIDIA GPU (GPU.1) embedding lane (default true). */
+  readonly localEmbeddingMainGpu?: boolean
   readonly ovModelDir?: string
   readonly ovPython?: string
   readonly localRerankTimeoutMs?: number
@@ -468,10 +474,16 @@ export interface KnowledgeConfig {
   readonly rerankApiKey: string
   /** Total local rerank budget, including queue wait (10–300 seconds). */
   readonly localEmbeddingDevice?: 'auto' | 'npu' | 'igpu' | 'cpu'
-  /** Lane topology for local OpenVINO embeddings: `auto`, comma-separated `igpu,npu,cpu`, optional `cpu:3`; empty disables the pool. */
+  /** Lane topology for local OpenVINO embeddings: `auto`, comma-separated `igpu,npu,main,cpu`, optional `cpu:3`; empty disables the pool. */
   readonly localEmbeddingLanes?: string
-  /** CPU worker instances for a bare `cpu` lane (1–8, default 2). */
+  /** Explicit CPU worker count; unset derives it from cores minus the reserve. */
   readonly localEmbeddingCpuInstances?: number
+  /** OpenVINO threads per CPU worker (2–64, default 4). */
+  readonly localEmbeddingCpuThreads?: number
+  /** Cores reserved for system/interactive work (0–64, default 4). */
+  readonly localEmbeddingCpuReserve?: number
+  /** Include the discrete NVIDIA GPU (GPU.1) embedding lane (default true). */
+  readonly localEmbeddingMainGpu?: boolean
   readonly ovModelDir?: string
   readonly ovPython?: string
   readonly localRerankTimeoutMs: number

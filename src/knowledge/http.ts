@@ -425,6 +425,12 @@ async function route(
   // Explicitly start missing first-run downloads; admin-only via the default map.
   if (segments[0] === 'setup-ensure' && method === 'POST') return service.ensureSetup()
   if (segments[0] === 'embeddings' && segments[1] === 'status' && method === 'GET') return service.embeddingStatus()
+  // Park/resume the discrete-GPU embedding lane while interactive OCR/models
+  // use it. POST defaults to the `settings` permission.
+  if (segments[0] === 'embeddings' && segments[1] === 'main-gpu' && segments.length === 2 && method === 'POST') {
+    if (typeof body.allowed !== 'boolean') throw new InvalidRequestError('allowed must be a boolean')
+    return service.setEmbeddingMainGpuAllowed(body.allowed)
+  }
   // /usage and /usage/timeseries — admin metering. The default permission map
   // already requires `settings`, but keep the guard explicit: this data spans
   // every user and base, and a future read-only route edit must not expose it.

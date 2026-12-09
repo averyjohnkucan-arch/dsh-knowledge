@@ -9,16 +9,21 @@ Device selection:
     NPU; batches (document indexing) use the Intel iGPU. Each falls back to the
     next available backend: NPU, Intel iGPU (GPU.0), CPU.
   - "npu", "igpu", "cpu": force that backend.
-The discrete GPU (GPU.1 / NVIDIA) is always rejected: embeddings never run
-there.
+  - "main" / "gpu1" / "gpu.1": the discrete NVIDIA GPU (GPU.1). This is only
+    allowed when DSH_KNOWLEDGE_ALLOW_MAIN_GPU=1, because the accelerator pool
+    owns that worker as a separate process and must not disturb interactive
+    models when the lane is paused. Explicit npu/igpu/cpu never select GPU.1.
 
 The NPU plugin only compiles static shapes, so its graph is reshaped to one
-512-token row. The iGPU and CPU graphs keep dynamic batching.
+512-token row. The iGPU and CPU graphs keep dynamic batching. CPU workers read
+INFERENCE_NUM_THREADS from the environment so a pool can size one process per
+4 threads instead of letting every process oversubscribe every core.
 
 This worker talks to OpenVINO directly; it does not import PyTorch or optimum.
 The runtime needs openvino, transformers and numpy.
 """
 import json
+import os
 import sys
 
 import numpy as np
@@ -28,6 +33,11 @@ from transformers import AutoTokenizer
 MODEL_DIR = sys.argv[1]
 REQUESTED = (sys.argv[2] if len(sys.argv) > 2 else 'auto').strip().lower()
 MAX_LENGTH = 512
+MAIN_GPU_ENV = 'DSH_KNOWLEDGE_ALLOW_MAIN_GPU'
+try:
+    CPU_THREADS = int(os.environ.get('INFERENCE_NUM_THREADS', '0') or '0')
+except ValueError:
+    CPU_THREADS = 0
 
 core = ov.Core()
 tokenizer = AutoTokenizer.from_pretrained(MODEL_DIR)
@@ -40,10 +50,18 @@ def full_name(device: str) -> str:
         return device
 
 
+def main_gpu_allowed() -> bool:
+    return os.environ.get(MAIN_GPU_ENV, '').strip() == '1'
+
+
 def usable(device: str) -> bool:
     if device not in core.available_devices:
         return False
-    return not (device == 'GPU.0' and 'NVIDIA' in full_name(device).upper())
+    if device == 'GPU.0' and 'NVIDIA' in full_name(device).upper():
+        return False
+    if device == 'GPU.1' and not main_gpu_allowed():
+        return False
+    return True
 
 
 class Backend:
@@ -52,7 +70,8 @@ class Backend:
         model = core.read_model(MODEL_DIR + '/openvino_model.xml')
         if device == 'NPU':
             model.reshape({'input_ids': [1, MAX_LENGTH], 'attention_mask': [1, MAX_LENGTH]})
-        self.compiled = core.compile_model(model, device)
+        config = {'INFERENCE_NUM_THREADS': CPU_THREADS} if device == 'CPU' and CPU_THREADS > 0 else {}
+        self.compiled = core.compile_model(model, device, config) if config else core.compile_model(model, device)
         self.inputs = {port.get_any_name(): port for port in self.compiled.inputs}
         self.output = self.compiled.output(0)
 
@@ -82,7 +101,16 @@ def normalize(rows: np.ndarray) -> np.ndarray:
 
 
 def compile_named(name: str) -> Backend:
-    device = {'npu': 'NPU', 'igpu': 'GPU.0', 'cpu': 'CPU'}[name]
+    device = {
+        'npu': 'NPU',
+        'igpu': 'GPU.0',
+        'cpu': 'CPU',
+        'main': 'GPU.1',
+        'gpu1': 'GPU.1',
+        'gpu.1': 'GPU.1',
+    }[name]
+    if device == 'GPU.1' and not main_gpu_allowed():
+        raise SystemExit(f'{MAIN_GPU_ENV}=1 is required to use the discrete GPU (GPU.1)')
     if not usable(device):
         raise SystemExit(f'{name} requested but {device} is unavailable; devices={core.available_devices}')
     return Backend(device)
@@ -92,8 +120,12 @@ def backend_list() -> list:
     order = {'npu': ['npu'], 'igpu': ['igpu'], 'cpu': ['cpu']}
     if REQUESTED in order:
         return order[REQUESTED]
-    if REQUESTED == 'gpu.1':
-        raise SystemExit('GPU.1 is the discrete GPU; embeddings never run there')
+    if REQUESTED in ('main', 'gpu1', 'gpu.1'):
+        if not main_gpu_allowed():
+            raise SystemExit(f'{MAIN_GPU_ENV}=1 is required to use the discrete GPU (GPU.1)')
+        return ['main']
+    # "auto" deliberately never selects GPU.1: the pool runs it in its own
+    # process, and compiling GPU.0 + GPU.1 together is much slower.
     return ['npu', 'igpu', 'cpu']
 
 

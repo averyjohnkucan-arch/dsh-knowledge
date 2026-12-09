@@ -46,6 +46,9 @@ export const baseConfigSchema = z.object({
   localEmbeddingDevice: z.enum(['auto', 'npu', 'igpu', 'cpu']).optional(),
   localEmbeddingLanes: z.string().optional(),
   localEmbeddingCpuInstances: z.number().int().gte(1).lte(8).optional(),
+  localEmbeddingCpuThreads: z.number().int().gte(2).lte(64).optional(),
+  localEmbeddingCpuReserve: z.number().int().gte(0).lte(64).optional(),
+  localEmbeddingMainGpu: z.boolean().optional(),
   ovModelDir: z.string().optional(),
   ovPython: z.string().optional(),
   localRerankTimeoutMs: z.number().int().gte(10_000).lte(300_000).optional(),
@@ -199,6 +202,9 @@ export const configOverridesSchema = z.object({
   localEmbeddingDevice: z.enum(['auto', 'npu', 'igpu', 'cpu']).optional(),
   localEmbeddingLanes: z.string().optional(),
   localEmbeddingCpuInstances: z.number().int().gte(1).lte(8).optional(),
+  localEmbeddingCpuThreads: z.number().int().gte(2).lte(64).optional(),
+  localEmbeddingCpuReserve: z.number().int().gte(0).lte(64).optional(),
+  localEmbeddingMainGpu: z.boolean().optional(),
   ovModelDir: z.string().optional(),
   ovPython: z.string().optional(),
   localRerankTimeoutMs: z.number().int().gte(10_000).lte(300_000).optional(),
@@ -268,8 +274,14 @@ export interface ConfigOverrides {
   localEmbeddingDevice?: 'auto' | 'npu' | 'igpu' | 'cpu'
   /** Lane topology for local OpenVINO embeddings; empty disables the pool. */
   localEmbeddingLanes?: string
-  /** CPU worker instances for a bare `cpu` lane (1–8). */
+  /** Explicit CPU worker count; unset derives it from cores minus the reserve. */
   localEmbeddingCpuInstances?: number
+  /** OpenVINO threads per CPU worker (2–64). */
+  localEmbeddingCpuThreads?: number
+  /** Cores reserved for system/interactive work (0–64). */
+  localEmbeddingCpuReserve?: number
+  /** Include the discrete GPU (GPU.1) embedding lane. */
+  localEmbeddingMainGpu?: boolean
   ovModelDir?: string
   ovPython?: string
   localRerankTimeoutMs?: number

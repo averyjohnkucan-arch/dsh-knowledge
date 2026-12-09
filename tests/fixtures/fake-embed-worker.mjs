@@ -15,7 +15,13 @@ if (process.env.FAKE_EMBED_DISABLE_DEVICE === device) process.exit(2)
 
 function record(texts) {
   if (logFile === undefined) return
-  appendFileSync(logFile, JSON.stringify({ device, texts }) + '\n')
+  appendFileSync(logFile, JSON.stringify({
+    device,
+    texts,
+    allowMainGpu: process.env.DSH_KNOWLEDGE_ALLOW_MAIN_GPU ?? null,
+    threads: process.env.INFERENCE_NUM_THREADS ?? null,
+    ompThreads: process.env.OMP_NUM_THREADS ?? null,
+  }) + '\n')
 }
 
 function vectorFor(text) {
@@ -55,7 +61,7 @@ process.stdin.on('data', chunk => {
       id: request.id,
       vectors,
       dims: vectors[0]?.length ?? 0,
-      device: device === 'igpu' ? 'GPU.0' : device.toUpperCase(),
+      device: device === 'igpu' ? 'GPU.0' : device === 'main' ? 'GPU.1' : device.toUpperCase(),
     })
   }
 })

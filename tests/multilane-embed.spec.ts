@@ -4,14 +4,25 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
-import { MultiLaneEmbedder, resolveEmbeddingLaneDescriptors } from '../src/knowledge/multilane-embed.js'
+import { MultiLaneEmbedder, resolveEmbeddingCpuTopology, resolveEmbeddingLaneDescriptors } from '../src/knowledge/multilane-embed.js'
 
 const workerPath = fileURLToPath(new URL('./fixtures/fake-embed-worker.mjs', import.meta.url))
 
 const roots: string[] = []
 const pools: MultiLaneEmbedder[] = []
 
-async function poolFor(lanes: string, options: { timeoutMs?: number; python?: string; env?: NodeJS.ProcessEnv } = {}) {
+async function poolFor(lanes: string, options: {
+  timeoutMs?: number
+  python?: string
+  env?: NodeJS.ProcessEnv
+  cores?: number
+  cpuInstances?: number
+  cpuThreads?: number
+  cpuReserve?: number
+  cpuAffinity?: boolean
+  mainGpu?: boolean
+  npuAvailable?: boolean
+} = {}) {
   const root = await mkdtemp(join(tmpdir(), 'dsh-multilane-'))
   roots.push(root)
   const log = join(root, 'batches.log')
@@ -21,7 +32,15 @@ async function poolFor(lanes: string, options: { timeoutMs?: number; python?: st
     modelDir: root,
     workerPath,
     lanes,
-    cpuInstances: 2,
+    cores: options.cores,
+    cpuInstances: options.cpuInstances,
+    cpuThreads: options.cpuThreads,
+    cpuReserve: options.cpuReserve,
+    // Hermetic tests must not require taskset ranges that match the host core
+    // count; production defaults to affinity on.
+    cpuAffinity: options.cpuAffinity ?? false,
+    mainGpu: options.mainGpu,
+    npuAvailable: options.npuAvailable,
     timeoutMs: options.timeoutMs ?? 5_000,
     logger: { warn: () => {} },
     env: { ...process.env, ...options.env, FAKE_EMBED_LOG: log, FAKE_EMBED_PID_FILE: pids },
@@ -33,6 +52,9 @@ async function poolFor(lanes: string, options: { timeoutMs?: number; python?: st
 interface RecordedBatch {
   device: string
   texts: string[]
+  allowMainGpu: string | null
+  threads: string | null
+  ompThreads: string | null
 }
 
 function batches(log: string): RecordedBatch[] {
@@ -63,10 +85,10 @@ afterEach(async () => {
 
 describe('resolveEmbeddingLaneDescriptors', () => {
   it('resolves auto, explicit, empty, and single-device topologies', () => {
-    expect(resolveEmbeddingLaneDescriptors({ lanes: 'auto', cpuInstances: 2, cores: 16, npuAvailable: true }).map(lane => lane.device))
-      .toEqual(['GPU.0', 'NPU', 'CPU', 'CPU'])
-    expect(resolveEmbeddingLaneDescriptors({ lanes: 'auto', cpuInstances: 2, cores: 16, npuAvailable: false }).map(lane => lane.device))
-      .toEqual(['GPU.0', 'CPU', 'CPU'])
+    expect(resolveEmbeddingLaneDescriptors({ lanes: 'auto', cores: 24, cpuReserve: 4, mainGpu: true, npuAvailable: true }).map(lane => lane.device))
+      .toEqual(['GPU.0', 'NPU', 'GPU.1', 'CPU', 'CPU', 'CPU', 'CPU', 'CPU'])
+    expect(resolveEmbeddingLaneDescriptors({ lanes: 'auto', cores: 24, cpuReserve: 4, mainGpu: false, npuAvailable: false }).map(lane => lane.device))
+      .toEqual(['GPU.0', 'CPU', 'CPU', 'CPU', 'CPU', 'CPU'])
     expect(resolveEmbeddingLaneDescriptors({ lanes: 'cpu:3' }).map(lane => lane.device))
       .toEqual(['CPU', 'CPU', 'CPU'])
     expect(resolveEmbeddingLaneDescriptors({ lanes: '' })).toEqual([])
@@ -74,6 +96,38 @@ describe('resolveEmbeddingLaneDescriptors', () => {
       .toEqual(['cpu'])
     expect(resolveEmbeddingLaneDescriptors({ lanes: 'npu', device: 'igpu' }).map(lane => lane.device))
       .toEqual(['GPU.0'])
+  })
+
+  it('adds the main GPU only when enabled and keeps explicit device modes off GPU.1', () => {
+    expect(resolveEmbeddingLaneDescriptors({ lanes: 'main', mainGpu: true }).map(lane => lane.device)).toEqual(['GPU.1'])
+    expect(resolveEmbeddingLaneDescriptors({ lanes: 'gpu1', mainGpu: true }).map(lane => lane.device)).toEqual(['GPU.1'])
+    expect(resolveEmbeddingLaneDescriptors({ lanes: 'main', mainGpu: false })).toEqual([])
+    for (const device of ['cpu', 'igpu', 'npu'] as const) {
+      expect(resolveEmbeddingLaneDescriptors({ lanes: 'main,cpu', device, mainGpu: true }).some(lane => lane.kind === 'main')).toBe(false)
+    }
+  })
+
+  it('sizes CPU workers from cores minus the reserve and honors overrides', () => {
+    expect(resolveEmbeddingCpuTopology({ cores: 24, reserve: 4, threads: 4 })).toEqual({ count: 5, threads: 4, budget: 20, offset: 4 })
+    expect(resolveEmbeddingCpuTopology({ cores: 24, reserve: 4, threads: 4, instances: 2 })).toEqual({ count: 2, threads: 4, budget: 20, offset: 4 })
+    // Never exceed the thread budget even when the override asks for more.
+    expect(resolveEmbeddingCpuTopology({ cores: 24, reserve: 4, threads: 4, instances: 8 })).toEqual({ count: 5, threads: 4, budget: 20, offset: 4 })
+    expect(resolveEmbeddingCpuTopology({ cores: 24, reserve: 4, threads: 8 })).toEqual({ count: 2, threads: 8, budget: 20, offset: 4 })
+    expect(resolveEmbeddingCpuTopology({ cores: 24, reserve: 0, threads: 4 })).toEqual({ count: 6, threads: 4, budget: 24, offset: 0 })
+    expect(resolveEmbeddingCpuTopology({ cores: 64, reserve: 4, threads: 4 })).toEqual({ count: 15, threads: 4, budget: 60, offset: 4 })
+    // Tiny/over-reserved hosts still get one worker with at least two threads.
+    expect(resolveEmbeddingCpuTopology({ cores: 2, reserve: 64, threads: 4 })).toEqual({ count: 1, threads: 2, budget: 2, offset: 0 })
+
+    const cpus = resolveEmbeddingLaneDescriptors({ lanes: 'auto', cores: 24, cpuReserve: 4, mainGpu: false, npuAvailable: false })
+      .filter(lane => lane.kind === 'cpu')
+    expect(cpus).toHaveLength(5)
+    expect(cpus.every(lane => lane.threads === 4)).toBe(true)
+    expect(cpus.reduce((sum, lane) => sum + (lane.threads ?? 0), 0)).toBe(20)
+    // Disjoint CPU sets leave the first 4 cores for the system; without this
+    // every OpenVINO worker pins its threads to cores 0-3 and the pool stalls.
+    expect(cpus.map(lane => lane.affinity)).toEqual(['4-7', '8-11', '12-15', '16-19', '20-23'])
+    expect(resolveEmbeddingLaneDescriptors({ lanes: 'auto', cores: 24, cpuReserve: 4, cpuAffinity: false, mainGpu: false, npuAvailable: false })
+      .filter(lane => lane.kind === 'cpu').every(lane => lane.affinity === undefined)).toBe(true)
   })
 })
 
@@ -187,5 +241,57 @@ describe('MultiLaneEmbedder', () => {
     for (const pid of children) expect(isAlive(pid)).toBe(false)
     expect(pool.status().lanes).toEqual([])
     await expect(pool.embed(['text-3'])).rejects.toThrow('disposed')
+  }, 15_000)
+
+  it('runs the main GPU lane in its own worker with the opt-in env', async () => {
+    const { pool, log, pids } = await poolFor('main')
+    const [vector] = await pool.embed(['text-9'])
+    expect(vector?.[0]).toBe(10)
+
+    const status = pool.status()
+    expect(status.lanes.map(lane => lane.device)).toEqual(['GPU.1'])
+    expect(status.lanes[0]?.qualified).toBe(true)
+    expect(status.mainGpuAllowed).toBe(true)
+    const mainBatches = batches(log).filter(batch => batch.device === 'main')
+    expect(mainBatches.length).toBeGreaterThan(0)
+    expect(mainBatches.every(batch => batch.allowMainGpu === '1')).toBe(true)
+    expect(readFileSync(pids, 'utf8').split('\n').filter(Boolean)).toHaveLength(1)
+  }, 10_000)
+
+  it('does not spawn the main GPU lane when localEmbeddingMainGpu is false', async () => {
+    const direct = await poolFor('main', { mainGpu: false })
+    await expect(direct.pool.embed(['text-1'])).rejects.toThrow('not configured with any lanes')
+    expect(direct.pool.status().lanes).toEqual([])
+
+    const auto = await poolFor('auto', { mainGpu: false, npuAvailable: false, cores: 8, cpuReserve: 4 })
+    await auto.pool.embed(['text-1'])
+    expect(auto.pool.status().lanes.map(lane => lane.device)).toEqual(['GPU.0', 'CPU'])
+  }, 10_000)
+
+  it('sizes CPU lanes to cores minus the reserve and passes thread env', async () => {
+    const { pool, log } = await poolFor('cpu', { cores: 24, cpuReserve: 4, cpuThreads: 4 })
+    await pool.embed(Array.from({ length: 20 }, (_, index) => `text-${index}`))
+    const cpus = pool.status().lanes.filter(lane => lane.device === 'CPU')
+    expect(cpus).toHaveLength(5)
+    expect(cpus.every(lane => lane.threads === 4)).toBe(true)
+    const cpuBatches = recordedTexts(log).filter(batch => batch.device === 'cpu')
+    expect(cpuBatches.length).toBeGreaterThan(0)
+    expect(cpuBatches.every(batch => batch.threads === '4' && batch.ompThreads === '4')).toBe(true)
+  }, 15_000)
+
+  it('parks the main lane while paused and resumes it', async () => {
+    const { pool } = await poolFor('main,cpu:1', { cores: 8, cpuReserve: 4, cpuThreads: 4 })
+    pool.pauseMainGpu()
+    await pool.embed(['text-1'])
+    let status = pool.status()
+    expect(status.mainGpuAllowed).toBe(false)
+    expect(status.lanes.find(lane => lane.device === 'GPU.1')?.completed).toBe(0)
+    expect(status.lanes.find(lane => lane.device === 'CPU')?.completed).toBe(1)
+
+    pool.resumeMainGpu()
+    status = pool.status()
+    expect(status.mainGpuAllowed).toBe(true)
+    await pool.embed(Array.from({ length: 16 }, (_, index) => `text-${index}`))
+    expect(pool.status().lanes.find(lane => lane.device === 'GPU.1')?.completed).toBeGreaterThan(0)
   }, 15_000)
 })

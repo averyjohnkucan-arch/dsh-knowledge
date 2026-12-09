@@ -67,7 +67,10 @@ describe('resolveConfig', () => {
       rerankCandidates: undefined,
       localEmbeddingDevice: 'auto',
       localEmbeddingLanes: 'auto',
-      localEmbeddingCpuInstances: 2,
+      localEmbeddingCpuInstances: undefined,
+      localEmbeddingCpuThreads: 4,
+      localEmbeddingCpuReserve: 4,
+      localEmbeddingMainGpu: true,
       ovModelDir: '',
       ovPython: '',
       collapseWorking: false,
@@ -133,20 +136,40 @@ describe('resolveConfig', () => {
     expect(baseConfigSchema.parse({ mineruPythonIndexUrl: 'https://mirror.example/simple' })).toEqual({})
   })
 
-  it('clamps the embedding CPU lane count and persists the lane topology', () => {
+  it('clamps the embedding CPU sizing and persists the lane topology', () => {
     expect(resolveConfig(base, {}).localEmbeddingLanes).toBe('auto')
     expect(resolveConfig(base, { localEmbeddingLanes: 'cpu:3' }).localEmbeddingLanes).toBe('cpu:3')
+    // Unset means "derive instances from cores minus the reserve".
+    expect(resolveConfig(base, {}).localEmbeddingCpuInstances).toBeUndefined()
     expect(resolveConfig(base, { localEmbeddingCpuInstances: 0 }).localEmbeddingCpuInstances).toBe(1)
     expect(resolveConfig(base, { localEmbeddingCpuInstances: 99 }).localEmbeddingCpuInstances).toBe(8)
-    expect(resolveConfigFor(base, {}, { localEmbeddingLanes: 'npu', localEmbeddingCpuInstances: 3 })).toMatchObject({
+    expect(resolveConfig(base, { localEmbeddingCpuThreads: 1 }).localEmbeddingCpuThreads).toBe(2)
+    expect(resolveConfig(base, { localEmbeddingCpuThreads: 99 }).localEmbeddingCpuThreads).toBe(64)
+    expect(resolveConfig(base, { localEmbeddingCpuReserve: -1 }).localEmbeddingCpuReserve).toBe(0)
+    expect(resolveConfig(base, { localEmbeddingCpuReserve: 99 }).localEmbeddingCpuReserve).toBe(64)
+    expect(resolveConfig(base, { localEmbeddingMainGpu: false }).localEmbeddingMainGpu).toBe(false)
+    expect(resolveConfigFor(base, {}, {
       localEmbeddingLanes: 'npu',
       localEmbeddingCpuInstances: 3,
+      localEmbeddingCpuThreads: 6,
+      localEmbeddingCpuReserve: 2,
+      localEmbeddingMainGpu: false,
+    })).toMatchObject({
+      localEmbeddingLanes: 'npu',
+      localEmbeddingCpuInstances: 3,
+      localEmbeddingCpuThreads: 6,
+      localEmbeddingCpuReserve: 2,
+      localEmbeddingMainGpu: false,
     })
     // The runtime override must survive the durable boundary, or the panel
     // silently snaps back to the default lane topology.
-    expect(configOverridesSchema.parse({ localEmbeddingLanes: 'cpu:2' })).toEqual({ localEmbeddingLanes: 'cpu:2' })
+    expect(configOverridesSchema.parse({ localEmbeddingLanes: 'main,cpu:2' })).toEqual({ localEmbeddingLanes: 'main,cpu:2' })
     expect(baseConfigSchema.parse({ localEmbeddingCpuInstances: 4 })).toEqual({ localEmbeddingCpuInstances: 4 })
+    expect(configOverridesSchema.parse({ localEmbeddingCpuThreads: 4, localEmbeddingCpuReserve: 0, localEmbeddingMainGpu: false }))
+      .toEqual({ localEmbeddingCpuThreads: 4, localEmbeddingCpuReserve: 0, localEmbeddingMainGpu: false })
     expect(() => configOverridesSchema.parse({ localEmbeddingCpuInstances: 9 })).toThrow()
+    expect(() => configOverridesSchema.parse({ localEmbeddingCpuThreads: 1 })).toThrow()
+    expect(() => configOverridesSchema.parse({ localEmbeddingCpuReserve: 65 })).toThrow()
   })
 
   it('clamps out-of-range values', () => {
