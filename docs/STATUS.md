@@ -1,4 +1,4 @@
-# Status — 2026-12-09 (0.9.13 pre-release)
+# Status — 2026-12-09 (0.9.14 pre-release)
 
 ## Shipped and verified
 
@@ -17,13 +17,17 @@
   progress, cancel/remove and legacy protection. OCR pauses when free discrete
   GPU memory is below the reserve (`DSH_KNOWLEDGE_OCR_MIN_FREE_MIB` overrides).
   Scanned raster PDFs produce searchable text and a vectorized chunk.
-- **Embeddings**: multi-lane OpenVINO pool; `auto` runs one Intel iGPU worker,
-  one NPU worker, and two CPU workers from a single queue. Single-text queries
-  prefer the NPU; bulk indexing lets every lane compete. A failed lane is
-  disabled and its in-flight texts are requeued once. The discrete GPU is never
-  a lane. Status, per-lane counters, and throughput are exposed at
-  `GET /knowledge/embeddings/status`. Measured during a rebuild: 1,065
-  chunks/min across four lanes versus 786 chunks/min on the int8 iGPU alone.
+- **Embeddings**: multi-lane OpenVINO pool; `auto` runs iGPU (`GPU.0`), NPU,
+  discrete `GPU.1` (opt out with `localEmbeddingMainGpu: false`), and CPU
+  workers from a single queue. CPU lanes size themselves to
+  `cores - localEmbeddingCpuReserve`, use four threads each, and get disjoint
+  `taskset` ranges. Single-text queries prefer the NPU; bulk indexing lets
+  every lane compete. A failed lane is disabled and its in-flight texts are
+  requeued once. `POST /knowledge/embeddings/main-gpu` pauses the discrete
+  lane for interactive GPU work. Status, per-lane counters, and throughput are
+  exposed at `GET /knowledge/embeddings/status`. Measured during a rebuild:
+  1,166 chunks/min across seven lanes versus 1,065 with four lanes and 786 on
+  the int8 iGPU alone.
 - **Citations**: per-fact chunk link with sidebar Source scroll and persistent
   amber highlight, blue original link, Markdown document rendering, hover line
   badges. 250/250 API validation turns carried knowledge-document links.
@@ -42,7 +46,7 @@
 - **Install**: fresh profile installs without interactive build approval using
   only the documented `allowBuilds` entries; packaged install → boot → base →
   import → search verified. Uninstall round-trip passes.
-- **Tests**: 868 pass, 7 skipped. The panel interaction suite and one
+- **Tests**: 884 pass, 7 skipped. The panel interaction suite and one
   platform-specific case are skipped when their harnesses are unavailable.
 
 ## Open work

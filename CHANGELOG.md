@@ -1,3 +1,17 @@
+## 0.9.14
+
+- The embedding pool adds the discrete NVIDIA GPU as its own lane (`GPU.1`,
+  opt out with `localEmbeddingMainGpu: false`). One process per lane; compiling
+  `GPU.1` and `GPU.0` together degrades both.
+- CPU lanes now size themselves to `cores - localEmbeddingCpuReserve` (default
+  4), use `localEmbeddingCpuThreads` (default 4) each, and get disjoint
+  `taskset` ranges. `localEmbeddingCpuInstances` still overrides the count.
+- Added `POST /knowledge/embeddings/main-gpu` and service helpers to pause the
+  discrete-GPU lane before interactive work.
+- Measured during a rebuild on a 24-core host: 1,166 chunks/min across seven
+  lanes versus 1,065 with four lanes and 786 on one int8 iGPU worker.
+- Tests: 884 passing, 7 skipped.
+
 # Changelog
 
 ## 0.9.13

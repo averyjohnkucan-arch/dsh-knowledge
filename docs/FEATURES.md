@@ -2019,7 +2019,10 @@ parentheses when different. "Base" means the field exists in
 | `embeddingBatchSize` | integer 1 to 512 | `32` | Yes | Yes | Remote batch size. Local is capped at 8. |
 | `localEmbeddingDevice` | `auto`, `npu`, `igpu`, `cpu` | `auto` | Yes | Yes | Selects local OpenVINO routing. `auto` runs the multi-lane pool (iGPU + NPU + CPU workers); an explicit value restricts the pool or uses the single-device worker. Routing is fixed at startup; a per-base value is stored but does not change it. |
 | `localEmbeddingLanes` | string | `auto` | Yes | Yes | Multi-lane layout for `auto`: comma-separated `igpu,npu,cpu`, with `cpu:N` overriding the CPU worker count. Empty disables the pool. |
-| `localEmbeddingCpuInstances` | integer 1 to 8 | `2` | Yes | Yes | CPU OpenVINO worker processes used by the pool. Each holds its own model copy. |
+| `localEmbeddingCpuInstances` | integer 1 to 16 | auto | Yes | Yes | CPU OpenVINO worker processes used by the pool. Unset derives the count from cores minus the reserve. |
+| `localEmbeddingCpuThreads` | integer 2 to 64 | `4` | Yes | Yes | Inference threads per CPU worker. Total CPU threads never exceed cores minus the reserve. |
+| `localEmbeddingCpuReserve` | integer 0 to 64 | `4` | Yes | Yes | Cores the CPU lanes leave free for the system and interactive work. |
+| `localEmbeddingMainGpu` | boolean | `true` | Yes | Yes | Adds the discrete `GPU.1` worker as another lane. `auto` only; explicit `igpu`/`npu`/`cpu` modes never select it. |
 | `ovModelDir` | string | `''` | Yes | Yes | Directory containing `openvino_model.xml` for the OpenVINO workers. Used by the global startup decision. |
 | `ovPython` | string | `''` | Yes | Yes | Python for the OpenVINO workers; empty discovers the managed venv. Used by the global startup decision. |
 
@@ -2178,7 +2181,12 @@ worker processes:
 - one Intel iGPU worker (`GPU.0`) with batch size 8;
 - one NPU worker with batch size 1, because the NPU plugin only accepts static
   1x512 shapes;
-- `localEmbeddingCpuInstances` CPU workers (default 2) with batch size 8.
+- one NVIDIA discrete-GPU worker (`GPU.1`, batch 8) when `localEmbeddingMainGpu`
+  is true; the worker accepts `GPU.1` only with `DSH_KNOWLEDGE_ALLOW_MAIN_GPU=1`;
+- CPU workers with batch 8. Each worker uses `localEmbeddingCpuThreads` threads
+  (default 4) and gets a disjoint `taskset` core range. The count is
+  `floor((cores - localEmbeddingCpuReserve) / threads)`, capped at 16, so the
+  reserve cores (default 4) stay free. `localEmbeddingCpuInstances` overrides it.
 
 Idle lanes pull the next batch from the shared queue, so the fastest device
 completes the most work and slower lanes only add capacity. Results resolve in
@@ -2203,15 +2211,21 @@ section 11.1.
 
 The model directory must be an OpenVINO IR export (`openvino_model.xml` plus
 tokenizer and config files). The plugin does not convert ONNX to IR; that is an
-operator step. `GPU.1`/NVIDIA is never a lane; embeddings therefore never use
-the discrete GPU. Changing the layout or model path does not rebuild the pool;
-restart the service.
+operator step. The `GPU.1` worker is a separate process; compiling `GPU.1` and
+`GPU.0` in one process degrades both. Pause the discrete-GPU lane before
+interactive GPU work with `POST /knowledge/embeddings/main-gpu` body
+`{"allowed": false}` (service helpers `pauseMainGpu`/`resumeMainGpu`); paused
+lanes pull no new work and finish their current batch. Changing the layout or
+model path does not rebuild the pool; restart the service.
 
-Measured on the development machine with the int8 Qwen3 IR: four lanes (iGPU,
-NPU, two CPU workers) produced 1,065 chunks/min during a rebuild, versus 786
-chunks/min with the single int8 iGPU worker, about 35% higher. Each CPU worker
-used roughly 250-300% of one core; the iGPU worker stayed near 30%. The NPU
-handled single-text queries and overflow batches.
+Measured on the development machine (24 cores) with the int8 Qwen3 IR: seven
+lanes (iGPU, NPU, discrete GPU.1, and five CPU workers at four threads each)
+produced 1,166 chunks/min during a rebuild, versus 1,065 chunks/min with four
+lanes and 786 chunks/min with the single int8 iGPU worker. CPU workers are
+pinned to disjoint core ranges and leave four cores free. Isolated batch-8
+timings were 0.346 s on `GPU.0` and 0.327 s on `GPU.1`; the pool is limited by
+whole-pipeline contention, not any single device. The NPU handles single-text
+queries and overflow batches.
 
 ### 11.3 OCR and the discrete GPU
 
