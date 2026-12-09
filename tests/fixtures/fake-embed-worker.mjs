@@ -56,7 +56,12 @@ process.stdin.on('data', chunk => {
       // Exercise the per-lane request timeout without answering.
       continue
     }
-    const vectors = texts.map(vectorFor)
+    const vectors = texts.map(text => {
+      const vector = vectorFor(text)
+      // Deterministic divergence hook for calibration tests: rotate the two
+      // components so the lane stays valid but points to another vector space.
+      return process.env.FAKE_EMBED_DIVERGE_DEVICE === device ? [vector[1], vector[0]] : vector
+    })
     reply({
       id: request.id,
       vectors,

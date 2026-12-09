@@ -528,6 +528,7 @@ export class KnowledgeService extends Service {
           cpuThreads: config.localEmbeddingCpuThreads ?? 4,
           cpuReserve: config.localEmbeddingCpuReserve ?? 4,
           mainGpu: config.localEmbeddingMainGpu !== false,
+          mainGpuMinFreeMiB: config.localEmbeddingMainGpuMinFreeMiB ?? 2048,
           device: 'auto',
           logger: this.ctx.logger,
         })

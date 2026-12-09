@@ -21,6 +21,9 @@ async function poolFor(lanes: string, options: {
   cpuReserve?: number
   cpuAffinity?: boolean
   mainGpu?: boolean
+  mainGpuMinFreeMiB?: number
+  freeMainGpuMemory?: () => Promise<number>
+  warnings?: string[]
   npuAvailable?: boolean
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'dsh-multilane-'))
@@ -40,9 +43,16 @@ async function poolFor(lanes: string, options: {
     // count; production defaults to affinity on.
     cpuAffinity: options.cpuAffinity ?? false,
     mainGpu: options.mainGpu,
+    // Tests must never call the host's nvidia-smi; admission-specific tests
+    // opt in with a fake query.
+    mainGpuMinFreeMiB: options.mainGpuMinFreeMiB ?? 0,
+    freeMainGpuMemory: options.freeMainGpuMemory,
     npuAvailable: options.npuAvailable,
     timeoutMs: options.timeoutMs ?? 5_000,
-    logger: { warn: () => {} },
+    logger: {
+      warn: message => { options.warnings?.push(message) },
+      info: () => {},
+    },
     env: { ...process.env, ...options.env, FAKE_EMBED_LOG: log, FAKE_EMBED_PID_FILE: pids },
   })
   pools.push(pool)
@@ -294,4 +304,112 @@ describe('MultiLaneEmbedder', () => {
     await pool.embed(Array.from({ length: 16 }, (_, index) => `text-${index}`))
     expect(pool.status().lanes.find(lane => lane.device === 'GPU.1')?.completed).toBeGreaterThan(0)
   }, 15_000)
+
+  it('calibrates a matching accelerator lane against the CPU reference', async () => {
+    const { pool } = await poolFor('igpu,cpu:1')
+    await pool.embed(['text-1'])
+    const status = pool.status()
+    const igpu = status.lanes.find(lane => lane.device === 'GPU.0')
+    expect(igpu?.enabled).toBe(true)
+    expect(igpu?.calibrated).toBe(true)
+    expect(igpu?.cosine ?? 0).toBeGreaterThan(0.99)
+    expect(igpu?.texts).toBe(1)
+    expect(igpu?.textsPerSecond ?? 0).toBeGreaterThan(0)
+    const cpu = status.lanes.find(lane => lane.device === 'CPU')
+    expect(cpu?.calibrated).toBe(true)
+    expect(cpu?.cosine).toBeUndefined()
+  })
+
+  it('disables an accelerator lane whose calibration vectors diverge', async () => {
+    const warnings: string[] = []
+    const { pool } = await poolFor('igpu,cpu:1', { env: { FAKE_EMBED_DIVERGE_DEVICE: 'igpu' }, warnings })
+    const [vector] = await pool.embed(['text-7'])
+    expect(vector?.[0]).toBe(8)
+
+    const status = pool.status()
+    const igpu = status.lanes.find(lane => lane.device === 'GPU.0')
+    expect(igpu?.enabled).toBe(false)
+    expect(igpu?.qualified).toBe(false)
+    expect(igpu?.calibrated).toBe(false)
+    expect(igpu?.cosine ?? 1).toBeLessThan(0.99)
+    expect(igpu?.lastError).toContain('calibration cosine')
+    const cpu = status.lanes.find(lane => lane.device === 'CPU')
+    expect(cpu?.enabled).toBe(true)
+    expect(cpu?.completed).toBe(1)
+    expect(warnings.some(message => message.includes('GPU.0') && message.includes('cosine'))).toBe(true)
+  })
+
+  it('skips calibration when there is no CPU reference lane', async () => {
+    const { pool } = await poolFor('igpu')
+    await pool.embed(['text-2'])
+    const igpu = pool.status().lanes.find(lane => lane.device === 'GPU.0')
+    expect(igpu?.enabled).toBe(true)
+    expect(igpu?.calibrated).toBe(false)
+    expect(igpu?.cosine).toBeUndefined()
+  })
+
+  it('blocks the main lane below the free-memory reserve and caches the probe', async () => {
+    let calls = 0
+    const warnings: string[] = []
+    const { pool } = await poolFor('main,cpu:1', {
+      mainGpuMinFreeMiB: 2048,
+      freeMainGpuMemory: async () => { calls += 1; return 1024 },
+      warnings,
+    })
+    await pool.embed(['text-1'])
+    await pool.embed(['text-2'])
+
+    const main = pool.status().lanes.find(lane => lane.device === 'GPU.1')
+    expect(main?.enabled).toBe(true)
+    expect(main?.completed).toBe(0)
+    expect(main?.freeMiB).toBe(1024)
+    expect(main?.blockedReason).toContain('1024')
+    expect(main?.blockedReason).toContain('2048')
+    expect(calls).toBe(1)
+    expect(warnings.filter(message => message.includes('GPU.1')).length).toBe(1)
+  })
+
+  it('admits the main lane above the free-memory reserve', async () => {
+    let calls = 0
+    const { pool } = await poolFor('main', {
+      mainGpuMinFreeMiB: 2048,
+      freeMainGpuMemory: async () => { calls += 1; return 4096 },
+    })
+    const [vector] = await pool.embed(['text-4'])
+    expect(vector?.[0]).toBe(5)
+    const main = pool.status().lanes.find(lane => lane.device === 'GPU.1')
+    expect(main?.completed).toBe(1)
+    expect(main?.freeMiB).toBe(4096)
+    expect(main?.blockedReason).toBeUndefined()
+    expect(calls).toBe(1)
+  })
+
+  it('blocks rather than throws when the free-memory probe fails', async () => {
+    const warnings: string[] = []
+    const { pool } = await poolFor('main,cpu:1', {
+      mainGpuMinFreeMiB: 2048,
+      freeMainGpuMemory: async () => { throw new Error('nvidia-smi missing') },
+      warnings,
+    })
+    const [vector] = await pool.embed(['text-3'])
+    expect(vector?.[0]).toBe(4)
+    const main = pool.status().lanes.find(lane => lane.device === 'GPU.1')
+    expect(main?.blockedReason).toContain('nvidia-smi missing')
+    expect(main?.freeMiB).toBeUndefined()
+    expect(warnings.some(message => message.includes('GPU.1'))).toBe(true)
+  })
+
+  it('skips the memory probe when the reserve is zero', async () => {
+    let calls = 0
+    const { pool } = await poolFor('main', {
+      mainGpuMinFreeMiB: 0,
+      freeMainGpuMemory: async () => { calls += 1; return 0 },
+    })
+    const [vector] = await pool.embed(['text-6'])
+    expect(vector?.[0]).toBe(7)
+    expect(calls).toBe(0)
+    const main = pool.status().lanes.find(lane => lane.device === 'GPU.1')
+    expect(main?.freeMiB).toBeUndefined()
+    expect(main?.blockedReason).toBeUndefined()
+  })
 })

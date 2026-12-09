@@ -49,6 +49,7 @@ export const baseConfigSchema = z.object({
   localEmbeddingCpuThreads: z.number().int().gte(2).lte(64).optional(),
   localEmbeddingCpuReserve: z.number().int().gte(0).lte(64).optional(),
   localEmbeddingMainGpu: z.boolean().optional(),
+  localEmbeddingMainGpuMinFreeMiB: z.number().int().gte(0).lte(65_536).optional(),
   ovModelDir: z.string().optional(),
   ovPython: z.string().optional(),
   localRerankTimeoutMs: z.number().int().gte(10_000).lte(300_000).optional(),
@@ -205,6 +206,7 @@ export const configOverridesSchema = z.object({
   localEmbeddingCpuThreads: z.number().int().gte(2).lte(64).optional(),
   localEmbeddingCpuReserve: z.number().int().gte(0).lte(64).optional(),
   localEmbeddingMainGpu: z.boolean().optional(),
+  localEmbeddingMainGpuMinFreeMiB: z.number().int().gte(0).lte(65_536).optional(),
   ovModelDir: z.string().optional(),
   ovPython: z.string().optional(),
   localRerankTimeoutMs: z.number().int().gte(10_000).lte(300_000).optional(),
@@ -282,6 +284,8 @@ export interface ConfigOverrides {
   localEmbeddingCpuReserve?: number
   /** Include the discrete GPU (GPU.1) embedding lane. */
   localEmbeddingMainGpu?: boolean
+  /** Minimum free GPU.1 memory in MiB before pulling work (0 disables). */
+  localEmbeddingMainGpuMinFreeMiB?: number
   ovModelDir?: string
   ovPython?: string
   localRerankTimeoutMs?: number

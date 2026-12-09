@@ -164,6 +164,8 @@ export interface BaseConfig {
   readonly localEmbeddingCpuReserve?: number
   /** Include the discrete NVIDIA GPU (GPU.1) embedding lane (default true). */
   readonly localEmbeddingMainGpu?: boolean
+  /** Minimum free GPU.1 memory in MiB before the main lane pulls work (0 disables). */
+  readonly localEmbeddingMainGpuMinFreeMiB?: number
   readonly ovModelDir?: string
   readonly ovPython?: string
   readonly localRerankTimeoutMs?: number
@@ -484,6 +486,8 @@ export interface KnowledgeConfig {
   readonly localEmbeddingCpuReserve?: number
   /** Include the discrete NVIDIA GPU (GPU.1) embedding lane (default true). */
   readonly localEmbeddingMainGpu?: boolean
+  /** Minimum free GPU.1 memory in MiB before the main lane pulls work (0 disables). */
+  readonly localEmbeddingMainGpuMinFreeMiB?: number
   readonly ovModelDir?: string
   readonly ovPython?: string
   readonly localRerankTimeoutMs: number

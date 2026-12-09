@@ -34,6 +34,8 @@ export interface Config {
   localEmbeddingCpuReserve?: number
   /** Include the discrete NVIDIA GPU (GPU.1) embedding lane (default true). */
   localEmbeddingMainGpu?: boolean
+  /** Minimum free GPU.1 memory in MiB before the main lane pulls work (0 disables). */
+  localEmbeddingMainGpuMinFreeMiB?: number
   ovModelDir?: string
   ovPython?: string
   localRerankTimeoutMs: number
@@ -192,6 +194,7 @@ export const Config: Schema<Config> = Schema.object({
   localEmbeddingCpuThreads: Schema.number().default(4),
   localEmbeddingCpuReserve: Schema.number().default(4),
   localEmbeddingMainGpu: Schema.boolean().default(true),
+  localEmbeddingMainGpuMinFreeMiB: Schema.number().default(2048),
   ovModelDir: Schema.string().default(''),
   ovPython: Schema.string().default(''),
   localRerankTimeoutMs: Schema.number().default(60000),
@@ -284,6 +287,7 @@ export function resolveConfig(config: Config, overrides: ConfigOverrides): Knowl
     localEmbeddingCpuThreads: clampInt(overrides.localEmbeddingCpuThreads ?? config.localEmbeddingCpuThreads ?? 4, 2, 64, 4),
     localEmbeddingCpuReserve: clampInt(overrides.localEmbeddingCpuReserve ?? config.localEmbeddingCpuReserve ?? 4, 0, 64, 4),
     localEmbeddingMainGpu: overrides.localEmbeddingMainGpu ?? config.localEmbeddingMainGpu ?? true,
+    localEmbeddingMainGpuMinFreeMiB: clampInt(overrides.localEmbeddingMainGpuMinFreeMiB ?? config.localEmbeddingMainGpuMinFreeMiB ?? 2048, 0, 65_536, 2048),
     ovModelDir: overrides.ovModelDir ?? config.ovModelDir ?? '',
     ovPython: overrides.ovPython ?? config.ovPython ?? '',
     localRerankTimeoutMs: clampInt(overrides.localRerankTimeoutMs ?? config.localRerankTimeoutMs, 10_000, 300_000, 60_000),
@@ -368,6 +372,7 @@ export function resolveConfigFor(config: Config, overrides: ConfigOverrides, bas
     localEmbeddingCpuThreads: clampInt(baseConfig.localEmbeddingCpuThreads ?? resolved.localEmbeddingCpuThreads ?? 4, 2, 64, 4),
     localEmbeddingCpuReserve: clampInt(baseConfig.localEmbeddingCpuReserve ?? resolved.localEmbeddingCpuReserve ?? 4, 0, 64, 4),
     localEmbeddingMainGpu: baseConfig.localEmbeddingMainGpu ?? resolved.localEmbeddingMainGpu ?? true,
+    localEmbeddingMainGpuMinFreeMiB: clampInt(baseConfig.localEmbeddingMainGpuMinFreeMiB ?? resolved.localEmbeddingMainGpuMinFreeMiB ?? 2048, 0, 65_536, 2048),
     ovModelDir: baseConfig.ovModelDir ?? resolved.ovModelDir ?? '',
     ovPython: baseConfig.ovPython ?? resolved.ovPython ?? '',
     localRerankTimeoutMs: clampInt(baseConfig.localRerankTimeoutMs ?? resolved.localRerankTimeoutMs, 10_000, 300_000, 60_000),

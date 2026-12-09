@@ -108,6 +108,8 @@ export interface BaseConfig {
   localEmbeddingCpuReserve?: number
   /** Include the discrete GPU (GPU.1) embedding lane (default true). */
   localEmbeddingMainGpu?: boolean
+  /** Minimum free GPU.1 memory in MiB before the main lane pulls work (0 disables). */
+  localEmbeddingMainGpuMinFreeMiB?: number
   rerankModel?: string
   rerankBaseUrl?: string
   rerankApiKey?: string
@@ -346,6 +348,8 @@ export interface KnowledgeConfig {
   localEmbeddingCpuReserve?: number
   /** Include the discrete GPU (GPU.1) embedding lane (default true). */
   localEmbeddingMainGpu?: boolean
+  /** Minimum free GPU.1 memory in MiB before the main lane pulls work (0 disables). */
+  localEmbeddingMainGpuMinFreeMiB?: number
   rerankModel: string
   rerankBaseUrl: string
   rerankApiKey: string

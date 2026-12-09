@@ -71,6 +71,7 @@ describe('resolveConfig', () => {
       localEmbeddingCpuThreads: 4,
       localEmbeddingCpuReserve: 4,
       localEmbeddingMainGpu: true,
+      localEmbeddingMainGpuMinFreeMiB: 2048,
       ovModelDir: '',
       ovPython: '',
       collapseWorking: false,
@@ -148,18 +149,24 @@ describe('resolveConfig', () => {
     expect(resolveConfig(base, { localEmbeddingCpuReserve: -1 }).localEmbeddingCpuReserve).toBe(0)
     expect(resolveConfig(base, { localEmbeddingCpuReserve: 99 }).localEmbeddingCpuReserve).toBe(64)
     expect(resolveConfig(base, { localEmbeddingMainGpu: false }).localEmbeddingMainGpu).toBe(false)
+    expect(resolveConfig(base, {}).localEmbeddingMainGpuMinFreeMiB).toBe(2048)
+    expect(resolveConfig(base, { localEmbeddingMainGpuMinFreeMiB: -1 }).localEmbeddingMainGpuMinFreeMiB).toBe(0)
+    expect(resolveConfig(base, { localEmbeddingMainGpuMinFreeMiB: 999_999 }).localEmbeddingMainGpuMinFreeMiB).toBe(65_536)
+    expect(resolveConfig(base, { localEmbeddingMainGpuMinFreeMiB: 0 }).localEmbeddingMainGpuMinFreeMiB).toBe(0)
     expect(resolveConfigFor(base, {}, {
       localEmbeddingLanes: 'npu',
       localEmbeddingCpuInstances: 3,
       localEmbeddingCpuThreads: 6,
       localEmbeddingCpuReserve: 2,
       localEmbeddingMainGpu: false,
+      localEmbeddingMainGpuMinFreeMiB: 4096,
     })).toMatchObject({
       localEmbeddingLanes: 'npu',
       localEmbeddingCpuInstances: 3,
       localEmbeddingCpuThreads: 6,
       localEmbeddingCpuReserve: 2,
       localEmbeddingMainGpu: false,
+      localEmbeddingMainGpuMinFreeMiB: 4096,
     })
     // The runtime override must survive the durable boundary, or the panel
     // silently snaps back to the default lane topology.
@@ -167,6 +174,8 @@ describe('resolveConfig', () => {
     expect(baseConfigSchema.parse({ localEmbeddingCpuInstances: 4 })).toEqual({ localEmbeddingCpuInstances: 4 })
     expect(configOverridesSchema.parse({ localEmbeddingCpuThreads: 4, localEmbeddingCpuReserve: 0, localEmbeddingMainGpu: false }))
       .toEqual({ localEmbeddingCpuThreads: 4, localEmbeddingCpuReserve: 0, localEmbeddingMainGpu: false })
+    expect(configOverridesSchema.parse({ localEmbeddingMainGpuMinFreeMiB: 4096 })).toEqual({ localEmbeddingMainGpuMinFreeMiB: 4096 })
+    expect(() => configOverridesSchema.parse({ localEmbeddingMainGpuMinFreeMiB: 65_537 })).toThrow()
     expect(() => configOverridesSchema.parse({ localEmbeddingCpuInstances: 9 })).toThrow()
     expect(() => configOverridesSchema.parse({ localEmbeddingCpuThreads: 1 })).toThrow()
     expect(() => configOverridesSchema.parse({ localEmbeddingCpuReserve: 65 })).toThrow()

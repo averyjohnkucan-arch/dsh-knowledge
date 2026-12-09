@@ -14,8 +14,13 @@
  * oversubscribing interactive work.
  *
  * The discrete GPU lane is separately spawned (OpenVINO compiles GPU.0 and
- * GPU.1 far faster in isolation than together) and can be parked temporarily
- * with `setMainGpuAllowed(false)` so interactive models/OCR keep the dGPU.
+ * GPU.1 far faster in isolation than together), is admitted only while enough
+ * device memory is free, and can also be parked temporarily with
+ * `setMainGpuAllowed(false)` so interactive models/OCR keep the dGPU.
+ *
+ * After qualification every accelerator lane is calibrated against a CPU
+ * reference vector from a fixed passage; a lane whose cosine similarity is
+ * below 0.99 is shut down rather than mixing incompatible vector spaces.
  *
  * The pool is lazy: construction never spawns a process, so an unavailable
  * NPU, dGPU or CPU can never break plugin startup. The first embed() warms
@@ -25,8 +30,10 @@
  * @module dsh-knowledge/knowledge/multilane-embed
  */
 
+import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { availableParallelism } from 'node:os'
+import { promisify } from 'node:util'
 import { IgpuEmbedder } from './igpu-embed.js'
 
 export type EmbeddingLaneKind = 'igpu' | 'npu' | 'cpu' | 'main'
@@ -64,6 +71,10 @@ export interface MultiLaneEmbedderOptions {
   readonly cpuAffinity?: boolean
   /** Include the discrete GPU (GPU.1) lane in `auto` (default true). */
   readonly mainGpu?: boolean
+  /** Minimum free GPU.1 memory in MiB before pulling work; 0 disables. */
+  readonly mainGpuMinFreeMiB?: number
+  /** Test hook: query free GPU.1 memory in MiB (defaults to nvidia-smi). */
+  readonly freeMainGpuMemory?: () => Promise<number>
   /** Keep `localEmbeddingDevice` as a single-device override. */
   readonly device?: 'auto' | 'npu' | 'igpu' | 'cpu'
   /** Per-request budget; a timeout marks the lane dead like any other error. */
@@ -80,10 +91,22 @@ export interface MultiLaneLaneStatus {
   readonly device: string
   readonly enabled: boolean
   readonly qualified: boolean
+  /** CPU lanes are the calibration reference and are always calibrated. */
+  readonly calibrated: boolean
+  /** Cosine similarity to the CPU reference, for calibrated accelerator lanes. */
+  readonly cosine?: number
   readonly pending: number
   readonly completed: number
+  /** Texts completed by this lane (same value as completed). */
+  readonly texts: number
+  /** Lane-local texts/second over the same short window as the pool metric. */
+  readonly textsPerSecond: number
   /** CPU lanes only: OpenVINO threads this worker was compiled with. */
   readonly threads?: number
+  /** Admission/pause reason for the main GPU lane. */
+  readonly blockedReason?: string
+  /** Last known free GPU.1 memory in MiB. */
+  readonly freeMiB?: number
   readonly lastError?: string
 }
 
@@ -97,7 +120,7 @@ export interface MultiLaneStatus {
   readonly mainGpuAllowed: boolean
   /** Texts successfully embedded by the pool. */
   readonly texts: number
-  /** Exponentially weighted texts/second. */
+  /** Recent texts/second over the same short sliding window as the lanes. */
   readonly throughput: number
 }
 
@@ -112,8 +135,23 @@ export const CPU_RESERVE_DEFAULT = 4
 export const CPU_RESERVE_MAX = 64
 export const MULTILANE_TIMEOUT_MS = 300_000
 export const MAIN_GPU_ENV = 'DSH_KNOWLEDGE_ALLOW_MAIN_GPU'
+export const CALIBRATION_MIN_COSINE = 0.99
+export const MAIN_GPU_MIN_FREE_DEFAULT = 2048
+export const MAIN_GPU_MIN_FREE_MAX = 65536
+export const MAIN_GPU_MEMORY_CACHE_MS = 5_000
+export const THROUGHPUT_WINDOW_MS = 5_000
 
 const WARMUP_TEXT = 'A short embedding warmup sentence.'
+const CALIBRATION_TEXT = [
+  'A telescope collects light from distant stars and records scientific observations.',
+  'An invoice is required before an expense reimbursement can be approved.',
+  'Ocean temperatures influence weather and climate patterns across the planet.',
+  'Retrieval systems combine lexical and dense signals to answer questions over private documents.',
+  'A careful paragraph contains enough context to exercise the embedding model properly.',
+  'The archive preserves every revision so that a later reader can verify a citation.',
+].join(' ')
+
+const execFileAsync = promisify(execFile)
 
 interface CallState {
   readonly total: number
@@ -136,11 +174,109 @@ interface Lane extends EmbeddingLaneDescriptor {
   readonly worker: IgpuEmbedder
   enabled: boolean
   qualified: boolean
+  calibrated: boolean
+  cosine?: number
   busy: boolean
   pending: number
   completed: number
+  readonly completionWindow: Array<{ at: number; count: number }>
+  blockedReason?: string
+  freeMiB?: number
   lastError?: string
   loop?: Promise<void>
+}
+
+interface MainGpuAdmissionResult {
+  readonly allowed: boolean
+  readonly freeMiB?: number
+  readonly blockedReason?: string
+}
+
+async function queryMainGpuFreeMiB(): Promise<number> {
+  const { stdout } = await execFileAsync(
+    'nvidia-smi',
+    ['--query-gpu=memory.free', '--format=csv,noheader,nounits'],
+    { timeout: 2_000, windowsHide: true },
+  )
+  const first = stdout.split(/\r?\n/).map(line => line.trim()).find(line => line !== '')
+  if (first === undefined) throw new Error('nvidia-smi returned no GPU memory value')
+  const value = Number(first)
+  if (!Number.isFinite(value) || value < 0) throw new Error(`nvidia-smi returned an unparseable free-memory value "${first}"`)
+  return value
+}
+
+/** Cached free-memory admission for the discrete GPU lane. */
+class MainGpuAdmission {
+  private readonly minFreeMiB: number
+  private cachedAt = 0
+  private cached: MainGpuAdmissionResult | undefined
+
+  constructor(minFreeMiB: number, private readonly query: () => Promise<number>) {
+    const requested = Number.isFinite(minFreeMiB) ? Math.trunc(minFreeMiB) : MAIN_GPU_MIN_FREE_DEFAULT
+    this.minFreeMiB = Math.min(MAIN_GPU_MIN_FREE_MAX, Math.max(0, requested))
+  }
+
+  /** A still-fresh result, so a lane can decide synchronously without yielding. */
+  peek(now = Date.now()): MainGpuAdmissionResult | undefined {
+    if (this.minFreeMiB === 0) return { allowed: true }
+    return this.cached !== undefined && now - this.cachedAt < MAIN_GPU_MEMORY_CACHE_MS ? this.cached : undefined
+  }
+
+  async check(): Promise<MainGpuAdmissionResult> {
+    // 0 disables admission entirely; no nvidia-smi call is made.
+    if (this.minFreeMiB === 0) return { allowed: true }
+    const now = Date.now()
+    if (this.cached !== undefined && now - this.cachedAt < MAIN_GPU_MEMORY_CACHE_MS) return this.cached
+    let result: MainGpuAdmissionResult
+    try {
+      const freeMiB = await this.query()
+      if (!Number.isFinite(freeMiB) || freeMiB < 0) throw new Error(`invalid free-memory value ${String(freeMiB)}`)
+      result = freeMiB >= this.minFreeMiB
+        ? { allowed: true, freeMiB }
+        : {
+            allowed: false,
+            freeMiB,
+            blockedReason: `main GPU has ${Math.round(freeMiB)} MiB free, below the ${this.minFreeMiB} MiB reserve`,
+          }
+    } catch (error) {
+      // A missing/broken nvidia-smi must block, never throw into the scheduler.
+      result = { allowed: false, blockedReason: `main GPU free memory unavailable: ${errorMessage(error)}` }
+    }
+    this.cached = result
+    this.cachedAt = now
+    return result
+  }
+}
+
+function cosineSimilarity(left: readonly number[], right: readonly number[]): number {
+  if (left.length === 0 || left.length !== right.length) return Number.NaN
+  let dot = 0
+  let leftNorm = 0
+  let rightNorm = 0
+  for (let index = 0; index < left.length; index++) {
+    const a = left[index]
+    const b = right[index]
+    if (a === undefined || b === undefined || !Number.isFinite(a) || !Number.isFinite(b)) return Number.NaN
+    dot += a * b
+    leftNorm += a * a
+    rightNorm += b * b
+  }
+  if (leftNorm === 0 || rightNorm === 0) return Number.NaN
+  return dot / (Math.sqrt(leftNorm) * Math.sqrt(rightNorm))
+}
+
+function pushCompletion(window: Array<{ at: number; count: number }>, count: number, now = Date.now()): void {
+  if (count <= 0) return
+  window.push({ at: now, count })
+  while (window.length > 0 && now - window[0]!.at > THROUGHPUT_WINDOW_MS) window.shift()
+}
+
+function windowThroughput(window: readonly { at: number; count: number }[], now = Date.now()): number {
+  const recent = window.filter(entry => now - entry.at <= THROUGHPUT_WINDOW_MS)
+  const oldest = recent[0]
+  if (oldest === undefined) return 0
+  const seconds = Math.max(250, now - oldest.at) / 1000
+  return recent.reduce((sum, entry) => sum + entry.count, 0) / seconds
 }
 
 export interface EmbeddingCpuTopology {
@@ -326,6 +462,8 @@ export class MultiLaneEmbedder {
   private readonly waiters: Array<() => void> = []
   private readonly activeCalls = new Set<CallState>()
   private readonly timeoutMs: number
+  private readonly mainAdmission: MainGpuAdmission
+  private lastMainAdmissionAllowed: boolean | undefined
   private ready: Promise<void> | undefined
   private startupError: Error | undefined
   private liveFailure: Error | undefined
@@ -337,6 +475,10 @@ export class MultiLaneEmbedder {
 
   constructor(private readonly options: MultiLaneEmbedderOptions) {
     this.timeoutMs = options.timeoutMs ?? MULTILANE_TIMEOUT_MS
+    this.mainAdmission = new MainGpuAdmission(
+      options.mainGpuMinFreeMiB ?? MAIN_GPU_MIN_FREE_DEFAULT,
+      options.freeMainGpuMemory ?? queryMainGpuFreeMiB,
+    )
     const descriptors = resolveEmbeddingLaneDescriptors({
       lanes: options.lanes,
       cpuInstances: options.cpuInstances,
@@ -361,9 +503,11 @@ export class MultiLaneEmbedder {
       }),
       enabled: true,
       qualified: false,
+      calibrated: descriptor.kind === 'cpu',
       busy: false,
       pending: 0,
       completed: 0,
+      completionWindow: [],
     }))
   }
 
@@ -392,15 +536,25 @@ export class MultiLaneEmbedder {
       modelDir: this.options.modelDir,
       device: this.options.device ?? 'auto',
       lastDevice: this.lastDevice,
-      lanes: this.lanes.map(lane => ({
-        device: lane.device,
-        enabled: lane.enabled,
-        qualified: lane.qualified,
-        pending: lane.pending,
-        completed: lane.completed,
-        ...(lane.threads !== undefined ? { threads: lane.threads } : {}),
-        ...(lane.lastError !== undefined ? { lastError: lane.lastError } : {}),
-      })),
+      lanes: this.lanes.map(lane => {
+        const paused = lane.kind === 'main' && this.mainPaused
+        const blockedReason = paused ? 'main GPU paused for interactive work' : lane.blockedReason
+        return {
+          device: lane.device,
+          enabled: lane.enabled,
+          qualified: lane.qualified,
+          calibrated: lane.calibrated,
+          ...(lane.cosine !== undefined ? { cosine: lane.cosine } : {}),
+          pending: lane.pending,
+          completed: lane.completed,
+          texts: lane.completed,
+          textsPerSecond: windowThroughput(lane.completionWindow),
+          ...(lane.threads !== undefined ? { threads: lane.threads } : {}),
+          ...(blockedReason !== undefined ? { blockedReason } : {}),
+          ...(lane.freeMiB !== undefined ? { freeMiB: lane.freeMiB } : {}),
+          ...(lane.lastError !== undefined ? { lastError: lane.lastError } : {}),
+        }
+      }),
       mainGpuAllowed: !this.mainPaused,
       texts: this.totalTexts,
       throughput: this.currentThroughput(),
@@ -483,12 +637,23 @@ export class MultiLaneEmbedder {
     if (this.disposed) throw new Error('multi-lane embedder disposed')
     await Promise.all(this.lanes.map(lane => this.qualify(lane)))
     if (this.disposed) throw new Error('multi-lane embedder disposed')
+    // Calibration runs once per pool, after every lane is warm and before any
+    // lane starts pulling real work. Disabled lanes never serve.
+    await this.calibrate()
+    if (this.disposed) throw new Error('multi-lane embedder disposed')
     const live = this.lanes.filter(lane => lane.enabled && lane.qualified)
     if (live.length === 0) {
       const detail = this.lanes
         .map(lane => `${lane.device}: ${lane.lastError ?? 'unavailable'}`)
         .join('; ')
       throw new Error(`multi-lane embedding is unavailable (${detail})`)
+    }
+    // Fill the admission cache before the first batch so the main lane can
+    // compete for it instead of yielding to CPU/iGPU while nvidia-smi runs.
+    const mainLane = live.find(lane => lane.kind === 'main')
+    if (mainLane !== undefined && !this.mainPaused) {
+      this.applyMainAdmission(mainLane, await this.mainAdmission.check())
+      if (this.disposed) throw new Error('multi-lane embedder disposed')
     }
     for (const lane of live) {
       lane.loop = this.runLane(lane).catch(error => {
@@ -511,16 +676,103 @@ export class MultiLaneEmbedder {
       lane.lastError = undefined
       this.lastDevice = lane.worker.status().lastDevice ?? lane.device
     } catch (error) {
-      lane.enabled = false
-      lane.qualified = false
-      lane.lastError = errorMessage(error)
+      this.disableLane(lane, errorMessage(error))
       this.options.logger?.warn(`knowledge: embedding lane ${lane.device} disabled: ${lane.lastError}`)
-      void lane.worker.dispose().catch(() => {})
     }
+  }
+
+  /**
+   * Compare every accelerator lane with a CPU reference on one fixed passage.
+   * A lane that is not in the same vector space (cosine below 0.99) is shut
+   * down so it can never poison an import; the result is cached for the life
+   * of the pool. With no CPU lane there is no trusted reference, so this skips
+   * rather than guessing.
+   */
+  private async calibrate(): Promise<void> {
+    const cpus = this.lanes.filter(lane => lane.kind === 'cpu' && lane.enabled && lane.qualified)
+    if (cpus.length === 0) {
+      this.options.logger?.info?.('knowledge: no CPU embedding lane; skipping accelerator calibration')
+      return
+    }
+    let reference: number[] | undefined
+    let referenceLane: Lane | undefined
+    for (const lane of cpus) {
+      try {
+        const [vector] = await lane.worker.embed([CALIBRATION_TEXT])
+        if (!validVector(vector)) throw new Error('worker returned an invalid calibration vector')
+        reference = vector
+        referenceLane = lane
+        break
+      } catch (error) {
+        this.disableLane(lane, `calibration reference failed: ${errorMessage(error)}`)
+        this.options.logger?.warn(`knowledge: embedding CPU lane ${lane.device} disabled during calibration: ${errorMessage(error)}`)
+      }
+    }
+    if (reference === undefined || referenceLane === undefined) {
+      this.options.logger?.warn('knowledge: no usable CPU embedding lane; skipping accelerator calibration')
+      return
+    }
+    for (const lane of cpus) {
+      if (lane.enabled && lane.qualified) lane.calibrated = true
+    }
+    const passed: string[] = []
+    const accelerators = this.lanes.filter(lane => lane.kind !== 'cpu' && lane.enabled && lane.qualified)
+    for (const lane of accelerators) {
+      try {
+        const [vector] = await lane.worker.embed([CALIBRATION_TEXT])
+        if (!validVector(vector)) throw new Error('worker returned an invalid calibration vector')
+        const cosine = cosineSimilarity(reference, vector)
+        if (Number.isFinite(cosine)) lane.cosine = cosine
+        if (!Number.isFinite(cosine) || cosine < CALIBRATION_MIN_COSINE) {
+          const shown = Number.isFinite(cosine) ? cosine.toFixed(6) : 'invalid'
+          this.options.logger?.warn(`knowledge: embedding lane ${lane.device} disabled after calibration (cosine ${shown} < ${CALIBRATION_MIN_COSINE})`)
+          this.disableLane(lane, `calibration cosine ${shown} below ${CALIBRATION_MIN_COSINE}`)
+          continue
+        }
+        lane.calibrated = true
+        passed.push(`${lane.device} ${cosine.toFixed(6)}`)
+      } catch (error) {
+        this.disableLane(lane, `calibration failed: ${errorMessage(error)}`)
+        this.options.logger?.warn(`knowledge: embedding lane ${lane.device} disabled during calibration: ${errorMessage(error)}`)
+      }
+    }
+    if (passed.length > 0) {
+      this.options.logger?.info?.(`knowledge: accelerator calibration passed (${passed.join(', ')}; reference ${referenceLane.device})`)
+    }
+  }
+
+  /** Shut a lane down outside the scheduler (qualification/calibration). */
+  private disableLane(lane: Lane, reason: string): void {
+    lane.enabled = false
+    lane.qualified = false
+    lane.calibrated = false
+    lane.lastError = reason
+    void lane.worker.dispose().catch(() => {})
   }
 
   private async runLane(lane: Lane): Promise<void> {
     while (!this.disposed && lane.enabled) {
+      if (!this.hasPendingWork()) {
+        await this.waitForWork()
+        continue
+      }
+      if (lane.kind === 'main') {
+        if (this.mainPaused) {
+          await this.waitForWork()
+          continue
+        }
+        // A fresh cached decision is applied synchronously so the dGPU can
+        // claim a batch in the same wake-up as the other lanes; only a cold
+        // cache pays the nvidia-smi await and may lose the first batch.
+        let admission = this.mainAdmission.peek()
+        if (admission === undefined) admission = await this.mainAdmission.check()
+        this.applyMainAdmission(lane, admission)
+        if (!admission.allowed) {
+          // Re-check after the cache turns over; a new job also wakes us.
+          await this.waitForWork(1_000)
+          continue
+        }
+      }
       const batch = this.takeBatch(lane)
       if (batch.length === 0) {
         await this.waitForWork()
@@ -573,9 +825,40 @@ export class MultiLaneEmbedder {
     return queue.some(job => !job.call.settled)
   }
 
-  private async waitForWork(): Promise<void> {
+  private hasPendingWork(): boolean {
+    return this.hasPending(this.queryQueue) || this.hasPending(this.bulkQueue)
+  }
+
+  private applyMainAdmission(lane: Lane, result: MainGpuAdmissionResult): void {
+    // Clear stale values when a probe fails; status must not report an old
+    // free-memory figure as if it were current.
+    lane.freeMiB = result.freeMiB
+    lane.blockedReason = result.allowed ? undefined : result.blockedReason
+    if (!result.allowed && this.lastMainAdmissionAllowed !== false) {
+      this.options.logger?.warn(`knowledge: embedding lane ${lane.device} blocked: ${result.blockedReason ?? 'admission denied'}`)
+    } else if (result.allowed && this.lastMainAdmissionAllowed === false) {
+      this.options.logger?.info?.(`knowledge: embedding lane ${lane.device} admitted (${result.freeMiB ?? 'unknown'} MiB free)`)
+    }
+    this.lastMainAdmissionAllowed = result.allowed
+  }
+
+  private async waitForWork(timeoutMs?: number): Promise<void> {
     if (this.disposed) return
-    await new Promise<void>(resolve => { this.waiters.push(resolve) })
+    await new Promise<void>(resolve => {
+      let timer: NodeJS.Timeout | undefined
+      let done = false
+      const finish = (): void => {
+        if (done) return
+        done = true
+        if (timer !== undefined) clearTimeout(timer)
+        const index = this.waiters.indexOf(waiter)
+        if (index >= 0) this.waiters.splice(index, 1)
+        resolve()
+      }
+      const waiter = (): void => finish()
+      this.waiters.push(waiter)
+      if (timeoutMs !== undefined && timeoutMs > 0) timer = setTimeout(finish, timeoutMs)
+    })
   }
 
   private notify(): void {
@@ -601,14 +884,13 @@ export class MultiLaneEmbedder {
       this.totalTexts += 1
       if (job.call.done === job.call.total) this.succeed(job.call)
     }
+    pushCompletion(lane.completionWindow, batch.length)
     this.recordThroughput(batch.length)
     this.lastDevice = lane.worker.status().lastDevice ?? lane.device
   }
 
   private recordThroughput(count: number): void {
-    if (count <= 0) return
-    this.completionWindow.push({ at: Date.now(), count })
-    this.pruneCompletionWindow(Date.now())
+    pushCompletion(this.completionWindow, count)
   }
 
   /**
@@ -618,18 +900,7 @@ export class MultiLaneEmbedder {
    * an idle pool decays to zero instead of reporting a stale burst forever.
    */
   private currentThroughput(now = Date.now()): number {
-    this.pruneCompletionWindow(now)
-    const oldest = this.completionWindow[0]
-    if (oldest === undefined) return 0
-    const seconds = Math.max(250, now - oldest.at) / 1000
-    const completed = this.completionWindow.reduce((sum, entry) => sum + entry.count, 0)
-    return completed / seconds
-  }
-
-  private pruneCompletionWindow(now: number): void {
-    while (this.completionWindow.length > 0 && now - this.completionWindow[0]!.at > 5_000) {
-      this.completionWindow.shift()
-    }
+    return windowThroughput(this.completionWindow, now)
   }
 
   private handleLaneFailure(lane: Lane, batch: readonly Job[], error: unknown): void {
