@@ -38,9 +38,6 @@ importers:
       ppu-ocv:
         specifier: ^4.0.0
         version: 4.0.0
-      ppu-paddle-ocr:
-        specifier: ^6.4.0
-        version: 6.4.0(onnxruntime-node@1.30.0)
       turndown:
         specifier: ^7.2.4
         version: 7.2.4
@@ -1153,24 +1150,6 @@ packages:
       '@shopify/react-native-skia':
         optional: true
 
-  ppu-paddle-ocr@6.4.0:
-    resolution: {integrity: sha512-Llhlh6zIDbbvgG+6zVKLaoRdi8sQzH8hkh6YB6WewFjK7jhbNKfX8Rel2w2g7EKELhLhgg2zCTaZFM9loeWLVQ==}
-    hasBin: true
-    peerDependencies:
-      '@shopify/react-native-skia': '>=1.0.0'
-      onnxruntime-node: ^1.23.2
-      onnxruntime-react-native: ^1.23.2
-      onnxruntime-web: ^1.23.2
-    peerDependenciesMeta:
-      '@shopify/react-native-skia':
-        optional: true
-      onnxruntime-node:
-        optional: true
-      onnxruntime-react-native:
-        optional: true
-      onnxruntime-web:
-        optional: true
-
   process-nextick-args@2.0.1:
     resolution: {integrity: sha512-3ouUOpQhtgrbOa17J7+uxOTpITYWaGP7/AhoR3+A+/1e9skrzelGi/dXzEYyvbxubEF6Wn2ypscTKiKJFFn1ag==}
 
@@ -2160,12 +2139,6 @@ snapshots:
     dependencies:
       '@napi-rs/canvas': 1.0.6
       '@techstark/opencv-js': 5.0.0-release.1
-
-  ppu-paddle-ocr@6.4.0(onnxruntime-node@1.30.0):
-    dependencies:
-      ppu-ocv: 4.0.0
-    optionalDependencies:
-      onnxruntime-node: 1.30.0
 
   process-nextick-args@2.0.1: {}
 

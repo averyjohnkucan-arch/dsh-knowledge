@@ -16,7 +16,6 @@ import { existsSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { httpFetch } from './net.js'
 import { localModelCacheDir } from './embed.js'
-import { OcrProcessClient } from './ocr-process-client.js'
 import { isOvisAvailable, ovisOcrPdfText } from './ovis.js'
 import { ocrError } from './ocr-protocol.js'
 
@@ -205,7 +204,6 @@ interface PdfImage {
   data: Uint8ClampedArray
 }
 
-const ocrProcess = new OcrProcessClient()
 
 /** Resolve pdfjs-dist's wasm directory (image decoders) for fake-worker mode. */
 const pdfjsWasmUrl: string | undefined = (() => {
@@ -357,9 +355,9 @@ export async function renderPdfPages(bytes: Uint8Array, maxPages: number): Promi
   }
 }
 
-/** Legacy function name retained for callers; waits for the OCR child to exit. */
+/** Retained for callers; the managed Ovis worker owns OCR lifecycle now. */
 export async function disposeOcrWorker(): Promise<void> {
-  await ocrProcess.dispose()
+  // OCR now runs in the managed Ovis worker; the legacy child process is gone.
 }
 
 /**
@@ -565,60 +563,6 @@ function crc32(buffer: Buffer): number {
  */
 export async function ocrPdfText(bytes: Uint8Array): Promise<string> {
   return ovisOcrPdfText(bytes)
-}
-
-async function ocrPdfTextPaddle(bytes: Uint8Array): Promise<string> {
-  if (!isOcrReady()) return ''
-  const deadline = Date.now() + MAX_OCR_TOTAL_MS
-  const pageTexts = new Map<number, string[]>()
-  try {
-    const rendered = await renderPdfPages(bytes, MAX_OCR_PAGES)
-    const recognize = async (page: number, png: Buffer): Promise<void> => {
-      try {
-        const text = postprocessOcrText(await ocrProcess.recognize(png, ocrCacheDir()))
-        if (text.length > 0) {
-          const bucket = pageTexts.get(page) ?? []
-          bucket.push(text)
-          pageTexts.set(page, bucket)
-        }
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        throw ocrError((error as { code?: string }).code ?? 'ocr_failed', `OCR failed for page ${page}: ${message}`)
-      }
-    }
-    if (rendered !== null) {
-      // Full-page renders: one PNG per page, straight into the recognizer
-      // (mupdf output needs no grayscale/normalize chain).
-      for (const { page, png } of rendered) {
-        if (Date.now() >= deadline) {
-          throw ocrError('ocr_incomplete', `OCR time budget reached after ${pageTexts.size}/${rendered.length} pages; split the PDF or use MinerU`)
-        }
-        await recognize(page, png)
-      }
-    } else {
-      // No renderer — fall back to the embedded-raster extraction path.
-      const images = await extractPdfImages(bytes)
-      for (const image of images) {
-        if (Date.now() >= deadline) {
-          throw ocrError('ocr_incomplete', `OCR time budget reached after ${pageTexts.size} pages; split the PDF or use MinerU`)
-        }
-        // Cherry preprocesses OCR input (grayscale → normalize → sharpen, via
-        // sharp); here the same chain runs in pure JS. Low-resolution rasters
-        // are upscaled 2x first (Cherry renders PDF pages at ~216dpi instead).
-        const { width, height, data } = prepareForOcr(image.width, image.height, image.data)
-        const png = rgbaToPng(width, height, data)
-        await recognize(image.page, png)
-      }
-    }
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    console.warn(`[dsh-knowledge] OCR failed for scanned PDF: ${message}`)
-    throw ocrError((error as { code?: string }).code ?? 'ocr_incomplete', `OCR could not process this document completely: ${message}`)
-  }
-  return [...pageTexts.entries()]
-    .sort((a, b) => a[0] - b[0])
-    .map(([, texts]) => texts.join('\n'))
-    .join('\n\n')
 }
 
 /** Nearest-neighbour 2x upscale for low-resolution rasters (pure JS). */

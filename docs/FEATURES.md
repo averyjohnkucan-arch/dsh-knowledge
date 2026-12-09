@@ -223,7 +223,7 @@ only for preview and asset serving.
 | URL document | 8 MiB, 30 s total, 5 redirects | `url-document.ts` |
 | SharePoint file | 50 MiB | `sharepoint.ts` |
 | Flat directory scan | 60,000 files, depth 8 | `index.ts`; the tree sync enforces depth 8 but not the file count |
-| Legacy OCR raster path | 100 pages, 200 images, 64 MiB page raster target, 512 MiB total raster, 32 megapixels per image | `ocr.ts`; these checks are on the Paddle/embedded-raster path and are not applied to the Ovis request |
+| Legacy OCR raster path | 100 pages, 200 images, 64 MiB page raster target, 512 MiB total raster, 32 megapixels per image | `ocr.ts`; these checks belong to the legacy embedded-raster helpers and are not applied to the Ovis request |
 | OCR request | 15 minutes | `ovis.ts` per-request timer |
 | Processing budget | `documentProcessingTimeoutMs`, default 30 min, clamp 10 s to 2 h | `processor-transport.ts` |
 | Parsed artifact manifest | 32 MiB | `artifacts.ts` |
@@ -488,9 +488,9 @@ and to survive a crash mid-import.
 
 ### 2.11 OCR and scanned PDFs
 
-OCR is OvisOCR3 only. The Paddle/Tesseract recognition path is not called by
-`ocrPdfText()`; the legacy Paddle download functions remain exposed through
-the `/local-ocr` routes (see section 12.4).
+OCR is OvisOCR3 only. The legacy Paddle recognition path and its child
+process have been removed; `POST /knowledge/local-ocr/download` still
+serves the old model files but recognition never uses them (section 12.4).
 
 PDF parsing order (`parsePdf`, `src/knowledge/parse.ts:307`):
 
@@ -538,7 +538,7 @@ timeout, or nonzero exit throws `ocr_failed`; the plugin then joins whatever
 page results a successful response contains. It does not independently verify
 that every page produced text, and it does not enforce a page or image count on
 this path. The explicit page, image, and raster budgets described above belong
-to the Paddle/embedded-raster path, which recognition no longer uses. The Ovis
+to the legacy embedded-raster helpers, which recognition no longer uses. The Ovis
 path has only the 15-minute request timer. Page-level progress counters do not
 exist; progress is reported per document stage.
 
@@ -1588,7 +1588,7 @@ Permission quirks that follow from the map, not from intent:
 | `POST /knowledge/ocr/install/cancel` | `settings` | none | Status after requesting cancellation. |
 | `DELETE /knowledge/ocr/remove` | `settings` | none | `{removed, root}`. Refuses while running; never touches a legacy install. |
 | `GET /knowledge/local-ocr` | `models` | none | Legacy `OcrModelStatus` derived from the managed installer state. |
-| `POST /knowledge/local-ocr/download` | `models` | none | Downloads the legacy PaddleOCR model files; recognition does not use them. |
+| `POST /knowledge/local-ocr/download` | `models` | none | Downloads the legacy PaddleOCR model files; recognition no longer has a Paddle path. |
 | `DELETE /knowledge/local-ocr/remove` | `models` | none | `{deleted: true}`; removes the legacy model files. |
 | `GET /knowledge/local-ollama/tags` | `models` | query `baseUrl` | `{models: [{name, size?}]}`. |
 | `POST /knowledge/local-ollama/pull` | `models` | `{model, baseUrl?}` | `{started: true}`. Fire-and-forget. |
@@ -2266,7 +2266,7 @@ reranker, and device-aware scheduling as unshipped design work.
 | Collapse default | `collapseWorking` defaults to false and the test asserts false, while comments in `config.ts`, `types.ts`, and the locale hint imply true. |
 | OCR required for setup | `setupStatus` marks the OCR step required; the source-viewer comment says optional steps never keep the banner. On a platform where the managed installer is unsupported, `ready` cannot become true through a managed install; it would need a discovered legacy install. |
 | Managed OCR platform | The installer is Linux x86-64 only. Legacy discovery expects `venv/bin/python`, so it is Unix-shaped. |
-| Legacy OCR download | `POST /local-ocr/download` still downloads PaddleOCR files, and `parse.ts` still tells the user to download OCR models in Settings, while recognition is Ovis-only. |
+| Legacy OCR download | `POST /local-ocr/download` still downloads PaddleOCR files that no recognition path uses; `parse.ts` still points users at OCR model downloads in Settings. |
 | Lexical-only status | A document with chunks but no vectors and no error reports `pending` forever. |
 | Conflict label | `keep` skips the incoming file; the UI label says "Keep both". |
 | Empty base selection | An empty `enabledBaseIds` means all. Unchecking the last base writes `[]`, re-enabling all. |
@@ -2278,7 +2278,7 @@ reranker, and device-aware scheduling as unshipped design work.
 | Quotas | Enforced only on `files-batch` for non-settings owners. Other import routes are not checked. |
 | Base statistics in AD | Base stats and pipeline counts are not document-filtered. A reader who can see a base can infer hidden document and chunk counts, and pipeline active titles. |
 | UI permission gating | Settings gear, New group, group menus, and save buttons remain visible to readers without `settings`; their requests answer 403. `canConfigure` is true for a `policy`-only account, which then sees the admin usage panel load-failed. |
-| OCR page limits | The 100-page, 200-image, and raster budgets are on the deprecated Paddle/embedded-raster path. The Ovis request sends the whole PDF with only the 15-minute timer, and the plugin does not verify per-page completeness. |
+| OCR page limits | The 100-page, 200-image, and raster budgets are on the legacy embedded-raster helpers, which recognition no longer calls. The Ovis request sends the whole PDF with only the 15-minute timer, and the plugin does not verify per-page completeness. |
 | Source viewer size | It fetches the full document payload and the first 2,000 chunks. A citation beyond chunk 2,000 shows the document from the top with no explanation. |
 | `getDocument` payload | With no `rawTextLimit`, the full `rawText` is returned; the 5M cap applies only when a limit is passed. |
 | MMR request flag | `mmr: true` alone has no effect unless `mmrDiversity > 0`. |
@@ -2288,7 +2288,7 @@ reranker, and device-aware scheduling as unshipped design work.
 | iGPU scope | The iGPU decision is global at startup. A per-base `localEmbeddingDevice: igpu` does not change routing, and a runtime change requires a restart. |
 | Structured chunking | Only applies to `mineru-local` results with parsed blocks. Cloud MinerU output is chunked by the regular chunker. |
 | Reindex concurrency | Directory imports use the base's `importConcurrency`; reindex jobs use the global value. |
-| Dead code | `ChunkDatabase.vectorScanOrCache` and the PaddleOCR recognition path are not called. |
+| Dead code | `ChunkDatabase.vectorScanOrCache` is not called. The legacy embedded-raster helpers remain for tests. |
 
 ### 12.3 Unverified or environment-dependent
 
@@ -2320,7 +2320,7 @@ reranker, and device-aware scheduling as unshipped design work.
 |---|---|
 | `docs/GUIDE.md` 6.1: `rerankCandidates` is not in the runtime override schema. | `configOverridesSchema` includes it (`src/knowledge/domain.ts:193`) and `resolveConfig` reads it (`config.ts:260`). It is runtime-settable through `PUT /config`, though not exposed in the panel. |
 | `docs/performance.md`: `rerankCandidates` default 12. | Schema and `cordis.patch.yml` default 0. The 0.4 to 0.7 s measurement described 12 candidates. |
-| `docs/performance.md`: tesseract fallback page time. | `ocrPdfText()` routes to Ovis only; the Paddle/Tesseract path is dead code. |
+| `docs/performance.md`: tesseract fallback page time. | `ocrPdfText()` routes to Ovis only; the Paddle path has been removed. |
 | `docs/retrieval-controls.md`: auto-retrieve mode is configured per profile or base. | The per-base value is stored but the runtime reads the global value. |
 | `docs/retrieval-controls.md`: `knowledge_search` lists every configured base. | The description is built at registration from all bases; the call searches the enabled scope filtered by service visibility. |
 | `docs/SCHEDULER.md`: hardware scheduler is design and probe only, no runtime device selection shipped. | The iGPU OpenVINO embedding worker is shipped (`localEmbeddingDevice: igpu`), pinned to `GPU.0`. NPU and OCR admission remain unshipped. |
