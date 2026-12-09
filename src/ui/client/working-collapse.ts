@@ -358,31 +358,25 @@ export function installWorkingCollapse(ctx: Context, translate?: Translate): voi
       const sessionId = sessionIdOf(flow)
       const enabled = shouldCollapseWorking(globalEnabled, readThreadShow(sessionId))
       if (!enabled) continue
-      const groups = new Map<string, HTMLElement[]>()
-      for (const candidate of collectCandidates(flow)) {
-        const list = groups.get(candidate.group)
-        if (list === undefined) groups.set(candidate.group, [candidate.element])
-        else list.push(candidate.element)
-      }
-      for (const rows of groups.values()) {
-        // A turn whose process is already folded by DSH has no visible working
-        // row to replace; leave it alone until it is revealed.
-        if (!rows.some(isVisible)) continue
-        const firstVisible = rows.find(isVisible)
-        if (firstVisible === undefined) continue
-        for (const row of rows) {
-          if (row === firstVisible) {
-            // Turn the first working row itself into the inert label. DOM the
-            // client owns is never replaced, so a re-render cannot make the
-            // label flicker in and out.
-            row.removeAttribute(HIDDEN_ATTR)
-            row.setAttribute(START_ATTR, '')
-            desiredStart.add(row)
-          } else {
-            row.removeAttribute(START_ATTR)
-            row.setAttribute(HIDDEN_ATTR, '')
-            desiredHidden.add(row)
-          }
+      // One label per conversation: every working row belongs to the same
+      // folded block, regardless of how the client groups its turns. Labelling
+      // one row per group produced a stack of identical `Working` lines when a
+      // single answer was split across groups.
+      const rows = collectCandidates(flow).map(candidate => candidate.element)
+      const firstVisible = rows.find(isVisible)
+      if (firstVisible === undefined) continue
+      for (const row of rows) {
+        if (row === firstVisible) {
+          // Turn the first working row itself into the inert label. DOM the
+          // client owns is never replaced, so a re-render cannot make the
+          // label flicker in and out.
+          row.removeAttribute(HIDDEN_ATTR)
+          row.setAttribute(START_ATTR, '')
+          desiredStart.add(row)
+        } else {
+          row.removeAttribute(START_ATTR)
+          row.setAttribute(HIDDEN_ATTR, '')
+          desiredHidden.add(row)
         }
       }
     }

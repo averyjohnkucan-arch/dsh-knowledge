@@ -91,6 +91,79 @@ export function locateChunk(text: string, chunkText: string): { start: number; e
   return { start, end }
 }
 
+interface MarkdownBlock { html: string; start: number; end: number }
+
+function escapeHtml(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+}
+
+function inlineMarkdown(value: string): string {
+  let out = escapeHtml(value)
+  out = out.replace(/`([^`]+)`/g, '<code style="background:#8881;padding:1px 4px;border-radius:4px;font-size:.92em">$1</code>')
+  out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>')
+  out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+  out = out.replace(/(^|[^*])\*([^*]+)\*/g, '$1<em>$2</em>')
+  return out
+}
+
+function renderMarkdown(text: string): MarkdownBlock[] {
+  const lines = text.split('\n')
+  const blocks: MarkdownBlock[] = []
+  const push = (html: string, start: number, end: number): void => { blocks.push({ html, start, end }) }
+  let index = 0
+  const isBlockStart = (line: string): boolean =>
+    /^#{1,6}\s/.test(line) || /^```/.test(line) || /^>\s?/.test(line) || /^(?:[-*+]|\d+\.)\s/.test(line) || /^---+$/.test(line.trim()) || line.includes('|')
+  while (index < lines.length) {
+    const line = lines[index]!
+    if (line.trim() === '') { index += 1; continue }
+    const start = index + 1
+    if (/^```/.test(line)) {
+      const body: string[] = []
+      index += 1
+      while (index < lines.length && !/^```/.test(lines[index]!)) { body.push(lines[index]!); index += 1 }
+      index += 1
+      push(`<pre style="background:#0f172a;color:#e2e8f0;padding:12px 14px;border-radius:8px;overflow:auto;font-size:12.5px;line-height:1.6"><code>${escapeHtml(body.join('\n'))}</code></pre>`, start, Math.min(index, lines.length))
+      continue
+    }
+    const heading = /^(#{1,6})\s+(.*)$/.exec(line)
+    if (heading !== null) {
+      const size = [24, 21, 18, 16, 15, 14][heading[1]!.length - 1] ?? 14
+      push(`<h${heading[1]!.length} style="font-size:${size}px;line-height:1.35;margin:14px 0 6px">${inlineMarkdown(heading[2]!)}</h${heading[1]!.length}>`, start, start)
+      index += 1
+      continue
+    }
+    if (/^---+$/.test(line.trim())) { push('<hr style="border:none;border-top:1px solid #8883;margin:14px 0">', start, start); index += 1; continue }
+    if (/^>\s?/.test(line)) {
+      const quoted: string[] = []
+      while (index < lines.length && /^>\s?/.test(lines[index]!)) { quoted.push(lines[index]!.replace(/^>\s?/, '')); index += 1 }
+      push(`<blockquote style="margin:12px 0;padding:8px 14px;border-left:3px solid #ce9b13;background:#ce9b1310;color:#333">${quoted.map(q => `<p style="margin:4px 0">${inlineMarkdown(q)}</p>`).join('')}</blockquote>`, start, index)
+      continue
+    }
+    if (line.includes('|') && index + 1 < lines.length && /^\s*\|?\s*:?-{3,}/.test(lines[index + 1]!)) {
+      const cells = (row: string): string[] => row.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(cell => cell.trim())
+      const header = cells(line)
+      index += 2
+      const rows: string[][] = []
+      while (index < lines.length && lines[index]!.includes('|') && lines[index]!.trim() !== '') { rows.push(cells(lines[index]!)); index += 1 }
+      push(`<div style="overflow:auto;margin:12px 0"><table style="border-collapse:collapse;width:100%;font-size:13px"><thead><tr>${header.map(cell => `<th style="text-align:left;padding:6px 10px;border-bottom:2px solid #8883">${inlineMarkdown(cell)}</th>`).join('')}</tr></thead><tbody>${rows.map(row => `<tr>${row.map(cell => `<td style="padding:6px 10px;border-bottom:1px solid #8882;vertical-align:top">${inlineMarkdown(cell)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`, start, index)
+      continue
+    }
+    if (/^(?:[-*+]|\d+\.)\s/.test(line)) {
+      const items: string[] = []
+      while (index < lines.length && /^(?:[-*+]|\d+\.)\s/.test(lines[index]!)) { items.push(lines[index]!.replace(/^(?:[-*+]|\d+\.)\s/, '')); index += 1 }
+      const ordered = /^\d+\.\s/.test(line)
+      const tag = ordered ? 'ol' : 'ul'
+      push(`<${tag} style="margin:8px 0 8px 22px;padding:0">${items.map(item => `<li style="margin:4px 0">${inlineMarkdown(item)}</li>`).join('')}</${tag}>`, start, index)
+      continue
+    }
+    const paragraph: string[] = [line]
+    index += 1
+    while (index < lines.length && lines[index]!.trim() !== '' && !isBlockStart(lines[index]!)) { paragraph.push(lines[index]!); index += 1 }
+    push(`<p style="margin:10px 0">${paragraph.map(inlineMarkdown).join(' ')}</p>`, start, index)
+  }
+  return blocks
+}
+
 export function KnowledgeSource(props: SourceProps): React.ReactElement {
   const info = props.useTabInfo()
   const href = info.tab.navigation.params?.href ?? ''
@@ -98,7 +171,6 @@ export function KnowledgeSource(props: SourceProps): React.ReactElement {
   const [doc, setDoc] = useState<DocumentResponse | undefined>()
   const [chunk, setChunk] = useState<ChunkResponse | undefined>()
   const [error, setError] = useState<string | undefined>()
-  const citedRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     if (target === undefined) { setError('This citation is not a document source.'); return }
@@ -110,6 +182,7 @@ export function KnowledgeSource(props: SourceProps): React.ReactElement {
         if (cancelled) return
         setDoc(document)
         setChunk(chunks.find(entry => entry.id === target.chunkId))
+        setError(undefined)
       } catch (failure) {
         if (!cancelled) setError(failure instanceof Error ? failure.message : String(failure))
       }
@@ -121,20 +194,16 @@ export function KnowledgeSource(props: SourceProps): React.ReactElement {
     if (doc?.rawText === undefined) return undefined
     const text = doc.rawText
     const located = chunk === undefined ? undefined : locateChunk(text, chunk.text)
-    const lines = text.split('\n')
     let lineStart = 1
     let lineEnd = 1
-    let from = 1
-    let to = lines.length
     if (located !== undefined) {
       lineStart = text.slice(0, located.start).split('\n').length
       lineEnd = text.slice(0, located.end).split('\n').length
-      from = Math.max(1, lineStart - WINDOW_LINES)
-      to = Math.min(lines.length, lineEnd + WINDOW_LINES)
     }
-    return { from, to, lineStart, lineEnd, lines }
+    return { text, lineStart, lineEnd, blocks: renderMarkdown(text) }
   }, [doc, chunk])
 
+  const citedRef = useRef<HTMLDivElement | null>(null)
   useEffect(() => {
     citedRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' })
   }, [view])
@@ -152,14 +221,20 @@ export function KnowledgeSource(props: SourceProps): React.ReactElement {
       {doc === undefined && error === undefined && <p style={{ padding: 12, opacity: .7 }}>Loading source…</p>}
       {doc !== undefined && view === undefined && <p style={{ padding: 12, opacity: .7 }}>This document has no stored text to preview.</p>}
       {view !== undefined && (
-        <div style={{ overflow: 'auto', padding: '8px 0', flex: 1, minHeight: 0 }}>
-          {view.lines.slice(view.from - 1, view.to).map((line, index) => {
-            const number = view.from + index
-            const cited = number >= view.lineStart && number <= view.lineEnd
+        <div style={{ overflow: 'auto', padding: '14px 18px 32px', flex: 1, minHeight: 0, font: '14px/1.7 system-ui,sans-serif', color: '#111' }}>
+          {view.blocks.map((block, index) => {
+            const cited = block.end >= view.lineStart && block.start <= view.lineEnd
+            const first = cited && (index === 0 || !(view.blocks[index - 1]!.end >= view.lineStart && view.blocks[index - 1]!.start <= view.lineEnd))
             return (
-              <div key={number} ref={cited && number === view.lineStart ? citedRef : undefined} className={`kb-source-line${cited ? ' kb-cited' : ''}`}>
-                <span className="kb-source-line-number">{number}</span>{line}
-              </div>
+              <div
+                key={`${block.start}-${index}`}
+                ref={first ? citedRef : undefined}
+                className={`kb-md-block${cited ? ' kb-cited' : ''}`}
+                data-line-start={block.start}
+                data-line-end={block.end}
+                style={{ padding: '2px 8px', borderRadius: 6 }}
+                dangerouslySetInnerHTML={{ __html: block.html }}
+              />
             )
           })}
         </div>
