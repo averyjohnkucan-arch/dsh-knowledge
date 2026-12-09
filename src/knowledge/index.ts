@@ -2711,6 +2711,32 @@ export class KnowledgeService extends Service {
     return next
   }
 
+  /**
+   * The raw copy is the stable rebuild source, but an older plugin sharing the
+   * same storage directory could delete it while the document text survived in
+   * SQLite. Restore text-based originals (Markdown, text, CSV, JSON, HTML) from
+   * the stored text so citations can open the original again. Binary originals
+   * such as PDFs cannot be reconstructed this way and stay missing.
+   */
+  private async restoreRawFromText(document: KnowledgeDocument): Promise<KnowledgeDocument> {
+    if (document.sourceType !== 'file' || document.rawFilePath === undefined || document.rawText === undefined) return document
+    const store = this.requireStore()
+    if (store.raw === undefined) return document
+    const extension = extname(document.rawFilePath).toLowerCase()
+    if (!['.md', '.markdown', '.txt', '.csv', '.json', '.html', '.htm'].includes(extension)) return document
+    try {
+      const existing = await store.raw.read(document.rawFilePath)
+      if (existing !== null) return document
+      const relativePath = await store.raw.write(document.baseId, document.id, extension, encodeUtf8(document.rawText))
+      const restored = { ...document, rawFilePath: relativePath }
+      await store.putDocument(restored)
+      return restored
+    } catch (error) {
+      this.ctx.logger.warn(`knowledge: could not restore raw source for ${document.id}: ${error instanceof Error ? error.message : String(error)}`)
+      return document
+    }
+  }
+
   async reindexDocument(id: string, options: { mode?: 'reparse' | 'rechunk'; strictSource?: boolean } = {}): Promise<ReindexDocumentResult> {
     const store = this.requireStore()
     const document = store.getDocument(id)
@@ -2761,6 +2787,7 @@ export class KnowledgeService extends Service {
     // Fall back to the persisted text (then to reconstructed chunks) when the
     // file is gone or unreadable — a reindex must never wipe vectors for a
     // source that cannot be rebuilt.
+    const restored = await this.restoreRawFromText(document)
     const controller = new AbortController()
     this.indexing.set(id, { baseId: document.baseId, title: document.title, phase: 'parsing', total: 0, progress: 0, controller })
     let rebuilt: RebuiltSource

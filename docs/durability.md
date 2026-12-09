@@ -100,3 +100,25 @@ The remaining amplification is the FTS5 trigram index. Deferring FTS inserts
 during a bulk rebuild and rebuilding the index once at the end would cut writes
 further, at the cost of keeping lexical search stale until the rebuild finishes.
 That tradeoff is not implemented; lexical search stays current at all times.
+
+## Multiple plugin versions sharing one store
+
+Two plugin versions must never share the chunk database. The older v1.5 plugin
+runs from the live `web` profile and opens
+`<DSH_HOME>/storages/knowledge-chunks.sqlite` by default. Its startup cleanup
+does not recognize the current schema and can delete every chunk row and most
+raw originals while leaving document rows intact. That failure looks like
+spontaneous index loss because the new plugin's own restarts preserve data.
+
+Isolate the current plugin by setting `chunkStorePath` to a new file, for
+example:
+
+```yaml
+chunkStorePath: /home/user/.dsh/storages/knowledge-v2/knowledge-chunks.sqlite
+```
+
+Raw files follow the chunk store directory (`knowledge-raw` beside it), so the
+old plugin cannot reach them either. Reindex once after moving; rebuilt
+documents restore text-based raw originals from their stored text. PDF
+originals deleted by the old plugin cannot be reconstructed and must be
+re-imported.
