@@ -1356,7 +1356,7 @@ therefore cannot match. This is narrower than "AD groups" in general.
 
 `GET /knowledge/admin/users` returns metered and storage estimates plus
 `disabled` and `storageLimitBytes` for every known or managed user.
-`GET /knowledge/admin/auth-events` returns recent sign-in attempts with user id, outcome, and reason. `PATCH /knowledge/admin/users/:id` accepts `disabled` and/or
+`GET /knowledge/admin/auth-events` returns recent sign-in attempts with user id, outcome, and reason; the administration panel lists the latest ten under **Recent sign-ins**. `PATCH /knowledge/admin/users/:id` accepts `disabled` and/or
 `storageLimitBytes` (a non-negative number or null to clear).
 
 - Disabled AD accounts cannot sign in and lose existing sessions on the next

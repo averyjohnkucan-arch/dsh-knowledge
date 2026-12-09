@@ -8,7 +8,7 @@
 
 import { useEffect, useMemo, useState } from 'react'
 import { KnowledgeApi } from './api.js'
-import type { BaseConfig, BaseSummary, EmbeddingProvider, KnowledgeConfig, KnowledgeNotification, LocalModelStatus, ModelSuggestions, SearchMode, UsageOverview, UsageOverviewUser, UsageTimeseriesPoint } from './api.js'
+import type { BaseConfig, BaseSummary, EmbeddingProvider, KnowledgeAuthEvent, KnowledgeConfig, KnowledgeNotification, LocalModelStatus, ModelSuggestions, SearchMode, UsageOverview, UsageOverviewUser, UsageTimeseriesPoint } from './api.js'
 import { accentSoft, C, style } from './theme.js'
 import { IconRefresh } from './icons.js'
 import { ModelRuntimeStatus } from './ModelRuntimeStatus.js'
@@ -81,6 +81,7 @@ export function RagConfigPanel(props: PanelProps): JSX.Element {
   const [usageSeries, setUsageSeries] = useState<UsageTimeseriesPoint[]>([])
   const [usageState, setUsageState] = useState<'loading' | 'ready' | 'error'>('loading')
   const [notifications, setNotifications] = useState<KnowledgeNotification[]>([])
+  const [authEvents, setAuthEvents] = useState<KnowledgeAuthEvent[]>([])
 
   useEffect(() => {
     let cancelled = false
@@ -190,6 +191,7 @@ export function RagConfigPanel(props: PanelProps): JSX.Element {
     if (!canManageShared || typeof api.notifications !== 'function') return
     let cancelled = false
     void api.notifications().then(list => { if (!cancelled) setNotifications(list) }).catch(() => {})
+    void api.authEvents().then(list => { if (!cancelled) setAuthEvents(list) }).catch(() => {})
     return () => { cancelled = true }
   }, [api, canManageShared])
 
@@ -859,6 +861,17 @@ export function RagConfigPanel(props: PanelProps): JSX.Element {
                   >
                     <strong>{note.title}</strong>
                     <div style={{ color: C.muted, fontSize: 11.5 }}>{note.body} · {new Date(note.at).toLocaleString()}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+            {authEvents.length > 0 && (
+              <div style={{ marginTop: 18 }}>
+                <h3 style={{ fontSize: 14, fontWeight: 600, margin: '0 0 8px', color: C.text }}>Recent sign-ins</h3>
+                {authEvents.slice(0, 10).map(event => (
+                  <div key={`${event.userId}-${event.at}-${event.detail}`} style={{ padding: '7px 9px', marginBottom: 5, borderRadius: 7, fontSize: 12, color: C.text, border: `1px solid ${C.border}` }}>
+                    <strong>{event.userId}</strong> · {event.ok ? 'signed in' : 'failed'} · {event.detail}
+                    <div style={{ color: C.muted, fontSize: 11.5 }}>{new Date(event.at).toLocaleString()}</div>
                   </div>
                 ))}
               </div>
