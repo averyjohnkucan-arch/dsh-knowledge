@@ -2017,9 +2017,11 @@ parentheses when different. "Base" means the field exists in
 | `embeddingModel` | string | `onnx-community/Qwen3-Embedding-0.6B-ONNX` | Yes | Yes | Model id. Local models come from the registry. |
 | `embeddingApiKey` | string | `''` | Yes | Yes | API key. Resolution order is runtime override, `KNOWLEDGE_API_KEY`, deployment config. |
 | `embeddingBatchSize` | integer 1 to 512 | `32` | Yes | Yes | Remote batch size. Local is capped at 8. |
-| `localEmbeddingDevice` | `cpu`, `igpu` | `cpu` | Yes | Yes | Selects the OpenVINO worker. Routing is decided from the global config at startup; a per-base value is stored but does not change it. |
-| `ovModelDir` | string | `''` | Yes | Yes | Directory containing `openvino_model.xml` for the iGPU worker. Used by the global startup decision. |
-| `ovPython` | string | `''` | Yes | Yes | Python for the iGPU worker; empty uses `/tmp/ov/bin/python`. Used by the global startup decision. |
+| `localEmbeddingDevice` | `auto`, `npu`, `igpu`, `cpu` | `auto` | Yes | Yes | Selects local OpenVINO routing. `auto` runs the multi-lane pool (iGPU + NPU + CPU workers); an explicit value restricts the pool or uses the single-device worker. Routing is fixed at startup; a per-base value is stored but does not change it. |
+| `localEmbeddingLanes` | string | `auto` | Yes | Yes | Multi-lane layout for `auto`: comma-separated `igpu,npu,cpu`, with `cpu:N` overriding the CPU worker count. Empty disables the pool. |
+| `localEmbeddingCpuInstances` | integer 1 to 8 | `2` | Yes | Yes | CPU OpenVINO worker processes used by the pool. Each holds its own model copy. |
+| `ovModelDir` | string | `''` | Yes | Yes | Directory containing `openvino_model.xml` for the OpenVINO workers. Used by the global startup decision. |
+| `ovPython` | string | `''` | Yes | Yes | Python for the OpenVINO workers; empty discovers the managed venv. Used by the global startup decision. |
 
 **Rerank**
 
@@ -2155,8 +2157,9 @@ parentheses when different. "Base" means the field exists in
 
 ### 11.1 Local embeddings on CPU
 
-Default path: `embeddingProvider: local`, `localEmbeddingDevice: cpu`.
-Transformers.js runs ONNX inference in a forked child process. The child is
+When no OpenVINO model is available, `embeddingProvider: local` falls back to
+Transformers.js in a forked child process. On machines with a model and the
+managed runtime, the default `localEmbeddingDevice: auto` uses section 11.2. The child is
 kept across idle releases; an idle release disposes the native pipeline (about
 600 MB for the default model) and the next request reloads from disk. The
 default idle timeout is 60 s. The child is replaced after a timeout or crash so
@@ -2166,35 +2169,49 @@ A separate query worker handles interactive query embeddings. It loads its own
 model copy and is not governed by the idle timeout. It is disposed on teardown
 and killed on a 180 s request timeout.
 
-### 11.2 iGPU OpenVINO worker
+### 11.2 Multi-lane OpenVINO embedder
 
-Enabled when `embeddingProvider: local`, `localEmbeddingDevice: igpu`, and
-`ovModelDir` contains `openvino_model.xml`.
+Default path: `embeddingProvider: local` and `localEmbeddingDevice: auto` with
+`localEmbeddingLanes: auto`. A single global queue feeds independent OpenVINO
+worker processes:
 
-- `configureIgpuEmbedding` runs once during service init and installs a global
-  embedding override that routes every local embedding batch through
-  `IgpuEmbedder`.
-- The worker is a Python process running `ov_embed.py` with the model directory
-  and device `GPU.0`.
-- The model directory must be an OpenVINO IR export (`openvino_model.xml` plus
-  tokenizer and config files). The plugin does not convert ONNX to IR; that
-  conversion is an operator step (`optimum-intel` or equivalent), as
-  `docs/SCHEDULER.md` describes.
-- The script refuses to start if `GPU.0` is absent, if the device name is
-  `GPU.1`, or if the device's `FULL_DEVICE_NAME` contains `NVIDIA`. Embeddings
-  therefore never use the discrete GPU.
-- The model is compiled once and kept hot for the life of the child.
-- Tokenization truncates at 512 tokens; pooling is last-token; vectors are L2
-  normalized.
-- The parent has a 300 s per-request timeout and fails all pending requests if
-  the child exits.
-- If no model directory is configured, the service logs a warning and leaves
-  CPU behavior in place.
-- Changing the device or model directory at runtime does not rebuild the
-  worker; restart the service.
+- one Intel iGPU worker (`GPU.0`) with batch size 8;
+- one NPU worker with batch size 1, because the NPU plugin only accepts static
+  1x512 shapes;
+- `localEmbeddingCpuInstances` CPU workers (default 2) with batch size 8.
 
-`docs/STATUS.md` reports a measured 6.1x speedup on a 16-text batch with cosine
-0.999981 against CPU. That measurement was not re-run here.
+Idle lanes pull the next batch from the shared queue, so the fastest device
+completes the most work and slower lanes only add capacity. Results resolve in
+caller order. A single-text call is treated as a query and prefers an idle NPU;
+bulk indexing lets every lane compete. Each worker compiles the model once and
+stays hot. Tokenization truncates at 512 tokens; pooling is last-token; vectors
+are L2 normalized.
+
+Lanes start lazily on the first embed request. Each lane is qualified with one
+short text; an unavailable or failed lane is logged and disabled while the
+others continue. A lane that fails later is marked dead, its worker killed, and
+its in-flight texts are requeued to another live lane once. If every lane is
+dead the embed call rejects. Disposal kills all children. The parent applies a
+300 s per-request timeout per lane.
+
+`GET /knowledge/embeddings/status` reports `configured`, `modelDir`, `device`,
+`lastDevice`, `lanes[]{device, enabled, qualified, pending, completed,
+lastError?}`, `texts`, and `throughput` (texts per second, exponential moving
+average). `localEmbeddingDevice` set to `cpu`, `igpu`, or `npu` restricts the
+pool to that device; any other explicit mode uses the single-device worker from
+section 11.1.
+
+The model directory must be an OpenVINO IR export (`openvino_model.xml` plus
+tokenizer and config files). The plugin does not convert ONNX to IR; that is an
+operator step. `GPU.1`/NVIDIA is never a lane; embeddings therefore never use
+the discrete GPU. Changing the layout or model path does not rebuild the pool;
+restart the service.
+
+Measured on the development machine with the int8 Qwen3 IR: four lanes (iGPU,
+NPU, two CPU workers) produced 1,065 chunks/min during a rebuild, versus 786
+chunks/min with the single int8 iGPU worker, about 35% higher. Each CPU worker
+used roughly 250-300% of one core; the iGPU worker stayed near 30%. The NPU
+handled single-text queries and overflow batches.
 
 ### 11.3 OCR and the discrete GPU
 
@@ -2222,11 +2239,15 @@ Remote rerank APIs are used when the model id does not start with `local:`.
 
 ### 11.5 NPU status
 
-No NPU path exists. `localEmbeddingDevice` accepts only `cpu` and `igpu`.
-`docs/SCHEDULER.md` records that the development machine's Intel NPU was
-visible as `/dev/accel0` but not exposed by OpenVINO, with no NPU driver
-installed. The same document lists NPU inference, OpenVINO conversion of the
-reranker, and device-aware scheduling as unshipped design work.
+The NPU lane is available when the Intel NPU userspace driver is installed and
+OpenVINO lists `NPU` in `available_devices`. `scripts/npu-driver/install.sh`
+installs the pinned userspace packages from `scripts/npu-driver/debs`; the
+plugin does not run it automatically because it requires root and a
+kernel/driver match. Without the driver the lane is absent or fails
+qualification, and the pool continues with iGPU/CPU. NPU inference uses a
+static 1x512 reshape of the same IR; it is used for single-text queries and
+overflow indexing work. NPU reranking was benchmarked and rejected: 272 ms per
+pair versus 57-100 ms on CPU, so reranking remains on CPU.
 
 ### 11.6 Worker lifecycle summary
 

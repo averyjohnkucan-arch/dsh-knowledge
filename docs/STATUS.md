@@ -17,10 +17,13 @@
   progress, cancel/remove and legacy protection. OCR pauses when free discrete
   GPU memory is below the reserve (`DSH_KNOWLEDGE_OCR_MIN_FREE_MIB` overrides).
   Scanned raster PDFs produce searchable text and a vectorized chunk.
-- **Embeddings**: OpenVINO worker; `auto` sends single query texts to the NPU
-  and document batches to the Intel iGPU, falling back NPU → iGPU → CPU. The
-  discrete GPU is rejected in every mode. Status is exposed at
-  `GET /knowledge/embeddings/status`.
+- **Embeddings**: multi-lane OpenVINO pool; `auto` runs one Intel iGPU worker,
+  one NPU worker, and two CPU workers from a single queue. Single-text queries
+  prefer the NPU; bulk indexing lets every lane compete. A failed lane is
+  disabled and its in-flight texts are requeued once. The discrete GPU is never
+  a lane. Status, per-lane counters, and throughput are exposed at
+  `GET /knowledge/embeddings/status`. Measured during a rebuild: 1,065
+  chunks/min across four lanes versus 786 chunks/min on the int8 iGPU alone.
 - **Citations**: per-fact chunk link with sidebar Source scroll and persistent
   amber highlight, blue original link, Markdown document rendering, hover line
   badges. 250/250 API validation turns carried knowledge-document links.
