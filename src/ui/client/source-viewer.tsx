@@ -131,7 +131,13 @@ export function KnowledgeSource(props: SourceProps): React.ReactElement {
       lineStart = text.slice(0, located.start).split('\n').length
       lineEnd = text.slice(0, located.end).split('\n').length
     }
-    return { text, lineStart, lineEnd, blocks: renderMarkdown(text) }
+    const blocks = renderMarkdown(text)
+    const citedBlocks = blocks.filter(block => block.end >= lineStart && block.start <= lineEnd)
+    if (citedBlocks.length > 0) {
+      lineStart = citedBlocks[0]!.start
+      lineEnd = citedBlocks[citedBlocks.length - 1]!.end
+    }
+    return { text, lineStart, lineEnd, blocks }
   }, [doc, chunk])
 
   const citedRef = useRef<HTMLDivElement | null>(null)
