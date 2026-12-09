@@ -422,6 +422,8 @@ async function route(
   }
 
   if (segments[0] === 'setup-status' && method === 'GET') return service.setupStatus()
+  // Explicitly start missing first-run downloads; admin-only via the default map.
+  if (segments[0] === 'setup-ensure' && method === 'POST') return service.ensureSetup()
   if (segments[0] === 'embeddings' && segments[1] === 'status' && method === 'GET') return service.embeddingStatus()
   // /usage and /usage/timeseries — admin metering. The default permission map
   // already requires `settings`, but keep the guard explicit: this data spans

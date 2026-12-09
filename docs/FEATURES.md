@@ -1484,6 +1484,7 @@ never as filesystem paths.
 | `GET /knowledge/config` | `read` | none | Resolved `KnowledgeConfig`. Provider keys and the SharePoint secret are blanked for non-settings users in `local` and `ad`. |
 | `PUT /knowledge/config` | `settings` | `ConfigOverrides` fields | Resolved config after save. May start an in-place embedding backfill. Rejects base/model changes that would invalidate vectors. |
 | `GET /knowledge/setup-status` | `read` | none | `{ready, steps[]}` with `id`, `label`, `state` (`ready`, `downloading`, `error`, `pending`), `progress`, `detail`, optional `optional`. |
+| `POST /knowledge/setup-ensure` | `settings` | none | `{started: string[], ready: boolean}`. Starts configured local embedding/reranker downloads and the managed OCR install; long downloads continue in the background. |
 | `GET /knowledge/knowledge-toggle` | `read` | none | `{enabled, enabledBaseIds}`. |
 | `PUT /knowledge/knowledge-toggle` | `settings` | `{enabled?, enabledBaseIds?}` | Same shape; ids are deduplicated. |
 | `GET /knowledge/stats` | `read`; AD non-settings get 403 | none | Global `BaseStats`. |

@@ -4047,6 +4047,43 @@ export class KnowledgeService extends Service {
     return { ready: steps.every(step => step.state === 'ready'), steps }
   }
 
+  /**
+   * Start everything a fresh install needs: configured local embedding and
+   * reranker weights and the managed OCR pipeline. Long downloads continue in
+   * the background; callers poll `setupStatus()` for progress.
+   */
+  async ensureSetup(): Promise<{ started: string[]; ready: boolean }> {
+    const config = this.store === undefined ? this.baseConfig : this.getConfig()
+    const models = await this.listLocalModels()
+    const started: string[] = []
+    const provision = (kind: 'embedding' | 'rerank', id: string): void => {
+      const model = models.find(entry => entry.id === id)
+      if (model?.status === 'ready' || model?.status === 'downloading') return
+      started.push(kind)
+      void this.downloadLocalModel(id).catch(error => {
+        this.ctx.logger.warn(`knowledge: ${kind} model download failed: ${error instanceof Error ? error.message : String(error)}`)
+      })
+    }
+    if (config.embeddingProvider === 'local' && config.embeddingModel.trim() !== '') {
+      provision('embedding', config.embeddingModel.trim())
+    }
+    if (config.rerankModel.startsWith('local:')) {
+      provision('rerank', config.rerankModel.slice('local:'.length).trim())
+    }
+    const install = this.ocr3Installer.status()
+    const active = install.state === 'downloading' || install.state === 'verifying' || install.state === 'installing' || install.state === 'ready'
+    if (this.getOcrStatus().status !== 'ready' && !active) {
+      try {
+        this.startOcrInstall()
+        started.push('ocr')
+      } catch (error) {
+        this.ctx.logger.warn(`knowledge: could not start the OCR install: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    const status = await this.setupStatus()
+    return { started, ready: status.ready }
+  }
+
   downloadLocalModel(id: string): Promise<LocalModelSummary> {
     return downloadLocalModel(id)
   }

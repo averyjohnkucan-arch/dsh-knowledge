@@ -23,6 +23,8 @@ a[href*="/knowledge/documents/"][href*="raw?"]:not([href*="chunk="]){display:inl
 a[href*="/knowledge/documents/"][href*="raw?"]:not([href*="chunk="]):hover{text-decoration:underline}
 a.kb-original-link{display:inline-block;padding:.08em .4em;margin:0 .18em;border:1px solid #2563eb44;border-radius:.4em;color:#1d4ed8;background:#2563eb12;font-size:.78em;line-height:1.5;text-decoration:none}
 a.kb-original-link:hover{text-decoration:underline}
+.kb-setup-banner button{margin-top:8px;padding:3px 10px;border:1px solid #2563eb66;border-radius:6px;background:#2563eb;color:#fff;font:11px/1.6 system-ui,sans-serif;cursor:pointer}
+.kb-setup-banner button:disabled{opacity:.6;cursor:default}
 .kb-line-badge{position:absolute;left:-44px;top:3px;font:11px/1.4 ui-monospace,monospace;color:#777;background:#fff;padding:1px 5px;border-radius:4px;border:1px solid #ddd;pointer-events:none}
 .kb-setup-banner{position:fixed;right:16px;bottom:16px;z-index:9999;max-width:340px;padding:10px 12px;border:1px solid #2563eb44;border-radius:10px;background:#ffffffee;box-shadow:0 8px 24px #0002;color:#111;font:12px/1.6 system-ui,sans-serif}
 `
@@ -263,8 +265,8 @@ export function installKnowledgeSource(ctx: Context): void {
       observer.observe(document.body, { childList: true, subtree: true })
 
       // First-run onboarding: show download/loading progress until every
-      // required model reports ready. Optional steps (the managed OCR
-      // pipeline) never keep the banner — or its 3-second poll — alive.
+      // required step reports ready, with one action that starts all missing
+      // downloads.
       let banner: HTMLDivElement | undefined
       let timer: ReturnType<typeof setInterval> | undefined
       let disposed = false
@@ -294,6 +296,17 @@ export function installKnowledgeSource(ctx: Context): void {
             `${step.state === 'ready' ? '✓' : step.state === 'downloading' ? `${step.progress}%` : step.state === 'error' ? '!' : '…'} ${step.label}`,
           ))
         }
+        const action = document.createElement('button')
+        action.type = 'button'
+        action.textContent = 'Set up missing models'
+        action.addEventListener('click', () => {
+          action.disabled = true
+          action.textContent = 'Starting…'
+          void fetch('/knowledge/setup-ensure', { method: 'POST', credentials: 'same-origin' })
+            .then(response => { if (!response.ok) action.textContent = 'Administrator sign-in required' })
+            .catch(() => { action.disabled = false; action.textContent = 'Set up missing models' })
+        })
+        banner.append(document.createElement('br'), action)
       }
       const pollSetup = async (): Promise<void> => {
         if (disposed) return
