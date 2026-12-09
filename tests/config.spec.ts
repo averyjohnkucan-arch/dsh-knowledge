@@ -75,6 +75,7 @@ describe('resolveConfig', () => {
       sharepointClientSecret: '',
       sharepointBaseUrl: '',
       sharepointTokenUrl: '',
+      notificationWebhookUrl: '',
     })
   })
   it('applies runtime overrides', () => {
