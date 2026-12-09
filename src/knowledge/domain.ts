@@ -88,6 +88,7 @@ export const baseConfigSchema = z.object({
   autoRetrieve: z.boolean().optional(),
   autoRetrieveMode: z.enum(['first', 'every', 'manual']).optional(),
   acknowledgeFirst: z.boolean().optional(),
+  notificationWebhookUrl: z.string().optional(),
   injectUsagePrompt: z.boolean().optional(),
   /** Every authenticated reader may search this base (admin-managed). */
   shared: z.boolean().optional(),
@@ -234,6 +235,7 @@ export const configOverridesSchema = z.object({
   autoRetrieve: z.boolean().optional(),
   autoRetrieveMode: z.enum(['first', 'every', 'manual']).optional(),
   acknowledgeFirst: z.boolean().optional(),
+  notificationWebhookUrl: z.string().optional(),
   autoRetrieveCitation: z.boolean().optional(),
   injectUsagePrompt: z.boolean().optional(),
   /** Collapse per-turn working rows into one non-expandable `Working` row. */
@@ -300,6 +302,7 @@ export interface ConfigOverrides {
   autoRetrieve?: boolean
   autoRetrieveMode?: 'first' | 'every' | 'manual'
   acknowledgeFirst?: boolean
+  notificationWebhookUrl?: string
   autoRetrieveCitation?: boolean
   injectUsagePrompt?: boolean
   /** Collapse per-turn working rows into one non-expandable `Working` row. */

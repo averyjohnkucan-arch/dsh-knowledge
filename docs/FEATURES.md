@@ -1946,6 +1946,7 @@ alive is stale with respect to the server response.
 | Setting | Scope | Default | Effect |
 |---|---|---|---|
 | `acknowledgeFirst` | Global | true | Prepends the "tell the user what you understood and that you will look into it" sentence to the usage prompt. |
+| `notificationWebhookUrl` | Global | empty | When set to an http(s) URL, completion notifications are also POSTed there as JSON. Delivery is best-effort and never blocks indexing. |
 | `autoRetrieveCitation` | Global | true | Adds the instruction to cite auto-retrieved source labels. |
 | `collapseWorking` | Global, browser-only | false | Folds metadata rows into one non-expandable Working row. |
 | `injectUsagePrompt` | Per base | true | Includes the base in the usage prompt catalogue. |
@@ -2082,6 +2083,7 @@ parentheses when different. "Base" means the field exists in
 | `autoRetrieve` | boolean | `true` | Yes | Yes | Proactive retrieval. |
 | `autoRetrieveMode` | `every`, `first`, `manual` | `every` | Yes | Yes | When automatic retrieval runs. Runtime reads the global value. |
 | `acknowledgeFirst` | boolean | `true` | Yes | Yes | Adds the acknowledge sentence to the prompt. Panel exposes it in global scope only. |
+| `notificationWebhookUrl` | string | empty | Yes | Yes | Optional http(s) endpoint that receives import/reindex completion notifications as `{id,userId,kind,title,body,at}`. Best-effort with a 10 s timeout. |
 | `autoRetrieveCitation` | boolean | `true` | No | Yes | Adds the cite-source instruction to injected background. |
 | `autoRetrieveWeight` | integer 0 to 5 | `3` | Yes | Yes | Per-base seat cap for injected chunks. |
 | `injectUsagePrompt` | boolean | `true` | Yes | Yes | Includes the base in the system prompt catalogue. |

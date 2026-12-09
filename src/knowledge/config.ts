@@ -107,6 +107,7 @@ export interface Config {
   autoRetrieve: boolean
   autoRetrieveMode?: 'first' | 'every' | 'manual'
   acknowledgeFirst?: boolean
+  notificationWebhookUrl?: string
   /**
    * Ask the model to cite the injected source labels (default true). Off keeps
    * the evidence and the untrusted-content boundary, but drops the "cite the
@@ -218,6 +219,7 @@ export const Config: Schema<Config> = Schema.object({
   autoRetrieve: Schema.boolean().default(true),
   autoRetrieveMode: Schema.union(['first', 'every', 'manual']).default('every'),
   acknowledgeFirst: Schema.boolean().default(true),
+  notificationWebhookUrl: Schema.string().default(''),
   autoRetrieveCitation: Schema.boolean().default(true),
   injectUsagePrompt: Schema.boolean().default(true),
   collapseWorking: Schema.boolean().default(false),
@@ -300,6 +302,7 @@ export function resolveConfig(config: Config, overrides: ConfigOverrides): Knowl
     autoRetrieve: overrides.autoRetrieve ?? config.autoRetrieve,
     autoRetrieveMode: overrides.autoRetrieveMode ?? config.autoRetrieveMode,
     acknowledgeFirst: overrides.acknowledgeFirst ?? config.acknowledgeFirst ?? true,
+    notificationWebhookUrl: overrides.notificationWebhookUrl ?? config.notificationWebhookUrl ?? '',
     autoRetrieveCitation: overrides.autoRetrieveCitation ?? config.autoRetrieveCitation ?? true,
     injectUsagePrompt: overrides.injectUsagePrompt ?? config.injectUsagePrompt ?? true,
     collapseWorking: overrides.collapseWorking ?? config.collapseWorking ?? false,
@@ -374,6 +377,7 @@ export function resolveConfigFor(config: Config, overrides: ConfigOverrides, bas
     autoRetrieve: baseConfig.autoRetrieve ?? resolved.autoRetrieve,
     autoRetrieveMode: baseConfig.autoRetrieveMode ?? resolved.autoRetrieveMode,
     acknowledgeFirst: baseConfig.acknowledgeFirst ?? resolved.acknowledgeFirst ?? true,
+    notificationWebhookUrl: baseConfig.notificationWebhookUrl ?? resolved.notificationWebhookUrl,
     autoRetrieveCitation: resolved.autoRetrieveCitation,
     injectUsagePrompt: baseConfig.injectUsagePrompt ?? resolved.injectUsagePrompt,
     collapseWorking: resolved.collapseWorking,

@@ -26,6 +26,7 @@ import { clampInt } from './bounds.js'
 import { KnowledgeSearch, type SearchExecutionOptions } from './search.js'
 import { snapSliceEnd, snapSliceStart } from './text-safety.js'
 import { Config, resolveConfig, resolveConfigFor } from './config.js'
+import { webhookSinks, type NotificationSink } from './notify.js'
 import { embeddingBatchSize, embedWithMemoryFallback, isEmbeddingBatchLimitError, isEmbeddingOutOfMemory } from './embedding-batch.js'
 import { DirectorySyncScheduler } from './directory-sync-scheduler.js'
 import type { ConfigOverrides } from './domain.js'
@@ -4670,10 +4671,22 @@ export class KnowledgeService extends Service {
 
   /** Best-effort in-app notification for long-running work. */
   notify(userId: string, kind: string, title: string, body: string): void {
+    const payload = { id: crypto.randomUUID(), userId, kind, title, body, at: Date.now() }
     try {
-      this.requireStore().addNotification({ id: crypto.randomUUID(), userId, kind, title, body, at: Date.now() })
+      this.requireStore().addNotification(payload)
     } catch {
       // ignore
+    }
+    let sinks: NotificationSink[] = []
+    try {
+      sinks = webhookSinks(this.getConfig().notificationWebhookUrl)
+    } catch {
+      return
+    }
+    for (const sink of sinks) {
+      void sink.deliver(payload).catch(error => {
+        this.ctx.logger.warn(`knowledge: notification webhook failed: ${error instanceof Error ? error.message : String(error)}`)
+      })
     }
   }
 
