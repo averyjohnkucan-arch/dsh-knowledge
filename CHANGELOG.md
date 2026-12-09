@@ -1,39 +1,10 @@
-## 0.9.10
-
-- Refactor: removed the dead PaddleOCR child path and the `ppu-paddle-ocr` dependency. OvisOCR3 is the only recognition path; `/local-ocr/download` still serves legacy model files.
-- Test: packaged-install smoke passes install, boot, and official remove against a warm offline pnpm store.
-- Feat: source viewer renders the whole document as Markdown and shows a line badge on hover.
-- Feat: reindex jobs expose progress and ETA in the pipeline panel.
-- Feat: optional `notificationWebhookUrl` sink for completion notices.
-- Feat: admin recent-sign-ins history (`GET /knowledge/admin/auth-events`) and a usage-panel list.
-- Security: notification read is owner-only; sync document routes honor document access; a sync operator may cancel their own directory import; processor switching requires `settings`; `GET /default-base` hides unreadable bases; chunk page size is bounded.
-- Prompt: citations scale to the evidence and avoid repeating one source after every bullet in a section.
-- Tests: 864 passing (3 known environment failures).
-
-## 0.9.9
-
-- Fix: search queries use the OpenVINO worker, so `auto` runs query embeddings on the NPU instead of the ONNX CPU query process. `/knowledge/embeddings/status` reports the active device.
-- Fix: documentation now ships in the package (`docs/*.md`, release notes, screenshots) without internal specs.
-- Feat: `queuePosition` on `GET /knowledge/imports`.
-- Test: `scripts/verify-index.mjs` checks chunk and vector coverage and exits non-zero on gaps.
-- Docs: reranker device benchmark, verification log, updated local-embeddings guide.
-- Tests: 847 passing (4 known environment failures).
-
-## 0.9.8
-
-- NPU support: bundled Intel NPU userspace packages (`scripts/npu-driver/debs`, 1.39.1) and `install.sh`; `scripts/setup-local-embeddings.sh` prepares the OpenVINO runtime and model.
-- `localEmbeddingDevice` accepts `auto`, `npu`, `igpu`, `cpu`; `auto` sends single-text queries to the NPU, document batches to the Intel iGPU, and falls back to CPU. The discrete GPU is rejected in every mode.
-- Atomic document+chunk commits, guarded startup recovery, and a visible `chunklessDocumentCount` / pipeline warning.
-- Admin per-user enable/disable and storage ceilings; exhaustive `docs/FEATURES.md` and `docs/USAGE.md`; local embedding guide.
-
-## 0.9.7
-- Perf: bases above 400k chunks use a 1-bit coarse vector cache (Hamming candidates + exact rescan), keeping 50k-document libraries memory-bounded.
-- Memory: vector cache stores ids and vectors only; document cache capped at 1,000 entries.
-- Perf: vector caches tolerate 30 s of import writes before rebuilding, so interactive search stays usable during bulk indexing.
-- Fix: plugin manifest and packaged release notes match the package version.
-- Tests: 846 passing (3 known environment failures).
-
 # Changelog
+
+## 0.9.12
+
+- Feat: the first-run banner offers **Set up missing models**, which starts configured local embedding and reranker downloads plus the managed OCR install. `POST /knowledge/setup-ensure` is admin-only and returns the steps it started.
+- Fix: startup chunk repair skips documents marked `incomplete`, so interrupted-import recovery no longer collides with a second indexer.
+- Tests: 868 passing, 1 skipped. The panel interaction suite cannot load because jsdom is absent in this checkout.
 
 ## 0.9.11
 
