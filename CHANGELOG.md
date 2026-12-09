@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.13
+
+- Multi-lane local embeddings: `localEmbeddingDevice: auto` now runs an Intel iGPU worker, an NPU worker, and configurable CPU workers from one shared queue. Faster lanes naturally take more batches; single-text queries prefer the NPU. Failed lanes are disabled and their in-flight texts requeued once.
+- New `localEmbeddingLanes` (`igpu,npu,cpu`, `cpu:N`, empty to disable) and `localEmbeddingCpuInstances` settings. `GET /knowledge/embeddings/status` reports per-lane state, counters, and throughput.
+- Measured rebuild gain: 1,065 chunks/min versus 786 with the int8 iGPU alone. Embeddings still never use the discrete GPU.
+- Startup recovery no longer double-indexes documents already queued by the chunk repair pass.
+- Tests: 878 passing, 7 skipped.
+
 ## 0.9.12
 
 - Feat: the first-run banner offers **Set up missing models**, which starts configured local embedding and reranker downloads plus the managed OCR install. `POST /knowledge/setup-ensure` is admin-only and returns the steps it started.

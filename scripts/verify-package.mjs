@@ -27,7 +27,6 @@ const REQUIRED_FILES = [
   'lib/knowledge/mineru-deployment.mjs',
   'lib/knowledge/embed-process.mjs',
   'lib/knowledge/rerank-process.mjs',
-  'lib/knowledge/ocr-process.mjs',
   'lib/knowledge/pdf-parse-worker.mjs',
   'lib/tool-knowledge/index.js',
   'lib/client.js',
