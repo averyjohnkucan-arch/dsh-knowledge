@@ -1556,13 +1556,11 @@ never as filesystem paths.
 | `GET /knowledge/reindex/:jobId` | `read` + base access | none | Job record. |
 | `POST /knowledge/reindex/:jobId/cancel` | `settings` | none | `{cancelled: true}`. |
 | `GET /knowledge/notifications` | `read` | none | Current user's notifications, newest first, 50 default. `authMode: none` uses the `public` bucket. |
-| `POST /knowledge/notifications/:id/read` | `settings` (see below) | none | `{read: true}`. |
+| `POST /knowledge/notifications/:id/read` | `read` | none | `{read: true}`. Only the owner's row is updated. |
 
 Permission quirks that follow from the map, not from intent:
 
-- `POST /notifications/:id/read` requires `settings`, so a reader without it
-  cannot mark a notification read even though the GET is allowed. The settings
-  panel only shows notifications to `canConfigure` users.
+- The settings panel only shows notifications to `canConfigure` users.
 - `POST /import-directory/:jobId/cancel` and `POST /reindex/:jobId/cancel`
   require `settings` while the corresponding start routes require `sync` or
   `settings`. A sync-only operator can start a directory import with `sync` but
@@ -2284,7 +2282,6 @@ reranker, and device-aware scheduling as unshipped design work.
 | Base statistics in AD | Base stats and pipeline counts are not document-filtered. A reader who can see a base can infer hidden document and chunk counts, and pipeline active titles. |
 | Document sync ACL | `POST /documents/:id/rescan` and `PUT /documents/:id/sync-settings` require `sync` but do not check document read access, so a sync operator can act on a document they cannot read. |
 | UI permission gating | Settings gear, New group, group menus, and save buttons remain visible to readers without `settings`; their requests answer 403. `canConfigure` is true for a `policy`-only account, which then sees the admin usage panel load-failed. |
-| Notifications mark-read | `POST /notifications/:id/read` falls through to the `settings` permission while the GET is readable by any user. |
 | OCR page limits | The 100-page, 200-image, and raster budgets are on the deprecated Paddle/embedded-raster path. The Ovis request sends the whole PDF with only the 15-minute timer, and the plugin does not verify per-page completeness. |
 | Source viewer size | It fetches the full document payload and the first 2,000 chunks. A citation beyond chunk 2,000 shows the document from the top with no explanation. |
 | `getDocument` payload | With no `rawTextLimit`, the full `rawText` is returned; the 5M cap applies only when a limit is passed. |
