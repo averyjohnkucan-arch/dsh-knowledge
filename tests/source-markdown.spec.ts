@@ -1,0 +1,46 @@
+import { describe, expect, it } from 'vitest'
+import { escapeHtml, inlineMarkdown, renderMarkdown } from '../src/ui/client/source-markdown.js'
+
+describe('source markdown rendering', () => {
+  it('renders headings, paragraphs and lists with line ranges', () => {
+    const blocks = renderMarkdown('# Title\n\nFirst line\ncontinues here.\n\n- one\n- two')
+    expect(blocks).toHaveLength(3)
+    expect(blocks[0]).toMatchObject({ start: 1, end: 1 })
+    expect(blocks[0]!.html).toContain('<h1')
+    expect(blocks[1]).toMatchObject({ start: 3, end: 4 })
+    expect(blocks[1]!.html).toContain('First line continues here.')
+    expect(blocks[2]!.html).toContain('<ul')
+    expect(blocks[2]!.html).toContain('<li')
+  })
+
+  it('renders fenced code without interpreting markup', () => {
+    const blocks = renderMarkdown('```ts\nconst x = 1 < 2\n```')
+    expect(blocks).toHaveLength(1)
+    expect(blocks[0]!.html).toContain('<pre')
+    expect(blocks[0]!.html).toContain('const x = 1 &lt; 2')
+  })
+
+  it('renders blockquotes and tables', () => {
+    const quote = renderMarkdown('> quoted **text**')
+    expect(quote[0]!.html).toContain('<blockquote')
+    expect(quote[0]!.html).toContain('<strong>text</strong>')
+
+    const table = renderMarkdown('| A | B |\n| --- | --- |\n| 1 | 2 |')
+    expect(table[0]!.html).toContain('<table')
+    expect(table[0]!.html).toContain('<th')
+    expect(table[0]!.html).toContain('<td')
+  })
+
+  it('escapes html and only links http(s) urls', () => {
+    expect(escapeHtml('<script>alert(1)</script>')).toBe('&lt;script&gt;alert(1)&lt;/script&gt;')
+    expect(inlineMarkdown('[ok](https://example.com/a)')).toContain('href="https://example.com/a"')
+    expect(inlineMarkdown('[bad](javascript:alert(1))')).not.toContain('href="javascript')
+  })
+
+  it('formats inline code, bold and italics', () => {
+    const html = inlineMarkdown('use `a*b` and **bold** and *italic*')
+    expect(html).toContain('<code')
+    expect(html).toContain('<strong>bold</strong>')
+    expect(html).toContain('<em>italic</em>')
+  })
+})
