@@ -23,6 +23,7 @@ a[href*="/knowledge/documents/"][href*="raw?"]:not([href*="chunk="]){display:inl
 a[href*="/knowledge/documents/"][href*="raw?"]:not([href*="chunk="]):hover{text-decoration:underline}
 a.kb-original-link{display:inline-block;padding:.08em .4em;margin:0 .18em;border:1px solid #2563eb44;border-radius:.4em;color:#1d4ed8;background:#2563eb12;font-size:.78em;line-height:1.5;text-decoration:none}
 a.kb-original-link:hover{text-decoration:underline}
+.kb-line-badge{position:absolute;left:-44px;top:3px;font:11px/1.4 ui-monospace,monospace;color:#777;background:#fff;padding:1px 5px;border-radius:4px;border:1px solid #ddd;pointer-events:none}
 .kb-setup-banner{position:fixed;right:16px;bottom:16px;z-index:9999;max-width:340px;padding:10px 12px;border:1px solid #2563eb44;border-radius:10px;background:#ffffffee;box-shadow:0 8px 24px #0002;color:#111;font:12px/1.6 system-ui,sans-serif}
 `
 
@@ -100,6 +101,7 @@ export function KnowledgeSource(props: SourceProps): React.ReactElement {
   const [doc, setDoc] = useState<DocumentResponse | undefined>()
   const [chunk, setChunk] = useState<ChunkResponse | undefined>()
   const [error, setError] = useState<string | undefined>()
+  const [hoverLine, setHoverLine] = useState<number | undefined>()
 
   useEffect(() => {
     if (target === undefined) { setError('This citation is not a document source.'); return }
@@ -150,7 +152,7 @@ export function KnowledgeSource(props: SourceProps): React.ReactElement {
       {doc === undefined && error === undefined && <p style={{ padding: 12, opacity: .7 }}>Loading source…</p>}
       {doc !== undefined && view === undefined && <p style={{ padding: 12, opacity: .7 }}>This document has no stored text to preview.</p>}
       {view !== undefined && (
-        <div style={{ overflow: 'auto', padding: '14px 18px 32px', flex: 1, minHeight: 0, font: '14px/1.7 system-ui,sans-serif', color: '#111' }}>
+        <div style={{ overflow: 'auto', padding: '14px 18px 32px 64px', flex: 1, minHeight: 0, font: '14px/1.7 system-ui,sans-serif', color: '#111' }}>
           {view.blocks.map((block, index) => {
             const cited = block.end >= view.lineStart && block.start <= view.lineEnd
             const first = cited && (index === 0 || !(view.blocks[index - 1]!.end >= view.lineStart && view.blocks[index - 1]!.start <= view.lineEnd))
@@ -161,9 +163,13 @@ export function KnowledgeSource(props: SourceProps): React.ReactElement {
                 className={`kb-md-block${cited ? ' kb-cited' : ''}`}
                 data-line-start={block.start}
                 data-line-end={block.end}
-                style={{ padding: '2px 8px', borderRadius: 6 }}
-                dangerouslySetInnerHTML={{ __html: block.html }}
-              />
+                onMouseEnter={() => setHoverLine(block.start)}
+                onMouseLeave={() => setHoverLine(current => current === block.start ? undefined : current)}
+                style={{ position: 'relative', padding: '2px 8px', borderRadius: 6 }}
+              >
+                {hoverLine === block.start && <span className="kb-line-badge">L{block.start}</span>}
+                <div dangerouslySetInnerHTML={{ __html: block.html }} />
+              </div>
             )
           })}
         </div>
