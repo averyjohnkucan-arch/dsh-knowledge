@@ -2042,7 +2042,13 @@ export class KnowledgeService extends Service {
     const stats = this.stats(baseId)
     const docs = store.listDocuments(baseId)
     const byId = new Map(docs.map(doc => [doc.id, doc]))
-    const job = [...this.jobs.values()].filter(candidate => candidate.baseId === baseId).sort((a, b) => Number(a.done) - Number(b.done)).pop()
+    const jobs = [...this.jobs.values()].filter(candidate => candidate.baseId === baseId)
+    const latest = (kind: 'directory' | 'reindex'): typeof jobs[number] | undefined => jobs
+      .filter(candidate => candidate.kind === kind)
+      .sort((a, b) => Number(a.done) - Number(b.done))
+      .pop()
+    const job = latest('directory')
+    const reindexJob = latest('reindex')
     const active = [...this.processingProgress.entries()]
       .filter(([docId]) => byId.has(docId))
       .map(([docId, progress]) => ({ documentId: docId, title: byId.get(docId)?.title ?? docId, stage: progress.stage, progress: (progress as { progress?: number }).progress ?? 0 }))
@@ -2059,6 +2065,15 @@ export class KnowledgeService extends Service {
           return rate > 0 && !job.done ? Math.round((job.total - done) / rate) : null
         })(),
         errors: job.errors.slice(0, 50),
+      },
+      reindex: reindexJob === undefined ? null : {
+        imported: reindexJob.imported, total: reindexJob.total, current: reindexJob.current, done: reindexJob.done, cancelled: reindexJob.cancelled,
+        startedAt: reindexJob.startedAt,
+        etaSeconds: (() => {
+          const elapsed = Math.max(1, (Date.now() - reindexJob.startedAt) / 1000)
+          const rate = reindexJob.imported / elapsed
+          return rate > 0 && !reindexJob.done ? Math.round((reindexJob.total - reindexJob.imported) / rate) : null
+        })(),
       },
       embedding: {
         documents: stats.documentCount,

@@ -4,6 +4,7 @@ import type { JSX } from 'react'
 interface PipelineSnapshot {
   scanning: { total: number; done: boolean }
   import: null | { imported: number; skipped: number; doneCount: number; total: number; current: string; done: boolean; cancelled: boolean; startedAt: number; etaSeconds: number | null; errors: Array<{ file: string; error: string }> }
+  reindex: null | { imported: number; total: number; current: string; done: boolean; cancelled: boolean; startedAt: number; etaSeconds: number | null }
   embedding: { documents: number; chunks: number; embedded: boolean; dimensions?: number; chunkless: number }
   active: Array<{ documentId: string; title: string; stage: string; progress: number }>
 }
@@ -80,6 +81,14 @@ export function BasePipelinePanel({ baseId }: { baseId: string }): JSX.Element |
       <div style={{ fontSize: 12, fontWeight: 600, color: '#111827', marginBottom: 8 }}>Pipeline</div>
       <Line label="Scanning folders" detail={`${snapshot.scanning.total} files${job?.done ? ' · done' : ''}`} value={scanningPct} color="#6366f1" />
       <Line label="Importing documents" detail={job === null ? 'idle' : `${job.doneCount}/${job.total} (${job.total - job.doneCount} left)${formatEta(job.etaSeconds)}`} value={importPct} color="#2563eb" />
+      {snapshot.reindex !== null && !snapshot.reindex.done && (
+        <Line
+          label="Rebuilding index"
+          detail={`${snapshot.reindex.imported}/${snapshot.reindex.total} (${Math.max(0, snapshot.reindex.total - snapshot.reindex.imported)} left)${formatEta(snapshot.reindex.etaSeconds)}`}
+          value={snapshot.reindex.total === 0 ? 0 : snapshot.reindex.imported / snapshot.reindex.total * 100}
+          color="#8b5cf6"
+        />
+      )}
       <Line label="Extracting / OCR pages" detail={parsingActive.length > 0 ? `${parsingActive.length} active` : (job?.done ? 'idle' : 'waiting')} value={parsePct} color="#f59e0b" />
       <Line label="Vectorizing chunks" detail={`${snapshot.embedding.chunks} chunks${snapshot.embedding.embedded ? ' · embedded' : ''}`} value={embedPct} color="#10b981" />
       {current !== null && (
