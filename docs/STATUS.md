@@ -57,5 +57,5 @@
    chat queueing belong to the DSH LLM layer. The plugin reports search count
    and tokens, compute time, storage, per-user usage, and import/reindex queue
    position and ETA; it does not observe the two chat metrics.
-5. **Publishing**: `v0.9.9` is tagged locally but not pushed; GitHub publishing
-   needs credentials. The last published asset is `0.9.8`.
+5. **Publishing**: `v0.9.12` is published as a pre-release; final promotion is
+   gated on the remaining corpus and validation work. Older releases are intact.

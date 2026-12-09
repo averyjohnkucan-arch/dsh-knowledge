@@ -1,6 +1,6 @@
 # Using and operating dsh-knowledge
 
-This guide covers `dsh-knowledge` 0.9.10 on the `ovis-integration` branch. It is written for three readers:
+This guide covers `dsh-knowledge` 0.9.12 on the `ovis-integration` branch. It is written for three readers:
 
 - end users who import documents and ask questions in chat;
 - DSH administrators who install the plugin, manage models and OCR, and run a server;
@@ -14,9 +14,9 @@ The source of truth is the code in this checkout. Commands that were actually ru
 | --- | --- |
 | `pnpm run typecheck` | Passed |
 | `pnpm exec vitest run tests/config.spec.ts tests/working-collapse.spec.ts` | 28 tests passed |
-| `pnpm test` | 864 passed, 3 failed, 1 skipped; one suite failed to load because `jsdom` is absent. See [Tests and known environment failures](#96-tests-and-known-environment-failures) |
+| `pnpm test` | 868 passed, 7 skipped; the panel interaction suite skips itself when `jsdom` is absent. See [Tests and known environment failures](#96-tests-and-known-environment-failures) |
 | `pnpm run verify:workspace` | Passed, 5 explicit build decisions |
-| `pnpm run verify:package` | Passed, packed artifact verified for 0.9.10 |
+| `pnpm run verify:package` | Passed, packed artifact verified for 0.9.12 |
 | `pnpm run verify:release` | Failed on stale release metadata and README version strings. See [Known inconsistencies](#known-inconsistencies) |
 | Live `GET /knowledge/setup-status`, `GET /knowledge/ocr/install-status`, `GET /knowledge/bases`, `POST /knowledge/search` | Passed against the running DSH 0.2.2-rc.4 server on port 3095 |
 | Live `session/list` and `session/page` RPC | Passed; the request envelope and cookie handoff below are taken from that run |
@@ -44,7 +44,7 @@ The install commands below use the profile name `web`. Replace it if you use ano
 Fast path: one command writes the build approvals, installs the tarball, and adds the profile bundles.
 
 ```sh
-sh scripts/install-plugin.sh web dsh-knowledge-0.9.10.tgz
+sh scripts/install-plugin.sh web dsh-knowledge-0.9.12.tgz
 dsh web
 ```
 
