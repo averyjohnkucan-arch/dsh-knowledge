@@ -555,7 +555,7 @@ PDFs never call OCR.
 
 | Surface | Data |
 |---|---|
-| `GET /knowledge/pipeline?baseId=` | `scanning`, `import` job (counts, current file, ETA seconds, first 50 errors), `embedding` totals and chunkless count, `active` per-document stage and percentage. |
+| `GET /knowledge/pipeline?baseId=` | `scanning`, `import` job (counts, current file, ETA seconds, queue position, first 50 errors), `reindex` job (counts, current file, ETA seconds, queue position), `embedding` totals and chunkless count, `active` per-document stage and percentage. |
 | `GET /knowledge/imports` | All live and recent background jobs with base, kind, imported, skipped, total, current, error count, done, cancelled, start time, and `queuePosition` (1-based among active jobs by start time, null when finished). |
 | `GET /knowledge/indexing-status` | Live per-document phase (`parsing` or `embedding`), progress, current processing stage, lingering final progress for 60 s, and terminal failures for 10 minutes. |
 | `GET /knowledge/import-directory/:jobId` | One import job record. |
@@ -567,9 +567,11 @@ ETA in `pipelineSnapshot` is `round((total - done) / rate)` where rate is
 seconds as seconds, minutes, hours, or days.
 
 The pipeline panel polls every 2 seconds. It shows bars for scanning folders,
-importing documents, extracting/OCR pages, and vectorizing chunks; the current
-document; up to three failures; and a chunkless warning with a "Rebuild missing
-chunks" button that posts `damagedOnly: true`.
+importing documents, rebuilding the index, extracting/OCR pages, and vectorizing
+chunks; the current document; up to three failures; and a chunkless warning with
+a "Rebuild missing chunks" button that posts `damagedOnly: true`. When an import
+or rebuild is behind another active job, its detail line ends with
+`queue #N`.
 
 ### 2.13 Failure states
 

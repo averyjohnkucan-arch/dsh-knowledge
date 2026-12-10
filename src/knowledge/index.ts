@@ -2126,13 +2126,24 @@ export class KnowledgeService extends Service {
     const stats = this.stats(baseId)
     const docs = store.listDocuments(baseId)
     const byId = new Map(docs.map(doc => [doc.id, doc]))
-    const jobs = [...this.jobs.values()].filter(candidate => candidate.baseId === baseId)
-    const latest = (kind: 'directory' | 'reindex'): typeof jobs[number] | undefined => jobs
-      .filter(candidate => candidate.kind === kind)
-      .sort((a, b) => Number(a.done) - Number(b.done))
+    const jobs = [...this.jobs.entries()].filter(([, candidate]) => candidate.baseId === baseId)
+    const latest = (kind: 'directory' | 'reindex'): [string, (typeof jobs)[number][1]] | undefined => jobs
+      .filter(([, candidate]) => candidate.kind === kind)
+      .sort((a, b) => Number(a[1].done) - Number(b[1].done))
       .pop()
-    const job = latest('directory')
-    const reindexJob = latest('reindex')
+    const queued = jobs
+      .filter(([, candidate]) => !candidate.done && !candidate.cancelled)
+      .sort((a, b) => a[1].startedAt - b[1].startedAt)
+      .map(([jobId]) => jobId)
+    const queuePosition = (jobId: string | undefined): number | null => {
+      if (jobId === undefined) return null
+      const index = queued.indexOf(jobId)
+      return index < 0 ? null : index + 1
+    }
+    const importEntry = latest('directory')
+    const job = importEntry?.[1]
+    const reindexEntry = latest('reindex')
+    const reindexJob = reindexEntry?.[1]
     const active = [...this.processingProgress.entries()]
       .filter(([docId]) => byId.has(docId))
       .map(([docId, progress]) => ({ documentId: docId, title: byId.get(docId)?.title ?? docId, stage: progress.stage, progress: (progress as { progress?: number }).progress ?? 0 }))
@@ -2142,6 +2153,7 @@ export class KnowledgeService extends Service {
       import: job === undefined ? null : {
         imported: job.imported, skipped: job.skipped, doneCount: Math.max(job.imported + job.skipped, docs.length), total: job.total, current: job.current, done: job.done, cancelled: job.cancelled,
         startedAt: job.startedAt,
+        queuePosition: queuePosition(importEntry?.[0]),
         etaSeconds: (() => {
           const done = Math.max(job.imported + job.skipped, docs.length)
           const elapsed = Math.max(1, (Date.now() - job.startedAt) / 1000)
@@ -2153,6 +2165,7 @@ export class KnowledgeService extends Service {
       reindex: reindexJob === undefined ? null : {
         imported: reindexJob.imported, total: reindexJob.total, current: reindexJob.current, done: reindexJob.done, cancelled: reindexJob.cancelled,
         startedAt: reindexJob.startedAt,
+        queuePosition: queuePosition(reindexEntry?.[0]),
         etaSeconds: (() => {
           const elapsed = Math.max(1, (Date.now() - reindexJob.startedAt) / 1000)
           const rate = reindexJob.imported / elapsed
