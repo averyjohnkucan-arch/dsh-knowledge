@@ -26,8 +26,9 @@
   for interactive models), and CPU workers from a single queue. CPU lanes size themselves to
   `cores - localEmbeddingCpuReserve`, use four threads each, and get disjoint
   `taskset` ranges. Single-text queries prefer the NPU; bulk indexing lets
-  every lane compete. A failed lane is disabled and its in-flight texts are
-  requeued once. `POST /knowledge/embeddings/main-gpu` pauses the discrete
+  every lane compete. Search requests park the CPU lanes so the reranker gets
+  the reserved cores, and OCR parks the discrete lane. A failed lane is
+  disabled and its in-flight texts are requeued once. `POST /knowledge/embeddings/main-gpu` pauses the discrete
   lane for interactive GPU work. Status, per-lane counters, and throughput are
   exposed at `GET /knowledge/embeddings/status`. Measured during a rebuild:
   1,166 chunks/min across seven lanes versus 1,065 with four lanes and 786 on

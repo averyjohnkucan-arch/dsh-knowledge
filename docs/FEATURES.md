@@ -2236,7 +2236,10 @@ it recognizes scanned pages, so the plugin clears the main lane before the
 request starts and leaves it parked until the request returns; in-flight
 embedding batches are requeued. Concurrent OCR requests are reference-counted,
 so the lane stays parked until the last request returns. CPU, iGPU, and NPU
-lanes keep working, and `ocrActive` in the status response reports the state. The manual
+lanes keep working, and `ocrActive` in the status response reports the state.
+A search also parks the CPU lanes for the duration of the request so the
+cross-encoder rerank gets the reserved cores; `searchActive` reports it and
+the iGPU, NPU, and discrete-GPU lanes keep working. The manual
 `POST /knowledge/embeddings/main-gpu` pause still works independently.
 
 The model directory must be an OpenVINO IR export (`openvino_model.xml` plus

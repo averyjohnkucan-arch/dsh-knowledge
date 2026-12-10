@@ -19,6 +19,7 @@ was observed; unrun checks are listed separately rather than assumed.
 | 2026-12-09 | SIGKILL after rebuild | `kill -9` at 55,685 chunks; restart reported 55,685 chunks. Reindex resumed at 4,808 remaining |
 | 2026-12-09 | Multi-lane embedding | iGPU, NPU, and two CPU workers active; 1,065 chunks/min versus 786 on the int8 iGPU alone |
 | 2026-12-09 | Post-rebuild citation sample | Five threads × ten prompts through real DSH sessions: 50/50 answers contained knowledge-document citation links |
+| 2026-12-09 | Search parks CPU lanes | Live searches under matrix and rebuild load: 4.2–9.0 s end to end, rerank 2.8–5.3 s, versus 9–13 s before the pause |
 | 2026-12-09 | OCR parks the discrete-GPU lane | One-page raster upload: `ocrActive` true and `mainGpuAllowed` false within 3 s, held for the ~80 s OCR pass, resumed after completion |
 | 2026-12-09 | Interactive preemption | A real DSH model request parked CPU and GPU.1 lanes within 1 s and killed their in-flight batches; the turn going idle resumed them 2 s later, with iGPU/NPU work uninterrupted |
 | 2026-12-09 | Seven-lane embedding | iGPU, NPU, GPU.1, and five pinned CPU workers active together; 1,166 chunks/min versus 1,065 with four lanes |

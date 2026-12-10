@@ -131,6 +131,8 @@ export interface MultiLaneStatus {
   readonly mainGpuAllowed: boolean
   /** True while CPU and discrete-GPU bulk lanes are parked for a model request. */
   readonly interactivePaused: boolean
+  /** True while CPU bulk lanes are parked for a search rerank. */
+  readonly searchActive: boolean
   /** True while the discrete-GPU lane is parked for OCR. */
   readonly ocrActive: boolean
   /** Texts successfully embedded by the pool. */
@@ -488,6 +490,7 @@ export class MultiLaneEmbedder {
   private ocrPaused = false
   private interactiveMainPaused = false
   private cpuPaused = false
+  private searchPaused = false
   private lastDevice: string | undefined
   private totalTexts = 0
   private readonly completionWindow: Array<{ at: number; count: number }> = []
@@ -562,6 +565,20 @@ export class MultiLaneEmbedder {
     this.notify()
   }
 
+  /** Frees the CPU lanes for a search rerank; iGPU, NPU and the main lane keep working. */
+  setSearchActive(active: boolean): void {
+    if (this.searchPaused === active) return
+    this.searchPaused = active
+    if (active) {
+      for (const lane of this.lanes) {
+        if (lane.kind !== 'cpu' || !lane.busy || lane.preempted === true) continue
+        lane.preempted = true
+        lane.worker.interrupt('embedding lane preempted for a search rerank')
+      }
+    }
+    this.notify()
+  }
+
   /**
    * Drop bulk work from the discrete GPU and the CPU lanes for an interactive
    * model request. In-flight batches are discarded, not completed: their texts
@@ -622,6 +639,7 @@ export class MultiLaneEmbedder {
       mainGpuAllowed: !(this.mainPaused || this.interactiveMainPaused || this.ocrPaused),
       ocrActive: this.ocrPaused,
       interactivePaused: this.cpuPaused,
+      searchActive: this.searchPaused,
       texts: this.totalTexts,
       throughput: this.currentThroughput(),
     }
@@ -818,7 +836,11 @@ export class MultiLaneEmbedder {
 
   private async runLane(lane: Lane): Promise<void> {
     while (!this.disposed && lane.enabled) {
-      if ((lane.kind === 'main' || lane.kind === 'cpu') && this.cpuPaused) {
+      if (lane.kind === 'main' && this.cpuPaused) {
+        await this.waitForWork(250)
+        continue
+      }
+      if (lane.kind === 'cpu' && (this.cpuPaused || this.searchPaused)) {
         await this.waitForWork(250)
         continue
       }
@@ -880,7 +902,8 @@ export class MultiLaneEmbedder {
   private takeBatch(lane: Lane): Job[] {
     // Queue dGPU work while the lane is parked for interactive models/OCR.
     // The lane keeps its compiled worker; only new batches are withheld.
-    if ((lane.kind === 'main' || lane.kind === 'cpu') && this.cpuPaused) return []
+    if (lane.kind === 'main' && this.cpuPaused) return []
+    if (lane.kind === 'cpu' && (this.cpuPaused || this.searchPaused)) return []
     const npu = this.lanes.find(candidate => candidate.kind === 'npu' && candidate.enabled && candidate.qualified)
     const preferNpu = lane.kind !== 'npu' && npu !== undefined && !npu.busy && this.hasPending(this.queryQueue)
     const queues = preferNpu ? [this.bulkQueue] : [this.queryQueue, this.bulkQueue]

@@ -514,6 +514,10 @@ export class KnowledgeService extends Service {
     if (this.localEmbedder instanceof MultiLaneEmbedder) this.localEmbedder.setOcrActive(active)
   }
 
+  private setEmbeddingSearchActive(active: boolean): void {
+    if (this.localEmbedder instanceof MultiLaneEmbedder) this.localEmbedder.setSearchActive(active)
+  }
+
   beginInteractiveEmbedding(): { paused: boolean } {
     if (!(this.localEmbedder instanceof MultiLaneEmbedder)) return { paused: false }
     this.localEmbedder.preemptForInteractive()
@@ -4686,9 +4690,11 @@ export class KnowledgeService extends Service {
     execution: SearchExecutionOptions = {},
   ): Promise<SearchResult> {
     const startedAt = Date.now()
+    this.setEmbeddingSearchActive(true)
     try {
       return await this.searchAuthorizedInner(user, request, execution)
     } finally {
+      this.setEmbeddingSearchActive(false)
       this.store?.recordUsage(user?.id ?? 'service', 'search', Math.ceil(request.query.length / 4), Date.now() - startedAt)
     }
   }
