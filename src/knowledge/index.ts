@@ -503,6 +503,24 @@ export class KnowledgeService extends Service {
     return { allowed, supported: true }
   }
 
+  /**
+   * Park CPU and discrete-GPU bulk embedding before an interactive model call.
+   * In-flight batches are discarded and requeued so the model gets the cores and
+   * the card immediately; iGPU and NPU lanes keep working.
+   */
+  beginInteractiveEmbedding(): { paused: boolean } {
+    if (!(this.localEmbedder instanceof MultiLaneEmbedder)) return { paused: false }
+    this.localEmbedder.preemptForInteractive()
+    return { paused: true }
+  }
+
+  /** Resume bulk work after the interactive model call finishes. */
+  endInteractiveEmbedding(): { resumed: boolean } {
+    if (!(this.localEmbedder instanceof MultiLaneEmbedder)) return { resumed: false }
+    this.localEmbedder.resumeAfterInteractive()
+    return { resumed: true }
+  }
+
   private configureLocalEmbedding(): void {
     const config = this.getConfig()
     if (config.embeddingProvider !== 'local' || config.localEmbeddingDevice === 'cpu' || config.localEmbeddingDevice === undefined) {
@@ -651,6 +669,16 @@ export class KnowledgeService extends Service {
     this.processingQueue = new ProcessingQueue(Math.min(8, this.getConfig().importConcurrency ?? 2))
     void this.autoProvisionLocalModels()
     this.configureLocalEmbedding()
+    // A model request needs the discrete GPU and CPU cores immediately. Park
+    // bulk lanes for the request and resume when the turn goes idle.
+    const events = this.ctx as unknown as { on(name: string, listener: (...args: never[]) => unknown): unknown }
+    events.on('agent/request', ((_payload: unknown, next: () => unknown) => {
+      this.beginInteractiveEmbedding()
+      return next()
+    }) as never)
+    events.on('agent/status', ((payload: { status?: string }) => {
+      if (payload.status === 'idle') this.endInteractiveEmbedding()
+    }) as never)
     void this.repairChunklessDocuments()
     this.ctx.effect(() => () => disposeLocalRerankProcess(), 'knowledge: dispose local rerank process')
     this.ctx.effect(() => () => disposeOcrWorker(), 'knowledge: dispose OCR worker')

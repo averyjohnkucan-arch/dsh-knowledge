@@ -133,6 +133,19 @@ export class IgpuEmbedder {
     return { modelDir: this.options.modelDir, device: this.options.device, lastDevice: this.lastDevice }
   }
 
+  /**
+   * Stop the current worker and reject its in-flight requests so the lane can
+   * be rebuilt for the next batch. Unlike dispose(), the embedder stays usable:
+   * the next embed() spawns a fresh worker.
+   */
+  interrupt(reason: string): void {
+    this.failAll(new Error(reason))
+    const child = this.child
+    this.child = undefined
+    if (child === undefined || this.closed.has(child) || child.exitCode !== null || child.signalCode !== null) return
+    try { child.kill('SIGKILL') } catch { /* already gone */ }
+  }
+
   async dispose(): Promise<void> {
     this.disposed = true
     this.failAll(new Error('iGPU embedder disposed'))

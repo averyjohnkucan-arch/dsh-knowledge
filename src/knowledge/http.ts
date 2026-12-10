@@ -431,6 +431,12 @@ async function route(
     if (typeof body.allowed !== 'boolean') throw new InvalidRequestError('allowed must be a boolean')
     return service.setEmbeddingMainGpuAllowed(body.allowed)
   }
+  // Preempt or resume all bulk lanes (CPU + discrete GPU) around interactive
+  // work that needs those resources immediately.
+  if (segments[0] === 'embeddings' && segments[1] === 'interactive' && segments.length === 2 && method === 'POST') {
+    if (typeof body.active !== 'boolean') throw new InvalidRequestError('active must be a boolean')
+    return body.active ? service.beginInteractiveEmbedding() : service.endInteractiveEmbedding()
+  }
   // /usage and /usage/timeseries — admin metering. The default permission map
   // already requires `settings`, but keep the guard explicit: this data spans
   // every user and base, and a future read-only route edit must not expose it.

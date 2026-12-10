@@ -118,6 +118,8 @@ export interface MultiLaneStatus {
   readonly lanes: readonly MultiLaneLaneStatus[]
   /** False while the discrete GPU lane is parked for interactive work. */
   readonly mainGpuAllowed: boolean
+  /** True while CPU and discrete-GPU bulk lanes are parked for a model request. */
+  readonly interactivePaused: boolean
   /** Texts successfully embedded by the pool. */
   readonly texts: number
   /** Recent texts/second over the same short sliding window as the lanes. */
@@ -177,6 +179,7 @@ interface Lane extends EmbeddingLaneDescriptor {
   calibrated: boolean
   cosine?: number
   busy: boolean
+  preempted?: boolean
   pending: number
   completed: number
   readonly completionWindow: Array<{ at: number; count: number }>
@@ -469,6 +472,7 @@ export class MultiLaneEmbedder {
   private liveFailure: Error | undefined
   private disposed = false
   private mainPaused = false
+  private cpuPaused = false
   private lastDevice: string | undefined
   private totalTexts = 0
   private readonly completionWindow: Array<{ at: number; count: number }> = []
@@ -525,6 +529,33 @@ export class MultiLaneEmbedder {
     this.setMainGpuAllowed(false)
   }
 
+  /**
+   * Drop bulk work from the discrete GPU and the CPU lanes for an interactive
+   * model request. In-flight batches are discarded, not completed: their texts
+   * go back to the queue and are picked up by the iGPU/NPU lanes or by the
+   * paused lanes once the request finishes. A model call needs both the
+   * dedicated GPU and CPU cores immediately, so finishing a batch first is not
+   * acceptable.
+   */
+  preemptForInteractive(): void {
+    this.cpuPaused = true
+    this.setMainGpuAllowed(false)
+    for (const lane of this.lanes) {
+      if ((lane.kind !== 'main' && lane.kind !== 'cpu') || !lane.busy || lane.preempted === true) continue
+      lane.preempted = true
+      lane.worker.interrupt('embedding lane preempted for an interactive model')
+    }
+    this.notify()
+  }
+
+  /** Resume bulk work on the discrete GPU and CPU lanes after a model request. */
+  resumeAfterInteractive(): void {
+    if (!this.cpuPaused && !this.mainPaused) return
+    this.cpuPaused = false
+    this.setMainGpuAllowed(true)
+    this.notify()
+  }
+
   resumeMainGpu(): void {
     this.setMainGpuAllowed(true)
   }
@@ -556,6 +587,7 @@ export class MultiLaneEmbedder {
         }
       }),
       mainGpuAllowed: !this.mainPaused,
+      interactivePaused: this.cpuPaused,
       texts: this.totalTexts,
       throughput: this.currentThroughput(),
     }
@@ -752,6 +784,10 @@ export class MultiLaneEmbedder {
 
   private async runLane(lane: Lane): Promise<void> {
     while (!this.disposed && lane.enabled) {
+      if ((lane.kind === 'main' || lane.kind === 'cpu') && this.cpuPaused) {
+        await this.waitForWork(250)
+        continue
+      }
       if (!this.hasPendingWork()) {
         await this.waitForWork()
         continue
@@ -788,6 +824,11 @@ export class MultiLaneEmbedder {
         }
         this.completeBatch(lane, batch, vectors)
       } catch (error) {
+        if (lane.preempted === true) {
+          lane.preempted = false
+          for (const job of batch) if (!job.call.settled) this.enqueue(job)
+          continue
+        }
         this.handleLaneFailure(lane, batch, error)
       } finally {
         lane.pending -= batch.length
@@ -805,7 +846,7 @@ export class MultiLaneEmbedder {
   private takeBatch(lane: Lane): Job[] {
     // Queue dGPU work while the lane is parked for interactive models/OCR.
     // The lane keeps its compiled worker; only new batches are withheld.
-    if (lane.kind === 'main' && this.mainPaused) return []
+    if ((lane.kind === 'main' || lane.kind === 'cpu') && this.cpuPaused) return []
     const npu = this.lanes.find(candidate => candidate.kind === 'npu' && candidate.enabled && candidate.qualified)
     const preferNpu = lane.kind !== 'npu' && npu !== undefined && !npu.busy && this.hasPending(this.queryQueue)
     const queues = preferNpu ? [this.bulkQueue] : [this.queryQueue, this.bulkQueue]

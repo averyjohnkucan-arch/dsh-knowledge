@@ -1,3 +1,12 @@
+## 0.9.16
+
+- Interactive preemption: a DSH `agent/request` immediately parks the CPU and
+  discrete-GPU bulk lanes and kills their in-flight batches, requeueing those
+  texts; iGPU/NPU lanes keep working and `agent/status` idle resumes the parked
+  lanes. `POST /knowledge/embeddings/interactive` exposes the same switch.
+- Tests: 891 passing, 7 skipped; `auth-http` cleanup can flake under parallel
+  load (`ENOTEMPTY`) and passes alone.
+
 ## 0.9.15
 
 - Accelerator lanes are calibrated against the CPU reference; cosine below 0.99

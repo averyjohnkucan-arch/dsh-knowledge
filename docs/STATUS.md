@@ -1,4 +1,4 @@
-# Status — 2026-12-09 (0.9.15 pre-release)
+# Status — 2026-12-09 (0.9.16 pre-release)
 
 ## Shipped and verified
 

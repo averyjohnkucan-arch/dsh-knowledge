@@ -18,6 +18,7 @@ was observed; unrun checks are listed separately rather than assumed.
 | 2026-12-09 | One-command install | `scripts/install-plugin.sh kbtest ./dsh-knowledge-0.9.10.tgz` in an empty `DSH_HOME` installed offline with build approvals and resolved `dsh-knowledge/knowledge` |
 | 2026-12-09 | SIGKILL after rebuild | `kill -9` at 55,685 chunks; restart reported 55,685 chunks. Reindex resumed at 4,808 remaining |
 | 2026-12-09 | Multi-lane embedding | iGPU, NPU, and two CPU workers active; 1,065 chunks/min versus 786 on the int8 iGPU alone |
+| 2026-12-09 | Interactive preemption | A real DSH model request parked CPU and GPU.1 lanes within 1 s and killed their in-flight batches; the turn going idle resumed them 2 s later, with iGPU/NPU work uninterrupted |
 | 2026-12-09 | Seven-lane embedding | iGPU, NPU, GPU.1, and five pinned CPU workers active together; 1,166 chunks/min versus 1,065 with four lanes |
 | 2026-12-09 | Mixed text and scan PDF | 11-page PDF, 10 text pages plus one raster sentinel: all text retained and the raster page recognized without a text layer |
 | 2026-12-09 | Citation integrity after rebuild | 250 lexical + 50 hybrid queries: every top hit had an existing document and chunk, and chunk text matched the stored raw text |

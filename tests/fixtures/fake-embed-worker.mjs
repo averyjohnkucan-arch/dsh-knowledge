@@ -62,12 +62,18 @@ process.stdin.on('data', chunk => {
       // components so the lane stays valid but points to another vector space.
       return process.env.FAKE_EMBED_DIVERGE_DEVICE === device ? [vector[1], vector[0]] : vector
     })
-    reply({
+    const send = () => reply({
       id: request.id,
       vectors,
       dims: vectors[0]?.length ?? 0,
       device: device === 'igpu' ? 'GPU.0' : device === 'main' ? 'GPU.1' : device.toUpperCase(),
     })
+    // Preemption tests need a worker that is mid-batch and can be killed.
+    if (process.env.FAKE_EMBED_HOLD_DEVICE === device && texts.some(text => text.includes('__hold__'))) {
+      setTimeout(send, 3_000)
+      continue
+    }
+    send()
   }
 })
 process.stdin.on('end', () => process.exit(0))

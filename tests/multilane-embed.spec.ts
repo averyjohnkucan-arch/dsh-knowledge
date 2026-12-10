@@ -399,6 +399,25 @@ describe('MultiLaneEmbedder', () => {
     expect(warnings.some(message => message.includes('GPU.1'))).toBe(true)
   })
 
+  it('drops in-flight CPU work when an interactive request preempts the pool', async () => {
+    const { pool } = await poolFor('cpu:1', {
+      env: { FAKE_EMBED_HOLD_DEVICE: 'cpu' },
+      timeoutMs: 10_000,
+    })
+    const pending = pool.embed(['__hold__ 1', '2', '3', '4', '5', '6', '7', '8'])
+    await new Promise(resolve => setTimeout(resolve, 300))
+    pool.preemptForInteractive()
+    expect(pool.status().interactivePaused).toBe(true)
+    let settled = false
+    void pending.then(() => { settled = true }, () => { settled = true })
+    await new Promise(resolve => setTimeout(resolve, 500))
+    expect(settled).toBe(false)
+    pool.resumeAfterInteractive()
+    const vectors = await pending
+    expect(vectors.map(vector => vector[0])).toEqual([2, 3, 4, 5, 6, 7, 8, 9])
+    expect(pool.status().interactivePaused).toBe(false)
+  })
+
   it('skips the memory probe when the reserve is zero', async () => {
     let calls = 0
     const { pool } = await poolFor('main', {
