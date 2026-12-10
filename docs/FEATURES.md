@@ -2185,7 +2185,10 @@ worker processes:
   is true; the worker accepts `GPU.1` only with `DSH_KNOWLEDGE_ALLOW_MAIN_GPU=1`.
   Before pulling each batch it reads free GPU memory from `nvidia-smi` (cached
   5 s) and queues work while below `localEmbeddingMainGpuMinFreeMiB` (default
-  2048 MiB), protecting OCR and interactive workloads;
+  2048 MiB), protecting OCR and interactive workloads. The default is true
+  because the operator asked bulk embedding to use the discrete GPU alongside
+  the other lanes; set `localEmbeddingMainGpu: false` to reserve the card for
+  interactive models;
 - CPU workers with batch 8. Each worker uses `localEmbeddingCpuThreads` threads
   (default 4) and gets a disjoint `taskset` core range. The count is
   `floor((cores - localEmbeddingCpuReserve) / threads)`, capped at 16, so the
