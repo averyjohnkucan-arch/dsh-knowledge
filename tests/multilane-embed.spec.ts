@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
-import { MultiLaneEmbedder, resolveEmbeddingCpuTopology, resolveEmbeddingLaneDescriptors } from '../src/knowledge/multilane-embed.js'
+import { MultiLaneEmbedder, resolveEmbeddingCpuTopology, resolveEmbeddingLaneDescriptors, shouldPreemptForProvider } from '../src/knowledge/multilane-embed.js'
 
 const workerPath = fileURLToPath(new URL('./fixtures/fake-embed-worker.mjs', import.meta.url))
 
@@ -416,6 +416,17 @@ describe('MultiLaneEmbedder', () => {
     const vectors = await pending
     expect(vectors.map(vector => vector[0])).toEqual([2, 3, 4, 5, 6, 7, 8, 9])
     expect(pool.status().interactivePaused).toBe(false)
+  })
+
+  it('preempts only for providers that run on this machine', () => {
+    expect(shouldPreemptForProvider('ollama')).toBe(true)
+    expect(shouldPreemptForProvider(' Local ')).toBe(true)
+    expect(shouldPreemptForProvider('llama.cpp')).toBe(true)
+    expect(shouldPreemptForProvider('vllm')).toBe(true)
+    expect(shouldPreemptForProvider('lmstudio')).toBe(true)
+    expect(shouldPreemptForProvider('deepseek-official')).toBe(false)
+    expect(shouldPreemptForProvider('openai')).toBe(false)
+    expect(shouldPreemptForProvider(undefined)).toBe(false)
   })
 
   it('keeps a manual main-GPU pause after interactive work resumes', async () => {

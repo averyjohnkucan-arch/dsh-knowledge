@@ -46,7 +46,7 @@ import {
   setLocalEmbedOverride,
 } from './embed.js'
 import { IgpuEmbedder, defaultIgpuWorkerPath, resolveIgpuModelDir, resolveIgpuPython } from './igpu-embed.js'
-import { MultiLaneEmbedder, type MultiLaneLaneStatus } from './multilane-embed.js'
+import { MultiLaneEmbedder, shouldPreemptForProvider, type MultiLaneLaneStatus } from './multilane-embed.js'
 import type { LocalModelStatus } from './embed.js'
 import { cancelLocalModelDownload, deleteLocalModel, downloadLocalModel, hasActiveLocalRerankDownload, listLocalModels, LOCAL_MODELS, registerCustomLocalReranker, selfTestLocalModel } from './localModels.js'
 import type { LocalModelSummary } from './localModels.js'
@@ -672,9 +672,12 @@ export class KnowledgeService extends Service {
     // A model request needs the discrete GPU and CPU cores immediately. Park
     // bulk lanes for the request and resume when the turn goes idle.
     const events = this.ctx as unknown as { on(name: string, listener: (...args: never[]) => unknown): unknown }
-    events.on('agent/request', ((_payload: unknown, next: () => unknown) => {
-      this.beginInteractiveEmbedding()
-      return next()
+    events.on('agent/request', (async (_payload: unknown, next: () => Promise<{ provider?: string } | undefined>) => {
+      const selected = await next()
+      // Only a local model actually needs this machine's GPU and cores. Remote
+      // providers (DeepSeek's API, for example) must not interrupt indexing.
+      if (shouldPreemptForProvider(selected?.provider)) this.beginInteractiveEmbedding()
+      return selected
     }) as never)
     events.on('agent/status', ((payload: { status?: string }) => {
       if (payload.status === 'idle') this.endInteractiveEmbedding()
