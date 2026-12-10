@@ -1,4 +1,4 @@
-# Status — 2026-12-09 (0.9.17 pre-release)
+# Status — 2026-12-09 (0.9.18 pre-release)
 
 ## Shipped and verified
 
@@ -51,7 +51,7 @@
 - **Install**: fresh profile installs without interactive build approval using
   only the documented `allowBuilds` entries; packaged install → boot → base →
   import → search verified. Uninstall round-trip passes.
-- **Tests**: 894 pass, 7 skipped. The panel interaction suite and one
+- **Tests**: 896 pass, 7 skipped. The panel interaction suite and one
   platform-specific case are skipped when their harnesses are unavailable.
 
 ## Open work
@@ -72,5 +72,5 @@
 5. **OCR device fallback**: OvisOCR3 runs on CUDA only. When the discrete GPU
    is busy or below the free-memory reserve, OCR waits instead of switching to
    the iGPU or CPU. Recognition there would need a different engine.
-6. **Publishing**: `v0.9.17` is published as a pre-release; final promotion is
+6. **Publishing**: `v0.9.18` is published as a pre-release; final promotion is
    gated on the remaining corpus and validation work. Older releases are intact.

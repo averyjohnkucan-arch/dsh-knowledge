@@ -1,3 +1,9 @@
+## 0.9.18
+
+- Search and OCR yield CPU/discrete-GPU embedding lanes while they run; `searchActive`/`ocrActive` report state.
+- Import and reindex progress show queue positions.
+- Tests: 896 passing, 7 skipped.
+
 ## 0.9.17
 
 - Preempt bulk embedding only for local model providers; remote model requests
