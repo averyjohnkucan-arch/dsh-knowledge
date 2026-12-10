@@ -474,6 +474,7 @@ export class KnowledgeService extends Service {
 
   /** Route local embeddings through the Intel iGPU (or the multi-lane pool). */
   private localEmbedder: IgpuEmbedder | MultiLaneEmbedder | undefined
+  private activeOcrRequests = 0
 
   embeddingStatus(): {
     configured: string
@@ -674,7 +675,10 @@ export class KnowledgeService extends Service {
     this.processingQueue = new ProcessingQueue(Math.min(8, this.getConfig().importConcurrency ?? 2))
     void this.autoProvisionLocalModels()
     this.configureLocalEmbedding()
-    setOcrActivityListener(active => { this.setEmbeddingOcrActive(active) })
+    setOcrActivityListener(active => {
+      this.activeOcrRequests = Math.max(0, this.activeOcrRequests + (active ? 1 : -1))
+      this.setEmbeddingOcrActive(this.activeOcrRequests > 0)
+    })
     // A model request needs the discrete GPU and CPU cores immediately. Park
     // bulk lanes for the request and resume when the turn goes idle.
     const events = this.ctx as unknown as { on(name: string, listener: (...args: never[]) => unknown): unknown }
