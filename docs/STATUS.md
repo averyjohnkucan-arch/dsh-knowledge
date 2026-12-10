@@ -1,4 +1,4 @@
-# Status — 2026-12-09 (0.9.16 pre-release)
+# Status — 2026-12-09 (0.9.17 pre-release)
 
 ## Shipped and verified
 
@@ -49,7 +49,7 @@
 - **Install**: fresh profile installs without interactive build approval using
   only the documented `allowBuilds` entries; packaged install → boot → base →
   import → search verified. Uninstall round-trip passes.
-- **Tests**: 892 pass, 7 skipped. The panel interaction suite and one
+- **Tests**: 894 pass, 7 skipped. The panel interaction suite and one
   platform-specific case are skipped when their harnesses are unavailable.
 
 ## Open work

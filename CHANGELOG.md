@@ -1,3 +1,11 @@
+## 0.9.17
+
+- Preempt bulk embedding only for local model providers; remote model requests
+  no longer interrupt indexing.
+- Keep a manual main-GPU pause across interactive requests.
+- Retry auth-store cleanup under parallel load.
+- Tests: 894 passing, 7 skipped.
+
 ## 0.9.16
 
 - Interactive preemption: a DSH `agent/request` immediately parks the CPU and
