@@ -472,6 +472,7 @@ export class MultiLaneEmbedder {
   private liveFailure: Error | undefined
   private disposed = false
   private mainPaused = false
+  private interactiveMainPaused = false
   private cpuPaused = false
   private lastDevice: string | undefined
   private totalTexts = 0
@@ -539,7 +540,7 @@ export class MultiLaneEmbedder {
    */
   preemptForInteractive(): void {
     this.cpuPaused = true
-    this.setMainGpuAllowed(false)
+    this.interactiveMainPaused = true
     for (const lane of this.lanes) {
       if ((lane.kind !== 'main' && lane.kind !== 'cpu') || !lane.busy || lane.preempted === true) continue
       lane.preempted = true
@@ -550,9 +551,9 @@ export class MultiLaneEmbedder {
 
   /** Resume bulk work on the discrete GPU and CPU lanes after a model request. */
   resumeAfterInteractive(): void {
-    if (!this.cpuPaused && !this.mainPaused) return
+    if (!this.cpuPaused && !this.interactiveMainPaused) return
     this.cpuPaused = false
-    this.setMainGpuAllowed(true)
+    this.interactiveMainPaused = false
     this.notify()
   }
 
@@ -568,7 +569,7 @@ export class MultiLaneEmbedder {
       device: this.options.device ?? 'auto',
       lastDevice: this.lastDevice,
       lanes: this.lanes.map(lane => {
-        const paused = lane.kind === 'main' && this.mainPaused
+        const paused = lane.kind === 'main' && (this.mainPaused || this.interactiveMainPaused)
         const blockedReason = paused ? 'main GPU paused for interactive work' : lane.blockedReason
         return {
           device: lane.device,
@@ -586,7 +587,7 @@ export class MultiLaneEmbedder {
           ...(lane.lastError !== undefined ? { lastError: lane.lastError } : {}),
         }
       }),
-      mainGpuAllowed: !this.mainPaused,
+      mainGpuAllowed: !(this.mainPaused || this.interactiveMainPaused),
       interactivePaused: this.cpuPaused,
       texts: this.totalTexts,
       throughput: this.currentThroughput(),
@@ -683,7 +684,7 @@ export class MultiLaneEmbedder {
     // Fill the admission cache before the first batch so the main lane can
     // compete for it instead of yielding to CPU/iGPU while nvidia-smi runs.
     const mainLane = live.find(lane => lane.kind === 'main')
-    if (mainLane !== undefined && !this.mainPaused) {
+    if (mainLane !== undefined && !(this.mainPaused || this.interactiveMainPaused)) {
       this.applyMainAdmission(mainLane, await this.mainAdmission.check())
       if (this.disposed) throw new Error('multi-lane embedder disposed')
     }
@@ -793,7 +794,7 @@ export class MultiLaneEmbedder {
         continue
       }
       if (lane.kind === 'main') {
-        if (this.mainPaused) {
+        if (this.mainPaused || this.interactiveMainPaused) {
           await this.waitForWork()
           continue
         }

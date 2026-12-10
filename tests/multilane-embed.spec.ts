@@ -418,6 +418,17 @@ describe('MultiLaneEmbedder', () => {
     expect(pool.status().interactivePaused).toBe(false)
   })
 
+  it('keeps a manual main-GPU pause after interactive work resumes', async () => {
+    const { pool } = await poolFor('igpu,cpu:1')
+    pool.pauseMainGpu()
+    expect(pool.status().mainGpuAllowed).toBe(false)
+    pool.preemptForInteractive()
+    pool.resumeAfterInteractive()
+    expect(pool.status().mainGpuAllowed).toBe(false)
+    pool.setMainGpuAllowed(true)
+    expect(pool.status().mainGpuAllowed).toBe(true)
+  })
+
   it('skips the memory probe when the reserve is zero', async () => {
     let calls = 0
     const { pool } = await poolFor('main', {
