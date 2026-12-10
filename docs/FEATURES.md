@@ -2212,7 +2212,7 @@ dead the embed call rejects. Disposal kills all children. The parent applies a
 300 s per-request timeout per lane.
 
 `GET /knowledge/embeddings/status` reports `configured`, `modelDir`, `device`,
-`lastDevice`, `interactivePaused`, `lanes[]{device, enabled, qualified, calibrated,
+`lastDevice`, `interactivePaused`, `ocrActive`, `lanes[]{device, enabled, qualified, calibrated,
 cosine?, pending, completed, lastError?, blockedReason?, freeMiB?}`, `texts`, and
 `throughput` (texts per second, exponential moving average). `localEmbeddingDevice` set to `cpu`, `igpu`, or `npu` restricts the
 pool to that device; any other explicit mode uses the single-device worker from
@@ -2228,6 +2228,13 @@ without waiting for a batch to finish. The iGPU and NPU lanes keep working, and
 DeepSeek's API do not interrupt indexing. `POST /knowledge/embeddings/interactive` body `{"active": true}`
 or `{"active": false}` exposes the same switch for OCR or other callers.
 Invalidated batches are retried; no result is silently dropped.
+
+OCR parks the `GPU.1` lane as well. The Ovis worker owns the discrete GPU while
+it recognizes scanned pages, so the plugin clears the main lane before the
+request starts and leaves it parked until the request returns; in-flight
+embedding batches are requeued. CPU, iGPU, and NPU lanes keep working, and
+`ocrActive` in the status response reports the state. The manual
+`POST /knowledge/embeddings/main-gpu` pause still works independently.
 
 The model directory must be an OpenVINO IR export (`openvino_model.xml` plus
 tokenizer and config files). The plugin does not convert ONNX to IR; that is an

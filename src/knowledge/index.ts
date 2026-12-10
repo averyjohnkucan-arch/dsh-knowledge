@@ -62,7 +62,7 @@ import type { AuthStatus, Permission, SessionUser } from './auth/session.js'
 import * as authSession from './auth/session.js'
 import { originalCitationFor, type OriginalSourceCitation } from './citations.js'
 import { SUPPORTED_DOCUMENT_EXTENSIONS, disposePdfParseWorker, extensionOf, mimeTypeForFileName } from './parse.js'
-import { disposeOvis, resetOvisInstallCache } from './ovis.js'
+import { disposeOvis, resetOvisInstallCache, setOcrActivityListener } from './ovis.js'
 import {
   GraphClient,
   sharePointItemDigest,
@@ -508,6 +508,11 @@ export class KnowledgeService extends Service {
    * In-flight batches are discarded and requeued so the model gets the cores and
    * the card immediately; iGPU and NPU lanes keep working.
    */
+  /** Parks the discrete-GPU lane while OCR owns the card. */
+  setEmbeddingOcrActive(active: boolean): void {
+    if (this.localEmbedder instanceof MultiLaneEmbedder) this.localEmbedder.setOcrActive(active)
+  }
+
   beginInteractiveEmbedding(): { paused: boolean } {
     if (!(this.localEmbedder instanceof MultiLaneEmbedder)) return { paused: false }
     this.localEmbedder.preemptForInteractive()
@@ -669,6 +674,7 @@ export class KnowledgeService extends Service {
     this.processingQueue = new ProcessingQueue(Math.min(8, this.getConfig().importConcurrency ?? 2))
     void this.autoProvisionLocalModels()
     this.configureLocalEmbedding()
+    setOcrActivityListener(active => { this.setEmbeddingOcrActive(active) })
     // A model request needs the discrete GPU and CPU cores immediately. Park
     // bulk lanes for the request and resume when the turn goes idle.
     const events = this.ctx as unknown as { on(name: string, listener: (...args: never[]) => unknown): unknown }

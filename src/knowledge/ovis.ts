@@ -244,6 +244,13 @@ function gpuFreeMiB(): Promise<number | undefined> {
   })
 }
 
+let ocrActivityListener: ((active: boolean) => void) | undefined
+
+/** Lets the host park GPU bulk lanes while an OCR request runs. */
+export function setOcrActivityListener(listener: ((active: boolean) => void) | undefined): void {
+  ocrActivityListener = listener
+}
+
 export async function ovisOcrPdfText(bytes: Uint8Array): Promise<string> {
   const install = findOvisInstall()
   if (install === undefined) {
@@ -256,12 +263,15 @@ export async function ovisOcrPdfText(bytes: Uint8Array): Promise<string> {
   }
   worker ??= new OvisWorker(install)
   try {
+    ocrActivityListener?.(true)
     const result = await worker.recognize(bytes)
     return result.pages.map(page => page.text.trim()).filter(Boolean).join('\n\n')
   } catch (error) {
     worker.dispose()
     worker = undefined
     throw ocrError('ocr_failed', error instanceof Error ? error.message : String(error))
+  } finally {
+    ocrActivityListener?.(false)
   }
 }
 

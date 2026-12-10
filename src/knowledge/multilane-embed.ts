@@ -131,6 +131,8 @@ export interface MultiLaneStatus {
   readonly mainGpuAllowed: boolean
   /** True while CPU and discrete-GPU bulk lanes are parked for a model request. */
   readonly interactivePaused: boolean
+  /** True while the discrete-GPU lane is parked for OCR. */
+  readonly ocrActive: boolean
   /** Texts successfully embedded by the pool. */
   readonly texts: number
   /** Recent texts/second over the same short sliding window as the lanes. */
@@ -483,6 +485,7 @@ export class MultiLaneEmbedder {
   private liveFailure: Error | undefined
   private disposed = false
   private mainPaused = false
+  private ocrPaused = false
   private interactiveMainPaused = false
   private cpuPaused = false
   private lastDevice: string | undefined
@@ -542,6 +545,24 @@ export class MultiLaneEmbedder {
   }
 
   /**
+   * Pause the discrete-GPU lane while OCR runs. Unlike the manual pause this
+   * resets by itself, and unlike interactive preemption it leaves CPU lanes
+   * alone because OCR needs the card, not every core.
+   */
+  setOcrActive(active: boolean): void {
+    if (this.ocrPaused === active) return
+    this.ocrPaused = active
+    if (active) {
+      for (const lane of this.lanes) {
+        if (lane.kind !== 'main' || !lane.busy || lane.preempted === true) continue
+        lane.preempted = true
+        lane.worker.interrupt('embedding lane preempted for OCR')
+      }
+    }
+    this.notify()
+  }
+
+  /**
    * Drop bulk work from the discrete GPU and the CPU lanes for an interactive
    * model request. In-flight batches are discarded, not completed: their texts
    * go back to the queue and are picked up by the iGPU/NPU lanes or by the
@@ -580,7 +601,7 @@ export class MultiLaneEmbedder {
       device: this.options.device ?? 'auto',
       lastDevice: this.lastDevice,
       lanes: this.lanes.map(lane => {
-        const paused = lane.kind === 'main' && (this.mainPaused || this.interactiveMainPaused)
+        const paused = lane.kind === 'main' && (this.mainPaused || this.interactiveMainPaused || this.ocrPaused)
         const blockedReason = paused ? 'main GPU paused for interactive work' : lane.blockedReason
         return {
           device: lane.device,
@@ -598,7 +619,8 @@ export class MultiLaneEmbedder {
           ...(lane.lastError !== undefined ? { lastError: lane.lastError } : {}),
         }
       }),
-      mainGpuAllowed: !(this.mainPaused || this.interactiveMainPaused),
+      mainGpuAllowed: !(this.mainPaused || this.interactiveMainPaused || this.ocrPaused),
+      ocrActive: this.ocrPaused,
       interactivePaused: this.cpuPaused,
       texts: this.totalTexts,
       throughput: this.currentThroughput(),
@@ -695,7 +717,7 @@ export class MultiLaneEmbedder {
     // Fill the admission cache before the first batch so the main lane can
     // compete for it instead of yielding to CPU/iGPU while nvidia-smi runs.
     const mainLane = live.find(lane => lane.kind === 'main')
-    if (mainLane !== undefined && !(this.mainPaused || this.interactiveMainPaused)) {
+    if (mainLane !== undefined && !(this.mainPaused || this.interactiveMainPaused || this.ocrPaused)) {
       this.applyMainAdmission(mainLane, await this.mainAdmission.check())
       if (this.disposed) throw new Error('multi-lane embedder disposed')
     }
@@ -805,7 +827,7 @@ export class MultiLaneEmbedder {
         continue
       }
       if (lane.kind === 'main') {
-        if (this.mainPaused || this.interactiveMainPaused) {
+        if (this.mainPaused || this.interactiveMainPaused || this.ocrPaused) {
           await this.waitForWork()
           continue
         }

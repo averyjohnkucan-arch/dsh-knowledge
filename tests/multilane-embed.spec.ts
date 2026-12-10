@@ -418,6 +418,27 @@ describe('MultiLaneEmbedder', () => {
     expect(pool.status().interactivePaused).toBe(false)
   })
 
+  it('parks the main GPU lane while OCR runs', async () => {
+    const { pool } = await poolFor('main', {
+      env: { FAKE_EMBED_HOLD_DEVICE: 'main' },
+      mainGpuMinFreeMiB: 0,
+      timeoutMs: 10_000,
+    })
+    const pending = pool.embed(['__hold__ 1', '2', '3', '4', '5', '6', '7', '8'])
+    await new Promise(resolve => setTimeout(resolve, 300))
+    pool.setOcrActive(true)
+    expect(pool.status().ocrActive).toBe(true)
+    expect(pool.status().mainGpuAllowed).toBe(false)
+    let settled = false
+    void pending.then(() => { settled = true }, () => { settled = true })
+    await new Promise(resolve => setTimeout(resolve, 500))
+    expect(settled).toBe(false)
+    pool.setOcrActive(false)
+    const vectors = await pending
+    expect(vectors.map(vector => vector[0])).toEqual([2, 3, 4, 5, 6, 7, 8, 9])
+    expect(pool.status().ocrActive).toBe(false)
+  })
+
   it('preempts only for providers that run on this machine', () => {
     expect(shouldPreemptForProvider('ollama')).toBe(true)
     expect(shouldPreemptForProvider(' Local ')).toBe(true)
