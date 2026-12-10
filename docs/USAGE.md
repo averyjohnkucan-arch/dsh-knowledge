@@ -1426,3 +1426,17 @@ These are source and documentation mismatches found while writing this guide. Th
 4. **Upload size comments.** `src/ui/client/dialogs.tsx` says the JSON upload API limits bodies to 32 MB and uses a 22 MB client pre-check. The server's `UPLOAD_BODY_BYTES` is 128 MiB. The client limit is still 22 MB, so the comment describes an older server limit.
 5. **Performance defaults.** `docs/performance.md` describes a 12-candidate rerank default and a tesseract fallback. `src/knowledge/config.ts` defaults `rerankCandidates` to `0`, and the runtime OCR path in this checkout is OvisOCR3. Treat the performance table as historical measurements, not a description of current defaults.
 6. **DSH version in the README.** The README references DSH `0.2.2-rc.5`, while the runtime used for the live checks is `0.2.2-rc.4`. The plugin's Node engine range is the authoritative compatibility statement in this checkout.
+
+### 9.7 Verify corpus completeness
+
+`scripts/verify-corpus.mjs` compares a source tree with the documents indexed
+for one base and reports files with no document, documents without chunks, and
+chunks without vectors. It exits non-zero while any gap remains, so it can gate
+a release.
+
+```sh
+node scripts/verify-corpus.mjs "/mnt/media/AI/Wikipedia Export/articles" <baseId>
+```
+
+The optional third argument is the SQLite path; the default is
+`$DSH_HOME/storages/knowledge-v2/knowledge-chunks.sqlite`.
