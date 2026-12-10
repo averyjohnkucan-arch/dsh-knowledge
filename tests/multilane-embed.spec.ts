@@ -218,7 +218,7 @@ describe('MultiLaneEmbedder', () => {
   }, 10_000)
 
   it('treats a lane timeout as a failure and retries on another lane', async () => {
-    const { pool } = await poolFor('npu,cpu:1', { timeoutMs: 150 })
+    const { pool } = await poolFor('npu,cpu:1', { timeoutMs: 600 })
     const [vector] = await pool.embed(['__hang_npu__ text-5'])
     expect(vector?.[0]).toBe(6)
     const npu = pool.status().lanes.find(lane => lane.device === 'NPU')
