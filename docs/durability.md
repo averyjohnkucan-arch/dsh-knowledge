@@ -2,7 +2,8 @@
 
 This document records what preserves the vector index across restarts and
 crashes, and the tests that demonstrate it. Numbers are from the development
-host on 2026-12-08; the active base is the Wikipedia Level 5 import.
+host on 2026-12-08 and 2026-12-09; the active base is the Wikipedia Level 5
+import.
 
 ## Write path
 
@@ -35,6 +36,8 @@ than wiping a live index.
 | Restart after atomic-commit build, 11:06 | 3,633 → 3,633 chunks. |
 | Restart after recovery-guard build, 11:14 | 3,919 → 3,919 chunks. |
 | SIGKILL (no shutdown), 12:41 | 30,951 → 30,951 chunks. |
+| SIGKILL at 55,685 chunks, 2026-12-09 | 55,685 → 55,685 chunks. |
+| SIGTERM at 157,038 chunks with calibrated lanes, 2026-12-09 | 157,038 → 157,038 chunks; all eight lanes re-enabled and recalibrated on the next embed. |
 | WAL checkpoint after the incident | `{busy:0, log:0, checkpointed:0}`, integrity `ok`. |
 
 The 30,951-row SIGKILL result is the strongest evidence: the process was killed
