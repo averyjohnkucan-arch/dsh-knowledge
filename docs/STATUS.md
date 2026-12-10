@@ -49,7 +49,7 @@
 - **Install**: fresh profile installs without interactive build approval using
   only the documented `allowBuilds` entries; packaged install → boot → base →
   import → search verified. Uninstall round-trip passes.
-- **Tests**: 891 pass, 7 skipped. The panel interaction suite and one
+- **Tests**: 892 pass, 7 skipped. The panel interaction suite and one
   platform-specific case are skipped when their harnesses are unavailable.
 
 ## Open work

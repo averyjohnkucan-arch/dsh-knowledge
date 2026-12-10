@@ -62,7 +62,7 @@ function fakeDomain(): Domain<typeof knowledgeDomainSpec> {
 
 async function mountService(patch: Partial<Config>): Promise<KnowledgeService> {
   const dir = await mkdtemp(join(tmpdir(), 'kb-auth-http-store-'))
-  cleanups.push(() => rm(dir, { recursive: true, force: true }))
+  cleanups.push(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }))
   const ctx = new Context()
   ctx.provide('webServer', fakeWebServer())
   ctx.provide('storageDomain', { open: async () => fakeDomain() })
@@ -142,7 +142,7 @@ async function adFixture(): Promise<{
   hrId: string
 }> {
   const dir = await mkdtemp(join(tmpdir(), 'kb-auth-http-'))
-  cleanups.push(() => rm(dir, { recursive: true, force: true }))
+  cleanups.push(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }))
   const users = join(dir, 'users.json')
   const policy = join(dir, 'policy.json')
   await writeFile(users, JSON.stringify({
