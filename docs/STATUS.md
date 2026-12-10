@@ -21,8 +21,9 @@
   against the CPU reference (cosine 0.99) and the discrete GPU is gated on free
   memory (`localEmbeddingMainGpuMinFreeMiB`, default 2 GiB). `auto` runs iGPU
   (`GPU.0`), NPU,
-  discrete `GPU.1` (opt out with `localEmbeddingMainGpu: false`), and CPU
-  workers from a single queue. CPU lanes size themselves to
+  discrete `GPU.1` (enabled by default because the operator asked for
+  concurrent GPU use; set `localEmbeddingMainGpu: false` to reserve the card
+  for interactive models), and CPU workers from a single queue. CPU lanes size themselves to
   `cores - localEmbeddingCpuReserve`, use four threads each, and get disjoint
   `taskset` ranges. Single-text queries prefer the NPU; bulk indexing lets
   every lane compete. A failed lane is disabled and its in-flight texts are
@@ -67,5 +68,5 @@
    chat queueing belong to the DSH LLM layer. The plugin reports search count
    and tokens, compute time, storage, per-user usage, and import/reindex queue
    position and ETA; it does not observe the two chat metrics.
-5. **Publishing**: `v0.9.13` is published as a pre-release; final promotion is
+5. **Publishing**: `v0.9.17` is published as a pre-release; final promotion is
    gated on the remaining corpus and validation work. Older releases are intact.
