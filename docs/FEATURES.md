@@ -2234,8 +2234,9 @@ Invalidated batches are retried; no result is silently dropped.
 OCR parks the `GPU.1` lane as well. The Ovis worker owns the discrete GPU while
 it recognizes scanned pages, so the plugin clears the main lane before the
 request starts and leaves it parked until the request returns; in-flight
-embedding batches are requeued. CPU, iGPU, and NPU lanes keep working, and
-`ocrActive` in the status response reports the state. The manual
+embedding batches are requeued. Concurrent OCR requests are reference-counted,
+so the lane stays parked until the last request returns. CPU, iGPU, and NPU
+lanes keep working, and `ocrActive` in the status response reports the state. The manual
 `POST /knowledge/embeddings/main-gpu` pause still works independently.
 
 The model directory must be an OpenVINO IR export (`openvino_model.xml` plus
