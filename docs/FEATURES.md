@@ -2215,12 +2215,14 @@ cosine?, pending, completed, lastError?, blockedReason?, freeMiB?}`, `texts`, an
 pool to that device; any other explicit mode uses the single-device worker from
 section 11.1.
 
-Bulk lanes are preempted automatically for interactive model calls. DSH emits
-`agent/request` before each model request: the plugin immediately parks the CPU
-and `GPU.1` lanes, kills their in-flight batches, and requeues those texts, so
-the model gets the cores and the card without waiting for a batch to finish.
-The iGPU and NPU lanes keep working, and `agent/status` going idle resumes the
-parked lanes. `POST /knowledge/embeddings/interactive` body `{"active": true}`
+Bulk lanes are preempted automatically for interactive model calls that run on
+this machine. DSH emits `agent/request` before each model request; when the
+resolved provider is `ollama`, `local`, `llama.cpp`, `vllm`, or `lmstudio`, the
+plugin immediately parks the CPU and `GPU.1` lanes, kills their in-flight
+batches, and requeues those texts, so the model gets the cores and the card
+without waiting for a batch to finish. The iGPU and NPU lanes keep working, and
+`agent/status` going idle resumes the parked lanes. Remote providers such as
+DeepSeek's API do not interrupt indexing. `POST /knowledge/embeddings/interactive` body `{"active": true}`
 or `{"active": false}` exposes the same switch for OCR or other callers.
 Invalidated batches are retried; no result is silently dropped.
 
