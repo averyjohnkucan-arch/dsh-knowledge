@@ -23,7 +23,9 @@ was observed; unrun checks are listed separately rather than assumed.
 | 2026-12-09 | Seven-lane embedding | iGPU, NPU, GPU.1, and five pinned CPU workers active together; 1,166 chunks/min versus 1,065 with four lanes |
 | 2026-12-09 | Mixed text and scan PDF | 11-page PDF, 10 text pages plus one raster sentinel: all text retained and the raster page recognized without a text layer |
 | 2026-12-09 | Citation integrity after rebuild | 250 lexical + 50 hybrid queries: every top hit had an existing document and chunk, and chunk text matched the stored raw text |
-| 2026-12-09 | Full test suite | 892 passing, 7 skipped; the panel suite skips itself when jsdom is absent in this checkout |
+| 2026-12-09 | Browser citation click on rebuilt corpus | `Abbey Road` answer carried three chunk links; the first opened the Source sidebar at Lines 3–5 with the paragraph highlighted and the document rendered as Markdown |
+| 2026-12-09 | OCR citation click | `mixed-raster.pdf` answer cited the OCR document; the Source sidebar showed Lines 1–21 including `MIXED OCR SENTINEL`, highlighted, with working `Open original` |
+| 2026-12-09 | Full test suite | 894 passing, 7 skipped; the panel suite skips itself when jsdom is absent in this checkout |
 
 ## Not yet verified
 
