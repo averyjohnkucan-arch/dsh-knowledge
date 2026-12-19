@@ -4,6 +4,8 @@
 
 [审查分支](https://github.com/averyjohnkucan-arch/dsh-knowledge/tree/fix/v3.0.0-rc.2) · [审查指南](./docs/REVIEW-GUIDE.md) · [English](./README.md)
 
+扫描版 PDF 可选用 CPU OCR。在索引服务器上安装 `pdftoppm`、Tesseract 及英文语言包后，启用 `ocrCpuFallback`。当 Ovis 不可用或 GPU 剩余显存低于 `ocrMinFreeGpuMiB`（默认 4096 MiB）时，系统会使用 CPU 识别。识别内容较少的页面可能需要额外识别一次。
+
 ## 本地试用
 
 请从此分支的源码构建 RC2。[已发布的安装包](https://github.com/averyjohnkucan-arch/dsh-knowledge/releases) 可能是较早的版本。

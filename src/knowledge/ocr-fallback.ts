@@ -44,6 +44,41 @@ async function readBoxes(path: string, signal?: AbortSignal): Promise<OcrPage | 
   if (page.words.length && !page.truncated) return { ...page, languages: ['eng'] }
 }
 
+// A rotated single-column scan can lose an entire block during automatic
+// segmentation. Accept a second layout only when it preserves most of the
+// recognized words and adds substantial new content, not repeated noise.
+function preferBlockLayout(automatic: string, block: string): boolean {
+  const tokens = (text: string) => new Set(text.toLowerCase().match(/[\p{L}\p{N}]+/gu))
+  const before = tokens(automatic), after = tokens(block)
+  if (after.size < before.size + Math.max(4, before.size * 0.15)) return false
+  let retained = 0
+  for (const term of before) if (after.has(term)) retained++
+  return retained >= before.size * 0.8
+}
+
+type Recognition = Pick<RecognizedPage, 'text' | 'boxes'>
+
+/**
+ * Tesseract's automatic layout (PSM 3) can read the header and footer of
+ * a skewed bulletin while dropping the measurements between them. On a
+ * short page, allow one extra single-block pass (PSM 6) on the same raster.
+ * The 512-character threshold bounds the extra work to sparse readings.
+ * Never combine text with another pass's coordinates or weaken quotation
+ * checks. Preserve the original sparse-text fallback for empty pages.
+ */
+export async function recognizeLayout(
+  read: (mode: '3' | '6' | '11') => Promise<Recognition>, signal?: AbortSignal,
+): Promise<Recognition> {
+  signal?.throwIfAborted()
+  const first = await read('3')
+  signal?.throwIfAborted()
+  if (!first.text) return read('11')
+  if (first.text.length >= 512) return first
+  const block = await read('6').catch(() => undefined)
+  signal?.throwIfAborted()
+  return block && preferBlockLayout(first.text, block.text) ? block : first
+}
+
 /** Use one bounded raster at a time. An empty result must never advance
  * the original page map or certify a page we could not recognize. */
 export async function cpuOcrPages(bytes: Uint8Array, count?: number, signal?: AbortSignal): Promise<RecognizedPage[]> {
@@ -71,11 +106,13 @@ export async function cpuOcrPages(bytes: Uint8Array, count?: number, signal?: Ab
         await exec('tesseract', [raster + '.png', raster, '-l', 'eng', '--dpi', '220', '--psm', mode,
           '-c', 'tessedit_create_txt=1', ...(capture ? ['-c', 'tessedit_create_tsv=1'] : [])], options)
         if ((await stat(raster + '.txt')).size > options.maxBuffer) throw ocrError('ocr_failed', 'CPU OCR output too large')
-        return (await readFile(raster + '.txt', { encoding: 'utf8', signal })).trim()
+        const text = (await readFile(raster + '.txt', { encoding: 'utf8', signal })).trim()
+        const boxes = capture ? await readBoxes(raster + '.tsv', signal).catch(() => undefined) : undefined
+        signal?.throwIfAborted()
+        return { text, boxes }
       }
-      const text = await read('3') || await read('11')
+      const { text, boxes } = await recognizeLayout(read, signal)
       if (!text) throw ocrError('ocr_incomplete', `CPU OCR detected no text on page ${page}`)
-      const boxes = capture ? await readBoxes(raster + '.tsv', signal).catch(() => undefined) : undefined
       signal?.throwIfAborted()
       const recognized: RecognizedPage = { page, text, verifiedOcr: true }
       if (boxes && boxes.words.length <= remaining) {

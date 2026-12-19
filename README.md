@@ -49,6 +49,7 @@ Restart Harness and open **Knowledge** in the sidebar. For the split setup, use 
 
 - **Sources.** Import files or folders, connect a permitted drive, or refresh a web page. [OneDrive and SharePoint](./docs/sharepoint.md)
 - **Retrieval.** Combine lexical and vector search, use a reranker, and inspect which retrieval mode ran. [Search guide](./docs/search-guide.md)
+- **Scanned PDFs.** To use CPU OCR when Ovis is unavailable or below the free GPU memory threshold (4096 MiB by default), install `pdftoppm` and Tesseract with English language data on the indexer and enable `ocrCpuFallback`. A sparse page can take an additional OCR pass. Set `ocrMinFreeGpuMiB` to change the threshold.
 - **Citations.** Open extracted text from a citation and jump to the original page. OCR highlights use word boxes when available. [Viewer and OCR examples](./docs/GUIDE.md)
 - **Deep Research.** Follow searches across documents, inspect evidence, and see progress, gaps and credit usage. [Research contract](https://github.com/averyjohnkucan-arch/dsh-knowledge/blob/fix/v3.0.0-rc.2/deploy/RESEARCH.md)
 - **Operations.** Configure identity, permitted libraries, scheduling, recovery and backup. [Operator runbook](./docs/it-runbook.md) · [Worker scheduling](./docs/SCHEDULER.md)
