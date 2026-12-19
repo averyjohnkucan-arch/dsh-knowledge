@@ -190,7 +190,8 @@ jobs:
       - name: Pack release candidate and record its digest
         shell: bash
         run: |
-          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
+          version=$(node -p "require('./package.json').version")
+          node scripts/verify-package.mjs --output "$RUNNER_TEMP/dsh-knowledge-$version.tgz"
           node --input-type=module -e 'import { createHash } from "node:crypto"; import { readFileSync, appendFileSync } from "node:fs"; import { join, sep } from "node:path"; const pkg = JSON.parse(readFileSync("package.json", "utf8")); const path = join(process.env.RUNNER_TEMP, `${pkg.name}-${pkg.version}.tgz`); const digest = createHash("sha256").update(readFileSync(path)).digest("hex"); const portablePath = path.split(sep).join("/"); appendFileSync(process.env.GITHUB_ENV, `DSH_KNOWLEDGE_TARBALL_SHA256=${digest}\nDSH_KNOWLEDGE_TARBALL_PATH=${portablePath}\n`);'
       - name: Install the exact packed artifact with runtime dependencies
         shell: bash

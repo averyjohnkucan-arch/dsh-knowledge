@@ -4,9 +4,9 @@ import { checkReleaseArchive, normalizeReleaseTree } from './release-modes.mjs'
 import { npmInvocation } from './npm-cli.mjs'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { basename, join, posix, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, posix, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { absoluteSource, disallowedArtifact, portableBundle } from './artifact-paths.mjs'
 
@@ -88,6 +88,36 @@ async function exists(path) {
   }
 }
 
+function npmPack(root, cwd, flags = []) {
+  const [command, args] = npmInvocation([
+    'pack', '--json', '--ignore-scripts', '--pack-destination', root, '--cache', join(root, 'npm-cache'), ...flags,
+  ])
+  const result = spawnSync(command, args, { cwd, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
+  if (result.error) throw result.error
+  if (result.status !== 0) throw new Error(result.stderr.trim() || `npm pack exited ${result.status}`)
+  return JSON.parse(result.stdout)[0]
+}
+
+// npm includes source modes even for README and LICENSE. Stage the exact
+// packlist under a private parent so a restrictive checkout stays private.
+async function packRelease(root) {
+  const stage = join(root, 'stage')
+  const plan = npmPack(root, process.cwd(), ['--dry-run'])
+  const expected = new Set(plan.files.map(file => file.path))
+  for (const path of expected) {
+    if (isAbsolute(path) || path.split(/[\\/]/).includes('..')) throw Error('Unexpected npm path ' + path)
+    const dest = join(stage, path)
+    await mkdir(dirname(dest), { recursive: true })
+    await copyFile(path, dest)
+  }
+  await normalizeReleaseTree(stage)
+  const entry = npmPack(root, stage)
+  if (entry.files.length !== expected.size || entry.files.some(file => !expected.has(file.path))) {
+    throw Error('Staging changed the npm packlist')
+  }
+  return entry
+}
+
 async function main() {
   const args = process.argv.slice(2)
   const output = args[1]
@@ -121,17 +151,7 @@ async function main() {
 
   const root = await mkdtemp(join(tmpdir(), 'dsh-knowledge-pack-'))
   try {
-    const [npmCommand, npmArgs] = npmInvocation([
-      'pack', '--json', '--ignore-scripts', '--pack-destination', root, '--cache', join(root, 'npm-cache'),
-    ])
-    const packed = spawnSync(npmCommand, npmArgs, {
-      encoding: 'utf8',
-      maxBuffer: 16 * 1024 * 1024,
-    })
-    if (packed.error !== undefined) throw packed.error
-    if (packed.status !== 0) throw new Error(packed.stderr.trim() || `npm pack exited ${packed.status}`)
-    const report = JSON.parse(packed.stdout)
-    const entry = report[0]
+    const entry = await packRelease(root)
     const records = checkReleaseArchive(join(root, basename(entry.filename)))
     if (records.some(line => line.includes('scripts/npu-driver/debs/') || line.endsWith('.deb'))) {
       errors.push('Ubuntu drivers belong only in the source distribution')
