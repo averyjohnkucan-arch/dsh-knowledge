@@ -123,10 +123,11 @@ export function rankRows(
   const { terms, query, focus, requestedFocus, timing } = compiled
   const rare = new Set(rows[0]?.rare_terms?.split(' ') ?? [])
   const keywords = new Set(terms)
+  const boosts = new Set(compiled.rankedShort.map(term => term.toLowerCase()).filter(term => keywords.has(term)))
   const clues = new Map<ChunkRow, number>()
   const datedEvent = datedEventMatcher(keywords, timing)
   const namedSubject = namedSubjectMatcher(query, keywords)
-  if (datedEvent || namedSubject || (rare.size && (timing || keywords.size > 1 || requestedFocus))) {
+  if (boosts.size || datedEvent || namedSubject || (rare.size && (timing || keywords.size > 1 || requestedFocus))) {
     for (const row of rows) {
       if (row.word_score == null) continue
       let proximity = nearbyEvidence(row.text, rare, keywords, timing)
@@ -147,6 +148,16 @@ export function rankRows(
       // These tie-breakers change order only. Do not let them exclude a
       // prerequisite from another document in the focused search below.
       const relevance = Math.max(proximity, datedEvent?.(row.text) ? 3 : 0)
+      // Frequent short tokens contribute almost no BM25 weight. Reward
+      // complete tokens once per passage, without excluding sibling facts
+      // or allowing a table of repeated numbers to dominate the result.
+      if (boosts.size) {
+        const found = new Set(extractFtsTokens(row.text.toLowerCase()).filter(term => keywords.has(term)))
+        let short = 0
+        for (const word of found) if (boosts.has(word)) short++
+        const supporting = found.size - short
+        row.word_score -= 4.6 * Math.min(2, supporting) * Math.min(2, short)
+      }
       row.word_score -= 4.6 * (2 * relevance + (subject ? 1 : 0) + (namedSubject?.(row.text) ? 2 : 0))
       row.fts_score = Math.min(row.fts_score, 1.5 * row.word_score)
     }

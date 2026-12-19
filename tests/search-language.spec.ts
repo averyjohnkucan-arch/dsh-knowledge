@@ -218,6 +218,21 @@ it.each(['QA', '26'])('ranks %s without excluding a sibling document', async ter
   expect(hits.map(hit => hit.docId).sort()).toEqual(['approval', 'inspection'])
 })
 
+it('ranks a day and a decimal duration from separate passages ahead of common descriptive words', async () => {
+  const noise = 'Canal expansion waterway commercial operation hours.'
+  const { search } = await fixture([
+    ...Array.from({ length: 12 }, (_, i) => row('noise-' + i, noise)),
+    // Day numbers and decimal components also occur independently in other records.
+    ...Array.from({ length: 30 }, (_, i) => row('log-' + i, 'Inventory 11 through 38. Received 26 cartons in June 2016.')),
+    row('date', 'Canal expansion entered commercial operation on June 26, 2016.'),
+    row('time', 'Canal trips took an average of 11.38 hours.'),
+  ], true)
+  const { hits } = await search().search({
+    query: 'Canal expansion waterway commercial operation June 26 2016 11.38 hours', topK: 6,
+  }, { focus: false })
+  expect(hits.map(hit => hit.docId)).toEqual(expect.arrayContaining(['date', 'time']))
+})
+
 it('searches the full semantic scope across the 50,000-passage boundary', async () => {
   const encoder = resolveConfig(Config({} as Config), { embeddingProvider: 'openai',
     embeddingBaseUrl: 'https://fixture.invalid', embeddingModel: 'test', rerankModel: '', siblingChunks: 0 })
