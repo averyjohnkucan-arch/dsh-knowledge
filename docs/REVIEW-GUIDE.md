@@ -58,7 +58,7 @@ The starter checks exercise deployment contracts. Use real hosts to validate a m
 This release uses the portable deployment source at `8ba9d8d` as its baseline. It incorporates [upstream through 6be6916](https://github.com/Soren-ABT/dsh-knowledge/commit/6be691616f3287b7e64df0db505e92ad43d5c84c) with manual resolutions for overlapping implementations.
 
 - The merge adopts upstream selection semantics, JSON output handling, language and identifier matching, model session fixes, token estimation and packaging changes.
-- The fork retains its SQLite search and vector cache, durable import journal, OCR workers, citation viewer, access controls and split services. Upstream's alternative INT8 index, catalog, pagination implementation and the associated benchmark results do not describe this build.
+- The fork retains its SQLite search and vector cache, durable import journal, OCR workers, citation viewer, access controls and split services. Large bases use a port of the upstream int8 residual bounds with document-scoped pages and streaming rescoring. The upstream catalog, pagination implementation and benchmark results do not describe this build.
 - The 1.x plugin, the earlier 2.0 rebuild and the 0.9.x integration line used different layouts. Use an empty profile and a separate data directory for this release. Preserve backups before any migration. In-place upgrades from every older line remain unqualified.
 
 ## Field checks still open

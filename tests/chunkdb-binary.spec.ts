@@ -12,7 +12,7 @@ afterEach(() => {
   vi.resetModules()
 })
 
-describe('ChunkDatabase binary coarse lane', () => {
+describe('ChunkDatabase vector pages', () => {
   it('bounds all cached bases and scores the uncached tail without dropping the last hit', async () => {
     vi.stubEnv('KB_VECTOR_CACHE_BYTES', '24000')
     vi.resetModules()
@@ -36,7 +36,7 @@ describe('ChunkDatabase binary coarse lane', () => {
     } finally { db.close() }
   })
 
-  it('uses Hamming candidates and exact rescoring when the cache limit is exceeded', async () => {
+  it('uses persisted int8 pages and exact rescoring when the cache limit is exceeded', async () => {
     process.env.KB_VECTOR_CACHE_LIMIT = '1'
     vi.resetModules()
     const { ChunkDatabase } = await import('../src/knowledge/chunkdb.js')

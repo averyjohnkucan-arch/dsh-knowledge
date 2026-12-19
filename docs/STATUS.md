@@ -12,10 +12,10 @@ For the current integration checks, see [Usage](USAGE.md) and the
   base or document metadata is transiently empty, and caps removals at
   `max(50, 10%)`. Chunk counts survived SIGTERM, SIGKILL and restart with no
   change; a failed `PRAGMA quick_check` stops writable startup before migration or cleanup.
-- **Vector scale**: exact float cache below 400k chunks, 1-bit coarse lane with
-  exact rescoring above it; identical top-3 results on the ten-query A/B test
-  at 947 MB RSS versus 3.9 GB. Caches may be served for up to 30 s while an
-  import writes.
+- **Vector scale**: the default threshold for switching from the float32
+  cache to persisted int8 pages is 400,000 vectors per base. The page
+  scorer uses residual bounds and exact float32 rescoring. Caches may
+  be served for up to 30 s while an import writes.
 - **OCR**: managed OvisOCR3 installer with pinned hashes, private venv,
   progress, cancel/remove and legacy protection. OCR pauses when free discrete
   GPU memory is below the reserve (`DSH_KNOWLEDGE_OCR_MIN_FREE_MIB` overrides).

@@ -162,7 +162,6 @@ describe('citation view resilience', () => {
     const { knowledge, docId } = await serviceFixture()
     const state = knowledge as unknown as {
       backfillCitationPage(): Promise<void>
-      citationBackfill: { active: AbortController }
       trackStorage(work: () => Promise<void>): Promise<void>
       store: Store
     }
@@ -175,7 +174,7 @@ describe('citation view resilience', () => {
       const background = state.backfillCitationPage()
       const worker = await started
       expect(worker.aborted).toBe(false)
-      const backgroundRequest = state.citationBackfill.active.signal
+      const backgroundRequest = knowledge['citationViewer']['citationBackfill']['active']!.signal
       const foreground = kind === 'storage' ? state.trackStorage(async () => { expect(backgroundRequest.aborted).toBe(true) }) :
         kind === 'page' ? knowledge.getDocumentPageImage(docId, 0) : knowledge.getCitationText(docId, {})
       expect(backgroundRequest.aborted).toBe(true)
@@ -192,7 +191,6 @@ describe('citation view resilience', () => {
     const { knowledge, docId } = await serviceFixture()
     const state = knowledge as unknown as {
       backfillCitationPage(): Promise<void>
-      citationOcr: Map<string, unknown>
       store: Store
     }
     ocrState.calls.length = 0
@@ -205,7 +203,7 @@ describe('citation view resilience', () => {
       await state.backfillCitationPage()
       expect(ocrState.calls).toHaveLength(1)
       expect(state.store.citationWords?.generation(docId)?.nextPage).toBe(-1)
-      state.citationOcr.clear()
+      knowledge['citationViewer']['citationOcr'].clear()
       const view = await knowledge.getCitationView(docId, undefined, 0, 'ALPHAUNIQUE alpha')
       expect(view.source).toBe('ocr')
       expect(view.boxes.length).toBeGreaterThan(0)
@@ -258,17 +256,32 @@ describe('citation view resilience', () => {
     } finally { pdfState.pages = prior }
   })
 
+  it('keeps PDF workers and publication caches private to each mounted service', async () => {
+    const first = await serviceFixture()
+    const second = await serviceFixture()
+    const view = await first.knowledge.getCitationView(first.docId, undefined, 0)
+    const other = await second.knowledge.getCitationView(second.docId, undefined, 0)
+    expect(view.pageCount).toBe(1)
+    expect(other.pageCount).toBe(1)
+    const cache = second.knowledge['citationViewer']['citationPageTexts']
+    expect(cache.size).toBe(1)
+    await fibers.shift()!.dispose()
+    const image = await second.knowledge.getDocumentPageImage(second.docId, 0, other.revision)
+    expect(image?.png.byteLength).toBeGreaterThan(0)
+    expect(cache.size).toBe(1)
+  })
+
   it('evicts warm citation buffers when the entire base is removed', async () => {
     const { knowledge, docId } = await serviceFixture()
     const baseId = knowledge.getDocument(docId).baseId
     await knowledge.getCitationView(docId, undefined, 0)
     await knowledge.getCitationText(docId, {})
-    const caches = knowledge as unknown as { citationTextSources: Map<string, unknown>; citationPageTexts: Map<string, unknown> }
-    expect(caches.citationTextSources.has(docId)).toBe(true)
-    expect(caches.citationPageTexts.size).toBeGreaterThan(0)
+    const viewer = knowledge['citationViewer']
+    expect(viewer['citationTextSources'].has(docId)).toBe(true)
+    expect(viewer['citationPageTexts'].size).toBeGreaterThan(0)
     await knowledge.deleteBase(baseId)
-    expect(caches.citationTextSources.size).toBe(0)
-    expect(caches.citationPageTexts.size).toBe(0)
+    expect(viewer['citationTextSources'].size).toBe(0)
+    expect(viewer['citationPageTexts'].size).toBe(0)
   })
 
   it.each([false, true])('opens a published PDF while a paused parser owns the background byte budget (tracked %s)', async tracked => {
@@ -334,10 +347,10 @@ describe('citation view resilience', () => {
     pdfState.lines = ['unrelated words', quote]
     let release!: () => void
     pdfState.holdNext = new Promise<void>(resolve => { release = resolve })
-    const capacity = (knowledge as unknown as { citationScans: { waiting: unknown[] } }).citationScans
+    const capacity = knowledge['citationViewer']['citationScans']
     const scans = Array.from({ length: 3 }, () => knowledge.getCitationView(docId, undefined, undefined, quote))
     try {
-      await vi.waitFor(() => expect(capacity.waiting).toHaveLength(1))
+      await vi.waitFor(() => expect(capacity['waiting']).toHaveLength(1))
       release()
       for (const view of await Promise.all(scans)) expect(view).toMatchObject({ kind: 'pdf', page: 1 })
     } finally {
@@ -613,32 +626,26 @@ describe('citation view resilience', () => {
   })
   it('re-runs OCR when a later quote selects a different script set', async () => {
     const { knowledge, docId } = await serviceFixture()
-    const revision = (await knowledge.getCitationView(docId, undefined, 0)).revision!
-    const original = knowledge.getDocumentPageImage.bind(knowledge)
-    knowledge.getDocumentPageImage = async () => ({ width: 100, height: 100, png: new Uint8Array([1]), pageCount: 1 })
-    const internals = knowledge as unknown as {
-      ocrCitationBoxes(id: string, page: number, revision: string, text: string): Promise<unknown>
-    }
+    const read = (quote: string) => knowledge.getCitationView(docId, undefined, 0, quote)
     ocrState.page = { width: 100, height: 100, words: [] }
     ocrState.calls.length = 0
     try {
       // The first recognition fills the page cache for the English script set.
-      await internals.ocrCitationBoxes(docId, 0, revision, 'plain english citation')
-      await internals.ocrCitationBoxes(docId, 0, revision, 'plain english citation')
+      await read('plain english citation')
+      await read('plain english citation')
       expect(ocrState.calls).toHaveLength(1)
       const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 601_000)
       try {
-        await internals.ocrCitationBoxes(docId, 0, revision, 'plain english citation')
+        await read('plain english citation')
         // The memory entry has expired, but the persisted words survive.
         expect(ocrState.calls).toHaveLength(1)
       } finally { clock.mockRestore() }
       // The CJK quote requests eng+chi_sim. The old page-keyed cache reused the
       // English-only result and never recognized the CJK glyphs.
-      await internals.ocrCitationBoxes(docId, 0, revision, '这是中文测试内容')
+      await read('这是中文测试内容')
       expect(ocrState.calls).toHaveLength(2)
       expect(ocrState.calls[1]).toContain('中文测试')
     } finally {
-      knowledge.getDocumentPageImage = original
       ocrState.page = undefined
     }
   })

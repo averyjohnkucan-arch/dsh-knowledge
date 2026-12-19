@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { BestScores, hamming, signBits, VectorCache } from '../src/knowledge/vector-cache.js'
+import { BestScores } from '../src/knowledge/vector-cache.js'
 
 describe('bounded vector ranking', () => {
   it('agrees with stable sorting across negative scores, ties and multiple trims', () => {
@@ -11,13 +11,14 @@ describe('bounded vector ranking', () => {
     }
   })
 
-  it('retains correct signs after growing an odd-width document segment', () => {
-    const cache = new VectorCache(1, true)
-    const query = signBits(new Float32Array(13).fill(1))
-    for (let i = 0; i < 14; i++) cache.append('doc', String(i), new Float32Array(13).fill(1).fill(-1, 0, i))
-    const signs = cache.documents.get('doc')!.widths.get(13)!.signs!
-    for (let i = 0; i < 14; i++) expect(hamming(query, signs, i)).toBe(i)
-    cache.remove('doc')
-    expect(cache.count).toBe(0)
+  it('prunes only after the requested number of exact winners is available', () => {
+    const scores = new BestScores(2)
+    scores.offer('first', 0.5)
+    expect(scores.cutoff()).toBe(-Infinity)
+    scores.offer('second', 0.3)
+    expect(scores.cutoff()).toBe(0.3)
+    scores.offer('third', 0.7)
+    expect(scores.cutoff()).toBe(0.5)
+    expect(new BestScores(0).cutoff()).toBe(Infinity)
   })
 })

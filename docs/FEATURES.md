@@ -1059,7 +1059,7 @@ boot.
 |---|---|---|---|
 | Document payload cache | document id | 1,000 entries and 64 MiB LRU | `PRAGMA data_version` change from another connection; own writes update in place |
 | Vector cache | base and document ID | Shared 1 GiB by default (`KB_VECTOR_CACHE_BYTES`) across at most 128 bases | Publication, deletion and cross-connection `data_version` changes |
-| Binary coarse cache | base, document and width | One sign bit per dimension with exact rescoring | Same invalidation rules |
+| SQLite vector pages | stable FTS block, base, document, model and width | 128 rows per block, int8 codes with a residual bound per vector | SQLite triggers invalidate changed blocks in the source transaction |
 | Query vector cache | runtime fingerprint, provider, base URL, model, query | 256 entries LRU | Process-local with no TTL |
 | OCR discovery | `DSH_HOME`, configured root generation | one install | 30 s cache; reset after install |
 | ACL decisions | user, session ticket, probe digest | 50,000 entries, oldest insertion evicted first | 60 s TTL; `access.clear()` on base config changes |
@@ -1067,12 +1067,26 @@ boot.
 
 Publication updates the affected document's segments. A legacy batch upsert
 can move chunk IDs between bases and invalidates all cached segments.
-A cold cache streams vector columns only. Above 400,000 vectors in a base
-by default (`KB_VECTOR_CACHE_LIMIT`), the cache changes representation.
+For bases with at most 400,000 vectors by default, a cold cache streams vector columns only.
 The byte limit can bind sooner, especially with wide vectors. A later query
 can reuse a cached prefix while the underlying snapshot stays unchanged.
 Pages beyond the budget are streamed again from the end of that prefix,
 even if an earlier search timed out much further into the uncached tail.
+
+Above the per-base threshold (`KB_VECTOR_CACHE_LIMIT`), the first search
+builds `vector_page_v2` for the database. It commits up to four blocks at a
+time and saves a cursor in `chunk_meta`. After cancellation, another search
+can resume from that cursor. Later searches reuse the pages and rebuild
+blocks marked in `vector_dirty_v2`. Allow roughly one extra byte per vector
+dimension plus row metadata and SQLite overhead. Original float32 vectors
+remain the source of truth.
+
+Each page stores int8 directions and an upper bound on the direction error.
+A search skips a row only when its maximum possible score cannot beat an
+earlier exact result. It reads the original float32 vectors for all remaining
+candidates in stable order. A checksum mismatch, unsupported query width
+(above 8,192 dimensions), or overlapping publication can cause an exact
+source scan. Similar vectors can require scoring every candidate.
 
 ### 3.8 Delete and space reclamation
 
@@ -3110,8 +3124,8 @@ pair versus 57-100 ms on CPU, so reranking remains on CPU.
 
 - Chunking is character-window based after a token-to-character conversion, not
   a semantic parser. Headings guide boundaries; they do not define sections.
-- The vector lane is a brute-force scan over cached float32 vectors, with a
-  coarse 1-bit lane above 400,000 embedded chunks. There is no ANN index.
+- The vector lane scans cached float32 vectors or persisted int8 pages.
+  Both paths use exact float32 cosine scores. Search cost still grows with the library.
 - SQLite retrieval is single-process. Two processes can share the file, but
   the domain unit has no cross-process version check.
 - Reranking and embedding are local model calls or external APIs; the plugin
@@ -3182,7 +3196,9 @@ pair versus 57-100 ms on CPU, so reranking remains on CPU.
 | Chunking | `chunk.ts`, `structured-chunk.ts`, `context.ts`, `context-protocol.ts` |
 | Parsing and processing | `parse.ts`, `document-processing.ts`, `artifacts.ts`, `processing-queue.ts`, `mineru.ts`, `mineru-local.ts` |
 | OCR | `ocr.ts`, `ovis.ts`, `ocr3-release.ts`, `ocr3-installer.ts`, `ocr3-process.ts` |
-| Storage | `store.ts`, `chunkdb.ts`, `metadata-write.ts` |
+| Storage | `store.ts`, `chunkdb.ts`, `chunk-row.ts`, `metadata-write.ts` |
+| Research accounting | `research-journal-store.ts`, `research-work.ts` |
+| Search indexes | `chunk-fts.ts`, `retrieval-lane.ts`, `lexical-sql.ts`, `lexical-scoring.ts`, `vector-cache.ts`, `vector-pages.ts`, `vector-quantization.ts` |
 | Retrieval | `search.ts`, `retrieval.ts`, `search-rerank.ts`, `rerank.ts`, `local-rerank.ts`, `search-context.ts` |
 | Citations | `citations.ts`, `source-spans.ts`, `tool-knowledge/render.ts` |
 | Access control | `acl.ts`, `auth/service.ts`, `auth/session.ts`, `auth/local.ts`, `auth/policy.ts`, `auth/ad.ts` |

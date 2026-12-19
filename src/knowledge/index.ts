@@ -50,6 +50,8 @@ import { deepResearchQueries, followUpQueries, mergeDeepHits } from './deep-rese
 import { webhookSinks, type NotificationSink } from './notify.js'
 import { embeddingBatchSize, embedWithMemoryFallback, isEmbeddingBatchLimitError, isEmbeddingOutOfMemory } from './embedding-batch.js'
 import { IntegrityWorker, type FileCheck } from './integrity-worker.js'
+import { BaseLifecycle, compactBaseConfig, eligibleUploadDefault } from './base-lifecycle.js'
+import { DirectoryCoordinator, type DirectoryScanPurpose } from './directory-coordinator.js'
 import { DirectorySyncScheduler } from './directory-sync-scheduler.js'
 import { clearsBaseSetting, type ConfigOverrides } from './domain.js'
 import {
@@ -80,8 +82,7 @@ import { disposeOcrWorker, type OcrModelStatus } from './ocr.js'
 import { Ocr3Installer, type OcrInstallStatus, type OcrRemovalTarget } from './ocr3-installer.js'
 import { ocrSettings } from './ocr-fallback.js'
 import { OcrInstallError, resolveOcr3Root, setConfiguredOcr3Root } from './ocr3-release.js'
-import { webReadingCopy } from './html-dom.js'
-import { fetchUrlDocument, fetchUrlSource } from './url-document.js'
+import { fetchUrlDocument } from './url-document.js'
 import { knowledgeRoute } from './http.js'
 import { ConflictError, DirectorySourceError, DocumentChangedError, ExportCancelledError, EmbeddingDimensionError, InvalidRequestError, NotFoundError } from './service-errors.js'
 import { exportSnapshot } from './base-export.js'
@@ -92,28 +93,14 @@ import { graphPublicationPending, inheritedSmbGuard, AccessController, SOURCE_GR
 import { AuthError, AuthService } from './auth/service.js'
 import type { AuthStatus, Permission, SessionUser } from './auth/session.js'
 import * as authSession from './auth/session.js'
-import { citationReasons, MAX_CITATION_PAGE_INDEX, originalCitationFor, originalCitationPathFor, type OriginalSourceCitation } from './citations.js'
+import { originalCitationFor, originalCitationPathFor, type OriginalSourceCitation } from './citations.js'
 import { downloadStreamCost } from './original-stream.js'
 import { Capacity, SharedResources, untilAbort } from './shared-work.js'
-import { CitationBackfill } from './citation-backfill.js'
-import { PdfViewBusyError, PdfViewWorkers, sharePdfBytes } from './pdf-view-workers.js'
-import { pruneBoundedCache } from './bounded-cache.js'
+import { CitationViewer, type CitationTextOptions, type CitationView } from './citation-viewer.js'
+import { resetTesseractCaches } from './citation-ocr.js'
+import type { CitationTextWindow } from './citation-text.js'
+import type { PdfPageImage } from './citation-pdf.js'
 import { readReferences, type ReadReference } from './read-references.js'
-import { locateTextTarget } from './citation-position.js'
-import { CitationLineIndex, citationQuote, citationSliceEnd, citationFormat, citationTextWindow, locateCitationText, type CitationOriginal, type CitationTextWindow } from './citation-text.js'
-import type { CitationEvidence } from './citation-occurrence.js'
-import { CitationOcrRuntime, matchOcrCitation, OcrCapacityError, ocrPageWords, resetTesseractCaches, selectedTesseractLanguages, type OcrPage } from './citation-ocr.js'
-import {
-  isPdfBytes,
-  legacyCitationPage, matchCitation,
-  pdfPageCount,
-  readPdfPagesText,
-  renderPdfPage,
-  validPageIndex,
-  type CitationRect,
-  type PdfPageImage,
-  type PdfPageText,
-} from './citation-pdf.js'
 import { DIRECTORY_MAX_DEPTH, DIRECTORY_MAX_FILES, DirectoryFileLimitError, ManualRebuildPlan, directoryCounts, scanDirectory, treeJobCounts } from './directory-scan.js'
 import { decodeBase64, encodeUtf8, safeRawExtension, validateUploadBatch } from './upload.js'
 import { disposePdfParseWorker, extensionOf, mimeTypeForFileName, supportsDocument } from './parse.js'
@@ -165,11 +152,9 @@ import type {
   DocumentSummary,
   DirectoryImportResult,
   DirectorySyncItem,
-  DirectoryScanProgress,
   DirectoryScanSnapshot,
   IndexingPhase,
   DirectorySyncResult,
-  DirectorySyncRun,
   EmbeddingProvider,
   ImportDirectoryRequest,
   ImportUrlRequest,
@@ -314,15 +299,6 @@ const TRANSIENT_PROCESSING_CODES = new Set([
   'timeout',
   'network_error',
 ])
-/** Fallback auto-base name; a file hint gives a friendlier name. */
-const AUTO_BASE_NAME = 'Knowledge'
-/** Profile-wide imports never adopt a private library or a drive mirror. */
-function eligibleUploadDefault(base: KnowledgeBase): boolean {
-  return !base.config?.sharepoint && (!base.config?.ownerId || base.config.shared === true)
-}
-
-/** Sentinel key serializing concurrent first-drop default-base creation. */
-const DEFAULT_BASE_LOCK_KEY = '\u0000default-base'
 /** Startup artifact GC is I/O-bound; a few workers finish it faster without
  *  letting a huge library monopolize the disk while the app becomes usable. */
 const ARTIFACT_CLEANUP_CONCURRENCY = 4
@@ -464,14 +440,6 @@ interface BackgroundJob {
   readonly damagedOnly?: boolean
 }
 
-type DirectoryScanPurpose = 'manual' | 'scheduled' | 'rebuild'
-
-interface DirectoryScan {
-  readonly runId: string
-  readonly items: DirectorySyncItem[]
-  readonly result: Promise<ReindexDocumentResult>
-}
-
 /** One tree-sync pass's shared file budget. `scanDirectory` and
  *  `estimatePathImport` stop at DIRECTORY_MAX_FILES; the tree walk must use
  *  the same ceiling or it can create more rows than the pre-scan charged. */
@@ -573,18 +541,6 @@ function validateLaneSelection(config: KnowledgeConfig): void {
   if (!enabled && config.localEmbeddingDevice === 'auto') throw new ConflictError('The selected embedding layout requires the main GPU to be enabled')
 }
 
-// The raw URL (including its query) stays on the indexer. Do not
-// manufacture a different live destination by dropping required parameters.
-function publicWebLink(doc: DocumentHeader): string | undefined {
-  if (doc.sourceType !== 'url' || !doc.url) return undefined
-  try {
-    const url = new URL(doc.url)
-    if (url.protocol !== 'https:' && url.protocol !== 'http:') return undefined
-    if (url.username || url.password || url.search) return undefined
-    return url.origin + url.pathname
-  } catch { return undefined }
-}
-
 function downloadMetadata(doc: DocumentHeader) {
   const fileName = doc.fileName ?? doc.title
   if (doc.sourceType === 'url') return {
@@ -671,7 +627,7 @@ export class KnowledgeService extends Service {
   private readonly replacing = new Map<string, string>()
   private readonly indexing = new Map<string, IndexingTask>()
   private startIndexingTask(id: string, task: IndexingTask) {
-    this.citationBackfill.foreground()
+    this.citationViewer.foreground()
     this.indexing.set(id, task)
   }
   /**
@@ -690,6 +646,15 @@ export class KnowledgeService extends Service {
   private readonly ingestQueues = new Map<string, { pending: Array<() => Promise<void>>; running: number }>()
   // Per-base write chain guarding dedup-check + first persist (read-then-write),
   // so two concurrent imports of identical content cannot both pass the check.
+  private readonly libraries = new BaseLifecycle({
+    store: () => this.requireStore(),
+    validate: (store, config) => checkLayout(resolveConfigFor(this.baseConfig, store.getConfigOverrides(),
+      config && compactBaseConfig(config)), config),
+    resolveSharePoint: target => this.resolveSharePoint(target),
+    publishGroupedBase: (store, base) => this.publishGroupedBase(store, base),
+    requireLocalUpload: id => this.requireLocalUpload(id),
+    withBaseWriteLock: (id, work) => this.withBaseWriteLock(id, work),
+  })
   private readonly baseWriteChains = new Map<string, Promise<unknown>>()
   /**
    * Service-level actual-storage ledger per account. A per-job reservation is
@@ -705,10 +670,8 @@ export class KnowledgeService extends Service {
   // belongs to a different storage account from the operator.
   private readonly quotaRecovery = new AsyncLocalStorage<{ block?: ResumeRecord['quotaBlock'] }>()
   private readonly localEmbeddingBatchLimits = new Map<string, number>()
-  private readonly directorySyncChains = new Map<string, Promise<unknown>>()
   /** Serialize manual/scheduled SharePoint delta runs per base. */
   private readonly sharePointSyncChains = new Map<string, Promise<unknown>>()
-  private readonly directoryScans = new Map<string, DirectoryScan>()
   /**
    * File-row ceiling for one tree sync and its pre-scan. Instance state (not a
    * module constant read at the call site) so a test can lower it instead of
@@ -736,29 +699,11 @@ export class KnowledgeService extends Service {
   )
   /** Chunk ids a model explicitly dropped from its retrieval context, per agent. */
   private readonly omittedChunks = new Map<string, Set<string>>()
-  /** View-time PDF page caches; ingestion never touches these. */
-  private readonly citationTextSources = new Map<string, { at: number; header: DocumentHeader; text: string; approximate?: true; revision: string }>()
-  private readonly citationLines = new Map<string, CitationLineIndex>()
-  private readonly citationPageTexts = new Map<string, { at: number; page: PdfPageText & { pageCount: number } }>()
-  private readonly citationPageImages = new Map<string, { at: number; image: PdfPageImage }>()
-  private readonly pdfViewWorkers = new PdfViewWorkers()
-  private readonly citationTextBatches = new SharedResources<Array<(PdfPageText & { pageCount: number }) | undefined>>()
-  private readonly citationImagePending = new SharedResources<PdfPageImage | undefined>()
-  // Cache the recognized page, not a chunk-specific highlight: two chunks on
-  // the same scanned page must not inherit each other's boxes.
-  private readonly citationOcr = new Map<string, { at: number; page: OcrPage }>()
-  private readonly citationRuntime = new CitationOcrRuntime()
-  private readonly citationOcrPending = new SharedResources<OcrPage | undefined>()
-  private readonly citationBackfill = new CitationBackfill()
-  private readonly citationScans = new Capacity(2, 8, () => new PdfViewBusyError())
   private readonly downloadSlots = new Capacity(4, 24, () => new AuthError(503, 'busy', 'All original downloads are busy. Retry shortly.'))
   private readonly downloadBytes = new Capacity(128 * 1024 * 1024)
-  private readonly rawReadSlots = new Capacity(2, 32)
   // A parked background parse may still own its input. Opening an already
   // published PDF has its own bounded byte admission and never needs Resume.
   private readonly citationReadBytes = new Capacity(sourceBufferBudget.limit)
-  private readonly citationSources = new SharedResources<{ bytes: Uint8Array; pageCount: number } | 'count_failed' | undefined>()
-  private readonly recentCitationSources = new Map<string, { at: number; bytes: Uint8Array; pageCount: number }>()
 
   private readonly searchEngine = new KnowledgeSearch(
     () => this.requireStore(),
@@ -773,6 +718,28 @@ export class KnowledgeService extends Service {
   private readonly processingProgress = new Map<string, ProcessingProgress>()
   private readonly processingControllers = new Map<string, AbortController>()
   private readonly processingGate = new ProcessingGate(this.shutdown.signal, this.deletingBases)
+  private readonly directories = new DirectoryCoordinator(this.processingGate, this.shutdown.signal, {
+    store: () => this.requireStore(),
+    authMode: () => this.authMode,
+    beginStorageQuota: payer => this.beginStorageQuota(payer),
+    performDirectorySync: (...args) => this.performDirectorySync(...args),
+    publish: (id, work) => this.withProcessingPublication(id, this.shutdown.signal, () => undefined, work),
+    touchBase: id => this.touchBase(id),
+    diagnostic: safeIndexingErrorMessage,
+    warn: message => this.ctx.logger.warn(message),
+  })
+  private readonly citationViewer = new CitationViewer({
+    shutdown: this.shutdown.signal,
+    processing: this.processingGate,
+    downloadSlots: this.downloadSlots,
+    readBytes: this.citationReadBytes,
+    store: () => this.requireStore(),
+    storedText: (doc, signal) => this.storedText(doc, signal),
+    loadProjection: (...args) => this.artifacts.load(...args),
+    chunkSeparator: id => this.getConfigFor(id).chunkSeparator,
+    readRaw: (id, signal, size) => this.getRawFile(id, signal, size),
+    warn: message => this.ctx.logger.warn(message),
+  })
   private mainGpuAllowed = true
   /** The teardown effect is registered once; resumed pools reuse it. */
   private localEmbeddingEffectRegistered = false
@@ -1038,7 +1005,7 @@ export class KnowledgeService extends Service {
   }
 
   private async drainProcessing(): Promise<boolean> {
-    await this.citationBackfill.stop()
+    await this.citationViewer.stopBackfill()
     for (const { model, jobId } of this.activeOllamaPulls()) this.cancelOllamaPull(model, jobId)
     // Admission is already closed. A transaction validating its stored vectors
     // must finish before its encoder is retired.
@@ -1047,7 +1014,7 @@ export class KnowledgeService extends Service {
       this.disposeLocalEmbeddingWorkers(),
       disposeLocalModelWorker(), disposeLocalRerankProcess(), disposeOcrWorker(), disposeOvis(),
       disposePdfParseWorker(), this.mineruDeployment.pause(), this.ocr3Installer.dispose(),
-      this.citationRuntime.drain(), Promise.allSettled([...this.pullTasks]), this.processingGate.drainParsers(), this.store?.drainCheckpoint?.(),
+      this.citationViewer.drainRecognition(), Promise.allSettled([...this.pullTasks]), this.processingGate.drainParsers(), this.store?.drainCheckpoint?.(),
     ] as const)
     for (const result of results) if (result.status === 'rejected') throw result.reason
     return results[0].status === 'fulfilled' && results[0].value
@@ -1258,7 +1225,7 @@ export class KnowledgeService extends Service {
   }
 
   beginInteractiveEmbedding(agentId = 'service'): { paused: boolean } {
-    this.citationBackfill.foreground()
+    this.citationViewer.foreground()
     // Remember turns already in progress when a pool binds or is replaced.
     if (!this.activeInteractiveAgents.size && this.localEmbedder instanceof MultiLaneEmbedder) this.localEmbedder.preemptForInteractive()
     this.activeInteractiveAgents.add(agentId)
@@ -1575,7 +1542,7 @@ export class KnowledgeService extends Service {
       this.storageError = error instanceof Error ? error : new Error(String(error))
       this.ctx.logger.error(`knowledge: ${this.storageError.message}`)
     }
-    this.ctx.effect(() => () => this.pdfViewWorkers.close(), 'knowledge: stop PDF viewer workers')
+    this.ctx.effect(() => () => this.citationViewer.closeRenderers(), 'knowledge: stop PDF viewer workers')
     const store = this.store
     const nonce = process.env.DSH_KNOWLEDGE_BENCHMARK_NONCE
     if (store?.raw && nonce && /^[0-9a-f]{64}$/.test(nonce)) {
@@ -1602,7 +1569,7 @@ export class KnowledgeService extends Service {
     }
     this.ctx.effect(() => async () => {
       this.shutdown.abort()
-      await this.citationBackfill.stop()
+      await this.citationViewer.stopBackfill()
       this.chatPresence.dispose()
       for (const controller of this.processingControllers.values()) controller.abort()
       for (const active of this.indexing.values()) active.controller?.abort()
@@ -1611,12 +1578,12 @@ export class KnowledgeService extends Service {
       for (;;) {
         const pending = [
           ...this.storageTasks, ...this.activePublications, ...this.baseWriteChains.values(),
-          ...this.urlTasks.values(), ...this.sharePointSyncChains.values(), ...this.directorySyncChains.values(),
+          ...this.urlTasks.values(), ...this.sharePointSyncChains.values(), ...this.directories.pending(),
         ]
         if (!pending.length) break
         await Promise.allSettled(pending)
       }
-      await Promise.allSettled([...this.activeSearches, this.citationRuntime.drain()])
+      await Promise.allSettled([...this.activeSearches, this.citationViewer.drainRecognition()])
       await store?.close()
     }, 'knowledge: close store')
     // Terminate the local-model inference worker on teardown so a loaded
@@ -3128,94 +3095,20 @@ export class KnowledgeService extends Service {
 
   // ── bases ─────────────────────────────────────────────────────────────────
 
-  private async prepareBase(request: CreateBaseRequest): Promise<KnowledgeBase> {
-    const name = request.name.trim()
-    if (name.length === 0) throw new Error('base name is required')
-    const now = Date.now()
-    const store = this.requireStore()
-    const group = request.group?.trim()
-    // Resolve the graph target before any durable write: a bad URL/UPN or
-    // missing app credentials must not leave an empty half-created base.
-    let config = request.config
-    checkLayout(resolveConfigFor(this.baseConfig, store.getConfigOverrides(), config && compactBaseConfig(config)), config)
-    const graphTarget = request.sharepoint?.target?.trim()
-    if (graphTarget !== undefined && graphTarget !== '') {
-      const resolved = await this.resolveSharePoint(graphTarget)
-      config = {
-        ...(config ?? {}),
-        sharepoint: {
-          target: resolved.target,
-          siteId: resolved.siteId,
-          driveId: resolved.driveId,
-          oneDrive: resolved.oneDrive,
-        },
-      }
-    }
-    const base: KnowledgeBase = {
-      id: crypto.randomUUID(),
-      name,
-      description: request.description?.trim() ?? '',
-      ...(group !== undefined && group.length > 0 ? { group } : {}),
-      ...(config !== undefined ? { config: compactBaseConfig(config) } : {}),
-      createdAt: now,
-      updatedAt: now,
-    }
-    return base
+  createBase(request: CreateBaseRequest): Promise<KnowledgeBase> {
+    return this.libraries.createBase(request)
   }
 
-  async createBase(request: CreateBaseRequest): Promise<KnowledgeBase> {
-    const store = this.requireStore()
-    const base = await this.prepareBase(request)
-    await this.publishGroupedBase(store, base)
-    // The first local base a user creates becomes the drop target: a later
-    // import with no explicit selection lands here instead of silently
-    // creating another library.
-    if (eligibleUploadDefault(base) && this.getDefaultBaseId() === undefined) await store.setDefaultBaseId(base.id)
-    return base
-  }
-
-  /** Base that receives imports made without an explicit base selection. */
   getDefaultBaseId(): string | undefined {
-    const store = this.requireStore()
-    const id = store.getDefaultBaseId()
-    const base = id === undefined ? undefined : store.getBase(id)
-    return base && eligibleUploadDefault(base) ? id : undefined
+    return this.libraries.getDefaultBaseId()
   }
 
-  /** Set (or clear, with `undefined`) the default import base. */
-  async setDefaultBase(baseId: string | undefined): Promise<KnowledgeBase | undefined> {
-    const store = this.requireStore()
-    if (baseId === undefined) {
-      await store.setDefaultBaseId(undefined)
-      return undefined
-    }
-    const base = store.getBase(baseId)
-    if (base === undefined) throw new NotFoundError(`knowledge base not found: ${baseId}`)
-    this.requireLocalUpload(baseId)
-    if (!eligibleUploadDefault(base)) throw new ConflictError('A private base cannot be the profile upload default.')
-    await store.setDefaultBaseId(baseId)
-    return base
+  setDefaultBase(baseId: string | undefined): Promise<KnowledgeBase | undefined> {
+    return this.libraries.setDefaultBase(baseId)
   }
 
-  /**
-   * Resolve the base a base-less import should use, creating and persisting a
-   * default base when none exists. The name hint is usually the dropped file
-   * name; `Knowledge` is the fallback.
-   */
-  async ensureDefaultBase(nameHint?: string): Promise<{ base: KnowledgeBase; created: boolean }> {
-    // Serialize the read-then-create section: two files dropped at once on a
-    // fresh install must land in ONE auto-created base, not two libraries
-    // racing to become the default.
-    return this.withBaseWriteLock(DEFAULT_BASE_LOCK_KEY, async () => {
-      const store = this.requireStore()
-      const configuredId = store.getDefaultBaseId()
-      const configured = configuredId === undefined ? undefined : store.getBase(configuredId)
-      if (configured && eligibleUploadDefault(configured)) return { base: configured, created: false }
-      // Heal a default pointing at a deleted base before creating the successor.
-      if (configuredId !== undefined) await store.setDefaultBaseId(undefined)
-      const base = await this.createBase({ name: autoBaseName(nameHint) })
-      return { base, created: true }
-    })
+  ensureDefaultBase(nameHint?: string): Promise<{ base: KnowledgeBase; created: boolean }> {
+    return this.libraries.ensureDefaultBase(nameHint)
   }
 
   // Drafts are deliberately absent from listBases(). Register under the
@@ -3283,7 +3176,7 @@ export class KnowledgeService extends Service {
     }
     const mergedConfig = mergeRestoreConfig(source.config, config)
     const restoredOwner = mergedConfig?.ownerId
-    const base = await this.prepareBase({
+    const base = await this.libraries.prepareBase({
       name: name.trim() || `${source.name} (restored)`,
       description: source.description,
       group: source.group,
@@ -3514,7 +3407,7 @@ export class KnowledgeService extends Service {
     }
     for (const doc of documents) {
       this.clearIndexingHistory(doc.id)
-      this.evictCitationCaches(doc.id)
+      this.citationViewer.evict(doc.id)
       this.directorySyncScheduler.remove(doc.id)
       this.deferredDocuments.delete(doc.id)
     }
@@ -3580,7 +3473,7 @@ export class KnowledgeService extends Service {
           // Only synchronization owns cursors, progress and reconciliation.
           config = { ...config, sharepoint: prior }
         } else if (prior || proposed) {
-          if (proposed && !prior && (this.directorySyncChains.has(id)
+          if (proposed && !prior && (this.directories.busy(id)
             || [...this.indexing.values()].some(task => task.baseId === id)
             || [...this.jobSnapshots().values()].some(job => job.baseId === id && (!job.done || job.suspended || job.retainResumeRecord))
             || documentHeaders(store, id).some(doc => !doc.sharePointItemId))) {
@@ -3877,7 +3770,7 @@ export class KnowledgeService extends Service {
    * outside the publication lock. Pausing only drains active writes. */
   private async trackStorage<T>(work: () => Promise<T>): Promise<T> {
     this.shutdown.signal.throwIfAborted()
-    this.citationBackfill.foreground()
+    this.citationViewer.foreground()
     const task = work()
     this.storageTasks.add(task)
     try { return await task } finally { this.storageTasks.delete(task) }
@@ -4115,7 +4008,7 @@ export class KnowledgeService extends Service {
 
   private async deleteOrphanArtifacts(baseId: string, documentId: string): Promise<void> {
     if (this.requireStore().getDocument(documentId)) return
-    this.evictCitationCaches(documentId)
+    this.citationViewer.evict(documentId)
     try {
       await this.artifacts.deleteDocument(baseId, documentId)
     } catch {
@@ -4646,7 +4539,7 @@ export class KnowledgeService extends Service {
           for (const id of credit.baselineIds ?? []) this.storageQuotaLedgers.get(credit.userId)?.baseline.delete(id)
           await this.creditRemovedStorage(credit.quota, credit.userId === quota?.userId ? Math.max(0, credit.bytes - actual) : credit.bytes, credit.userId)
         }
-        this.evictCitationCaches(old.id)
+        this.citationViewer.evict(old.id)
         if (old.rawFilePath) await store.raw?.delete(old.rawFilePath).catch(() => {})
         await this.artifacts.deleteDocument(baseId, old.id).catch(() => {})
         await this.touchBase(baseId)
@@ -5589,7 +5482,7 @@ export class KnowledgeService extends Service {
       if (this.jobs.get(jobId)?.explicitCancel) throw new DOMException('Processing cancelled.', 'AbortError')
       const recovery: { block?: ResumeRecord['quotaBlock'] } = {}
       let sync = await this.quotaRecovery.run(recovery, () =>
-        this.syncDirectorySource(prepared.root, prepared.sourcePath, prepared.mode, items, undefined, importedBy, quota))
+        this.directories.sync(prepared.root, prepared.sourcePath, prepared.mode, items, undefined, importedBy, quota))
       this.shutdown.signal.throwIfAborted()
       this.assertSourceSession()
       const errors = sync.items
@@ -6294,7 +6187,7 @@ export class KnowledgeService extends Service {
       await sourceDirectory(canonical)
       const bound = await this.bindDocumentSourcePath(source, canonical, true)
       if (bound.relocatingSource) {
-        const outcome = await this.syncDirectorySource(bound, canonical, 'rebound', [], undefined, bound.directorySyncUserId ?? bound.importedBy)
+        const outcome = await this.directories.sync(bound, canonical, 'rebound', [], undefined, bound.directorySyncUserId ?? bound.importedBy)
         if (outcome.status === 'partial') {
           throw new Error(`Source path saved. Partial scan of ${canonical} found ${outcome.failed} unresolved items. `
             + `Created ${outcome.created}, updated ${outcome.updated}, deleted ${outcome.deleted}. Check the folder and retry the scan.`)
@@ -6431,7 +6324,7 @@ export class KnowledgeService extends Service {
     const store = this.requireStore()
     const existing = store.getDocument(id)
     if (existing === undefined) return
-    this.evictCitationCaches(id)
+    this.citationViewer.evict(id)
     // Invalidate any in-flight indexing for this document (Cherry cancels a
     // subtree's jobs before a delete): its finishing writes must not
     // resurrect the row or write chunks under the deleted item, and its
@@ -6474,7 +6367,7 @@ export class KnowledgeService extends Service {
     const store = this.requireStore()
     await store.deleteDocument(doc.id)
     this.clearIndexingHistory(doc.id)
-    this.evictCitationCaches(doc.id)
+    this.citationViewer.evict(doc.id)
     this.deferredDocuments.delete(doc.id)
     this.directorySyncScheduler.remove(doc.id)
     await this.applyQuotaCredits(credits)
@@ -6650,7 +6543,7 @@ export class KnowledgeService extends Service {
     // A full rebuild needs its own pass, independent of the earlier scan's
     // result and caller. Recheck admission and read the live row after it.
     while (options.rebuildTree) {
-      const pending = this.directoryScans.get(id)
+      const pending = this.directories.active(id)
       if (!pending) break
       await pending.result.catch(() => undefined)
       const current = documentHeaderById(store, id)
@@ -6701,7 +6594,7 @@ export class KnowledgeService extends Service {
       // a source path fall back to re-indexing the existing children only.
       const children = options.selection?.manual.children(id)
       if (!children && document.sourcePath !== undefined && options.mode === undefined) {
-        const result = await this.rescanDirectory(document, undefined, options.rebuildTree, options.scheduleCurrent).result
+        const result = await this.directories.rescan(document, undefined, options.rebuildTree, options.scheduleCurrent).result
         if (result.sync) options.selection?.adopted(result.sync.items)
         return result
       }
@@ -6820,7 +6713,7 @@ export class KnowledgeService extends Service {
     } finally {
       this.indexing.delete(id)
       this.processingProgress.delete(id)
-      this.evictCitationCaches(id)
+      this.citationViewer.evict(id)
     }
   }
 
@@ -7261,43 +7154,9 @@ export class KnowledgeService extends Service {
     return { text }
   }
 
-  /** Reindexing a tracked directory is the same operation as re-importing its
-   * source: one source identity, one diff engine, and one truthful result. */
-  private rescanDirectory(document: KnowledgeDocument, runId: string = crypto.randomUUID(), rebuildTree = false, scheduleCurrent?: () => boolean): DirectoryScan {
-    const pending = this.directoryScans.get(document.id)
-    if (pending !== undefined) return pending
-    const items: DirectorySyncItem[] = []
-    const result = this.withDirectorySyncLock(document.baseId, async () => {
-      const source = this.requireStore().getDocument(document.id)
-      if (source === undefined) throw new NotFoundError('directory source no longer exists')
-      // The timer could have fired before a pause or a queued settings edit.
-      // Validate its exact generation under the same lock as the approved interval.
-      if (scheduleCurrent && (!scheduleCurrent() || !source.syncIntervalMinutes
-        || (this.authMode !== 'none' && !source.syncApproved))) return source
-      // New files discovered by a rescan keep the source root's importer so a
-      // scheduled tree sync cannot move their storage back to the owner row.
-      const sync = await this.syncDirectorySource(source, source.sourcePath!, 'synced', items, runId,
-        source.directorySyncUserId ?? source.importedBy, undefined,
-        scheduleCurrent ? 'scheduled' : rebuildTree ? 'rebuild' : 'manual')
-      const current = this.requireStore().getDocument(source.id) ?? source
-      return { ...current, sync }
-    })
-    const scan = { runId, items, result }
-    this.directoryScans.set(document.id, scan)
-    const clear = (): void => { this.directoryScans.delete(document.id) }
-    void result.then(clear, clear)
-    return scan
-  }
-
-  private activeDirectoryScan(doc: KnowledgeDocument): DirectoryScanProgress | undefined {
-    const scan = this.directoryScans.get(doc.id)
-    if (scan === undefined) return undefined
-    return { runId: scan.runId, sourceId: doc.id, title: doc.title, processed: scan.items.length, lastPath: scan.items.at(-1)?.relativePath }
-  }
-
   getDirectoryRescan(sourceId: string): DirectoryScanSnapshot {
     const doc = this.requireStore().getDocument(sourceId)
-    return doc === undefined ? {} : { active: this.activeDirectoryScan(doc), last: doc.lastDirectorySync }
+    return doc === undefined ? {} : { active: this.directories.progress(doc), last: doc.lastDirectorySync }
   }
 
   private canImportPathFor(user: SessionUser, baseId: string): boolean {
@@ -7317,8 +7176,8 @@ export class KnowledgeService extends Service {
     if (user && !this.canImportPathFor(user, doc.baseId)) {
       throw new AuthError(403, 'forbidden', 'This base does not allow path imports for this account')
     }
-    if (!this.directoryScans.has(sourceId) && (runId === undefined || runId !== doc.lastDirectorySync?.runId)) {
-      this.runBackground('directory rescan', this.rescanDirectory(doc, runId).result)
+    if (!this.directories.active(sourceId) && (runId === undefined || runId !== doc.lastDirectorySync?.runId)) {
+      this.runBackground('directory rescan', this.directories.rescan(doc, runId).result)
     }
     return this.getDirectoryRescan(sourceId)
   }
@@ -7341,18 +7200,8 @@ export class KnowledgeService extends Service {
     })
   }
 
-  /** Separate from the short metadata write lock: a scan itself performs writes. */
   private withDirectorySyncLock<T>(baseId: string, task: () => Promise<T>): Promise<T> {
-    const previous = this.directorySyncChains.get(baseId) ?? Promise.resolve()
-    const execute = (): Promise<T> => {
-      if (this.shutdown.signal.aborted) throw new Error('knowledge service is stopping')
-      return this.processingGate.withDirectory(baseId, task)
-    }
-    const run = previous.then(execute, execute)
-    this.directorySyncChains.set(baseId, run)
-    const cleanup = (): void => { if (this.directorySyncChains.get(baseId) === run) this.directorySyncChains.delete(baseId) }
-    void run.then(cleanup, cleanup)
-    return run
+    return this.directories.lock(baseId, task)
   }
 
   async setDirectorySyncInterval(sourceId: string, intervalMinutes: number): Promise<{ intervalMinutes: number }> {
@@ -7362,7 +7211,7 @@ export class KnowledgeService extends Service {
     if (source === undefined) throw new NotFoundError('directory source not found')
     // A paused scan can hold this queue indefinitely. A schedule edit must
     // either take the lock immediately or fail before the HTTP caller leaves.
-    if (this.directorySyncChains.has(source.baseId)) {
+    if (this.directories.busy(source.baseId)) {
       throw new ConflictError('A folder operation is in progress. Finish or resume it before changing the schedule.')
     }
     return this.withDirectorySyncLock(source.baseId, () => this.withBaseWriteLock(source.baseId, async () => {
@@ -7382,58 +7231,6 @@ export class KnowledgeService extends Service {
   /** Synchronize a single source-root against disk. Root validation happens
    * before any write; child failures are preserved as itemized `partial`
    * outcomes instead of being rethrown after useful work succeeds. */
-  private async syncDirectorySource(
-    root: KnowledgeDocument,
-    sourcePath: string,
-    mode: 'created' | 'synced' | 'rebound',
-    items: DirectorySyncItem[] = [],
-    runId?: string,
-    importedBy?: string,
-    quota?: ImportQuota,
-    purpose: DirectoryScanPurpose = 'manual',
-  ): Promise<DirectorySyncResult> {
-    const startedAt = Date.now()
-    // The timestamp and history describe one scan. Publish them together so
-    // pause cannot acknowledge a half-recorded scan or a pending failure.
-    const record = (run: DirectorySyncRun): Promise<void> => this.withProcessingPublication(
-      root.baseId, this.shutdown.signal, () => undefined, async () => {
-        const store = this.requireStore()
-        const current = store.getDocument(root.id)
-        if (!current) return
-        const completed = run.status !== 'failed'
-        await store.putDocument({
-          ...current,
-          ...(completed ? { updatedAt: nextPublicationTime(current.updatedAt) } : {}),
-          lastDirectorySync: { ...run, ...(runId === undefined ? {} : { runId }) },
-        })
-        if (completed) await this.touchBase(root.baseId)
-      })
-    try {
-      // A manual tree import and the scheduled resync share this entry point.
-      // Seed one actual-storage reservation per pass; an existing guard from a
-      // flat directory job is reused so the whole job has one running total.
-      // A folder created in the panel can be bound later with no importer.
-      // New children must use the same storage ceiling as updated children.
-      const payer = importedBy || root.directorySyncUserId || root.importedBy
-        || this.requireStore().getBase(root.baseId)?.config?.ownerId || 'public'
-      const jobQuota = quota ?? await this.beginStorageQuota(payer)
-      const result = await this.performDirectorySync(root, sourcePath, mode, items, importedBy, jobQuota, purpose)
-      const { items: _items, sourceId: _sourceId, ...summary } = result
-      const firstFailure = result.items.find(item => item.action === 'failed')
-      await record({ ...summary, startedAt, finishedAt: Date.now(),
-        ...(firstFailure !== undefined ? { error: safeIndexingErrorMessage(`${firstFailure.relativePath}: ${firstFailure.error?.message ?? 'sync failed'}`) } : {}) })
-      return result
-    } catch (error) {
-      const counts = directoryCounts(items)
-      counts.failed++ // The scan itself failed in addition to any per-item failures.
-      await record({ startedAt, finishedAt: Date.now(), status: 'failed', ...counts,
-        error: safeIndexingErrorMessage(error instanceof Error ? error.message : String(error)) }).catch(writeError => {
-        this.ctx.logger.warn(`knowledge: could not record directory sync failure: ${writeError instanceof Error ? writeError.message : String(writeError)}`)
-      })
-      throw error
-    }
-  }
-
   private async performDirectorySync(
     root: KnowledgeDocument,
     sourcePath: string,
@@ -8436,7 +8233,7 @@ export class KnowledgeService extends Service {
             await settled(id)
             continue
           }
-          if (!doc || doc.baseId !== baseId || (this.documentTask(id) && !(plan.mode === 'full' && this.directoryScans.has(id)))
+          if (!doc || doc.baseId !== baseId || (this.documentTask(id) && !(plan.mode === 'full' && this.directories.active(id)))
             || (doc.sourceType === 'directory' && (doc.sourcePath === undefined || plan.mode !== 'full'))
             || (plan.mode === 'damaged' && !isDamageCandidate(doc))) {
             job.skipped++
@@ -8715,7 +8512,7 @@ export class KnowledgeService extends Service {
     }
     const lexicalOnly = this.getConfigFor(baseId).embeddingProvider === 'none'
     return allDocs.map(doc => {
-      const directoryScan = this.activeDirectoryScan(doc)
+      const directoryScan = this.directories.progress(doc)
       const embedded = withChunks.has(doc.id) && !missingEmbedding.has(doc.id)
       const active = this.documentTask(doc.id)
       const status = this.indexStatus(doc, lexicalOnly ? withChunks.has(doc.id) : embedded)
@@ -9569,59 +9366,6 @@ export class KnowledgeService extends Service {
     }
   }
 
-  /** Share bytes and the page count through the last render using them.
-   * Keep up to two small recent PDFs for the next viewport request. */
-  private withCitationPdf<R>(id: string, revision: string, signal: AbortSignal | undefined,
-    use: (source: { bytes: Uint8Array; pageCount: number } | 'count_failed' | undefined) => R | Promise<R>): Promise<R> {
-    const key = id + ':' + revision
-    const prune = () => pruneBoundedCache(this.recentCitationSources, entry => entry.bytes.byteLength,
-      { maxEntries: 2, maxBytes: 32 * 1024 * 1024, ttlMs: 20_000 })
-    return this.citationSources.with(key, signal, async owner => {
-      const releaseSlot = await this.rawReadSlots.acquire(1, owner)
-      let releaseBytes: (() => void) | undefined
-      const release = () => { releaseBytes?.(); releaseSlot() }
-      try {
-        owner.throwIfAborted()
-        this.assertCitationRevision(id, revision)
-        prune()
-        const store = this.requireStore(), header = documentHeaderById(store, id)
-        const cached = header?.externalOriginal ? undefined : this.recentCitationSources.get(key)
-        if (cached) { cached.at = Date.now(); return { value: cached, release } }
-        const prefix = header?.rawFilePath && store.raw ? await store.raw.prefix(header.rawFilePath, owner) : undefined
-        const size = header?.externalOriginal ? header.fileSize : prefix && isPdfBytes(prefix.bytes) ? prefix.size : undefined
-        if (!size || size > this.citationReadBytes.limit) return { value: undefined, release }
-        releaseBytes = await this.citationReadBytes.acquire(size, owner)
-        this.assertCitationRevision(id, revision)
-        const raw = await this.getRawFile(id, owner, size).catch(error => {
-          // A missing mount must not block the indexed transcript. Continue
-          // to reject a changed publication, even for a non-PDF file.
-          if (!header?.externalOriginal || !(error instanceof ConflictError) || error instanceof DocumentChangedError
-            || !header.fileName || !extensionOf(header.fileName) || extensionOf(header.fileName) === 'pdf'
-            || header.mimeType?.split(';')[0]?.trim().toLowerCase() === 'application/pdf') throw error
-          this.assertCitationRevision(id, revision)
-          return undefined
-        })
-        owner.throwIfAborted()
-        if (!raw || !isPdfBytes(raw.bytes)) return { value: undefined, release }
-        let pageCount: number
-        raw.bytes = sharePdfBytes(raw.bytes)
-        try {
-          pageCount = await pdfPageCount(raw.bytes, owner, this.pdfViewWorkers)
-        } catch {
-          owner.throwIfAborted()
-          return { value: 'count_failed' as const, release }
-        }
-        owner.throwIfAborted()
-        this.assertCitationRevision(id, revision)
-        const source = { at: Date.now(), bytes: raw.bytes, pageCount }
-        if (!header?.externalOriginal && source.bytes.byteLength <= 32 * 1024 * 1024) { this.recentCitationSources.set(key, source); prune() }
-        return { value: source, release }
-      } catch (error) { release(); throw error }
-    }, use)
-  }
-
-  /** The viewer walks neighboring windows of one immutable publication.
-   * Limit the combined source strings independently of the document-row LRU. */
   private async storedText(doc: KnowledgeDocument, signal?: AbortSignal): Promise<PassageText> {
     if (doc.rawText !== undefined) return { text: doc.rawText }
     if (doc.processing) {
@@ -9640,497 +9384,32 @@ export class KnowledgeService extends Service {
     return source.text
   }
 
-  private async citationTextSource(header: DocumentHeader, signal?: AbortSignal): Promise<PassageText & { revision: string }> {
-    const store = this.requireStore()
-    const prune = () => pruneBoundedCache(this.citationTextSources, entry => entry.text.length * 2 + 256,
-      { maxEntries: 8, maxBytes: 256 * 1024 * 1024, ttlMs: 120_000 })
-    prune()
-    const prior = this.citationTextSources.get(header.id)
-    if (prior && (prior.header === header || (header.contentHash && samePublication(prior.header, header)))) {
-      prior.at = Date.now()
-      return prior
-    }
-    const doc = store.getDocument(header.id)
-    if (!doc) throw new NotFoundError('document not found')
-    const source = await this.storedText(doc, signal)
-    signal?.throwIfAborted()
-    const current = documentHeaderById(store, doc.id)
-    if (!current || !samePublication(doc, current)) throw new ConflictError('This source changed. Reload the citation.')
-    const published = documentRevision(doc)
-    const revision = doc.rawText === undefined
-      ? sha256(JSON.stringify([published, source.approximate === true, sha256(source.text)])) : published
-    const entry = { at: Date.now(), header: current, ...source, revision }
-    this.citationTextSources.set(doc.id, entry)
-    prune()
-    return entry
+  getCitationText(documentId: string, options: CitationTextOptions, signal?: AbortSignal): Promise<CitationTextWindow> {
+    return this.citationViewer.getCitationText(documentId, options, signal)
   }
 
-  private citationHeaderRevision(header: DocumentHeader): string {
-    if (!header.contentHash && header.hasRawText) {
-      const prior = this.citationTextSources.get(header.id)
-      if (prior?.header === header) return prior.revision
-      return documentRevision(this.requireStore().getDocument(header.id) ?? header)
-    }
-    return documentRevision(header)
+  getDocumentPageImage(documentId: string, pageIndex: number, expectedRevision?: string, signal?: AbortSignal): Promise<PdfPageImage | undefined> {
+    return this.citationViewer.getDocumentPageImage(documentId, pageIndex, expectedRevision, signal)
   }
 
-  async getCitationText(documentId: string, options: {
-    page?: number; chunkId?: string; quote?: string; quoteHint?: string; excerpt?: string; quoteOnly?: boolean; before?: number; after?: number; revision?: string
-  }, signal?: AbortSignal): Promise<CitationTextWindow> {
-    signal?.throwIfAborted()
-    this.citationBackfill.foreground()
-    const store = this.requireStore()
-    const doc = documentHeaderById(store, documentId)
-    if (!doc) throw new NotFoundError('document not found')
-    const { text: source, revision, approximate } = await this.citationTextSource(doc, signal)
-    signal?.throwIfAborted()
-    const { before, after, chunkId } = options
-    const adjacent = before !== undefined || after !== undefined
-    const offset = before ?? after
-    // An initial switch from the original PDF carries its publication token.
-    // Subsequent offsets belong exclusively to the returned text projection.
-    if (options.revision !== revision && (adjacent || (options.revision !== undefined
-      && options.revision !== this.citationHeaderRevision(doc)))) {
-      throw new ConflictError('This source changed. Reload the citation.')
-    }
-    if (offset !== undefined && (offset > source.length || offset !== citationSliceEnd(source, offset))) {
-      throw new ConflictError('This text window is no longer available. Reload the citation.')
-    }
-    const chunk = !adjacent && chunkId ? store.getChunk(chunkId, false) : undefined
-    const loadProjection = async () => {
-      if (!doc.processing) return undefined
-      const parsed = await this.artifacts.load(doc.baseId, doc.id, doc.processing, signal).catch(() => undefined)
-      signal?.throwIfAborted()
-      const current = documentHeaderById(store, documentId)
-      if (!current || !samePublication(doc, current)) throw new ConflictError('This source changed. Reload the citation.')
-      return parsed
-    }
-    let projection: ReturnType<typeof loadProjection> | undefined
-    const getProjection = () => projection ??= loadProjection()
-    const currentPassage = chunk?.docId === doc.id && matchesCitationRevision(doc, chunk)
-    const { focus, pageOffset: targetOffset } = locateTextTarget({
-      source, fileName: doc.fileName, options,
-      chunk: currentPassage ? chunk : undefined,
-      allowUnanchored: !adjacent && chunkId === undefined,
-      preceding: index => store.precedingChunkTexts(documentId, index),
-      separator: () => this.getConfigFor(doc.baseId).chunkSeparator,
-      projection: currentPassage && chunk.sourceSpans?.length && doc.processing && chunk.processingRevision === doc.processing.revision
-        ? { parsed: await getProjection(), revision: doc.processing.revision } : undefined,
-    })
-    let pageOffset = targetOffset
-    // An ambiguous quote still has a usable page. Navigate without marking
-    // text, but never treat a missing or superseded chunk as a page citation.
-    if (!focus && pageOffset === undefined && !adjacent && (chunkId === undefined || currentPassage) && options.page !== undefined) {
-      const parsed = await getProjection()
-      if (parsed?.text === source) {
-        const block = parsed.blocks.find(item => item.pageIndex === options.page && item.text.trim())
-        if (block && block.textStart >= 0 && source.slice(block.textStart, block.textEnd) === block.text
-          && citationSliceEnd(source, block.textStart) === block.textStart) pageOffset = block.textStart
-      }
-    }
-    const key = documentId + ':' + revision
-    const index = this.citationLines.get(key) ?? new CitationLineIndex()
-    this.citationLines.delete(key)
-    this.citationLines.set(key, index)
-    if (this.citationLines.size > 64) this.citationLines.delete(this.citationLines.keys().next().value!)
-    const title = doc.fileName ?? doc.title
-    return {
-      ...citationTextWindow(source, revision, title, { before, after: after ?? pageOffset, focus }, index),
-      ...(pageOffset !== undefined && { pageOffset }),
-      publication: documentRevision(doc),
-      ...(doc.sourceType === 'url' && { isWeb: true, webUrl: publicWebLink(doc) }),
-      format: doc.sourceType === 'url' ? 'markdown' : citationFormat(title, doc.processing?.provider, doc.mimeType),
-      ...(approximate && { approximate }),
-    }
+  getCitationOriginal(documentId: string, signal?: AbortSignal) {
+    return this.citationViewer.getCitationOriginal(documentId, signal)
   }
 
-  private assertCitationRevision(documentId: string, revision: string): void {
-    const current = documentHeaderById(this.requireStore(), documentId)
-    if (current === undefined) throw new NotFoundError('document not found')
-    if (this.citationHeaderRevision(current) !== revision) throw new ConflictError('This source changed. Reload the citation.')
+  getCitationView(documentId: string, chunkId?: string, pageIndex?: number, exactQuote?: string, signal?: AbortSignal,
+    pageHint?: number, quoteHint?: string, excerpt?: string, quoteOnly = false): Promise<CitationView> {
+    return this.citationViewer.getCitationView(documentId, chunkId, pageIndex, exactQuote, signal, pageHint, quoteHint, excerpt, quoteOnly)
   }
 
-  async getDocumentPageImage(documentId: string, pageIndex: number, expectedRevision?: string, signal?: AbortSignal): Promise<PdfPageImage | undefined> {
-    this.citationBackfill.foreground()
-    return this.renderCitationPage(documentId, pageIndex, expectedRevision, signal)
-  }
-
-  private async renderCitationPage(documentId: string, pageIndex: number, expectedRevision?: string, signal?: AbortSignal): Promise<PdfPageImage | undefined> {
-    const document = documentHeaderById(this.requireStore(), documentId)
-    if (document === undefined) return undefined
-    const revision = this.citationHeaderRevision(document)
-    if (expectedRevision !== undefined && expectedRevision !== revision) throw new ConflictError('This source changed. Reload the citation.')
-    // Revisiting a page must not read or parse the PDF again. The requested
-    // index is safe to use as a fast key; an out-of-range page simply misses.
-    const earlyKey = `${documentId}:${revision}:${pageIndex}`
-    signal?.throwIfAborted()
-    this.pruneCitationImages()
-    const early = document.externalOriginal ? undefined : this.citationPageImages.get(earlyKey)
-    if (early !== undefined) { early.at = Date.now(); return early.image }
-    const image = await this.citationImagePending.run(earlyKey, signal, async owner =>
-      this.withCitationPdf(documentId, revision, owner, async source => {
-        if (source === 'count_failed') throw new PdfViewBusyError()
-        if (!source || source.pageCount > MAX_CITATION_PAGE_INDEX + 1 || !validPageIndex(pageIndex, source.pageCount)) return undefined
-        let page: PdfPageImage
-        try { page = await renderPdfPage(source.bytes, pageIndex, owner, this.pdfViewWorkers) } catch (error) {
-          owner.throwIfAborted()
-          if (error instanceof PdfViewBusyError || (error instanceof Error && error.name === 'TimeoutError')) throw error
-          this.ctx.logger.warn(`knowledge: page render failed for ${documentId} page ${pageIndex}: ${error instanceof Error ? error.message : String(error)}`)
-          return undefined
-        }
-        owner.throwIfAborted()
-        this.assertCitationRevision(documentId, revision)
-        if (!document.externalOriginal) this.citationPageImages.set(earlyKey, { at: Date.now(), image: page })
-        this.pruneCitationImages()
-        return page
-      }))
-    this.assertCitationRevision(documentId, revision)
-    return image
-  }
-
-  /** Opt-in HTML and URL views. A normal citation lookup never refreshes a URL. */
-  async getCitationOriginal(documentId: string, signal?: AbortSignal) {
-    const document = this.getDocumentHeader(documentId)
-    if (document.sourceType !== 'url' && !/\.html?$/i.test(document.fileName ?? '')) return undefined
-    const revision = this.citationHeaderRevision(document)
-    const base = { kind: 'original' as const, page: 0, pageCount: 0, width: 0, height: 0, boxes: [],
-      revision, publication: documentRevision(document) }
-    if (document.sourceType !== 'url') return { ...base, original: { kind: 'html-file' } satisfies CitationOriginal }
-    const webUrl = publicWebLink(document)
-    const active = signal ? AbortSignal.any([this.shutdown.signal, signal]) : this.shutdown.signal
-    const release = await this.downloadSlots.acquire(1, active)
-    try {
-      const source = document.url ? await fetchUrlSource(document.url, active)
-        .then(page => page.format === 'html' ? { ...page, text: webReadingCopy(page.text) } : page)
-        .catch(() => undefined) : undefined
-      active.throwIfAborted()
-      this.assertCitationRevision(documentId, revision)
-      return { ...base, original: { kind: 'web', webUrl, ...source } satisfies CitationOriginal }
-    } finally { release() }
-  }
-
-  /**
-   * Locate the cited chunk on a PDF page. Returns normalized text-line boxes
-   * for the client overlay, or an honest scan/no-match state. Text extraction
-   * and matching happen only when a citation is opened.
-   */
-  async getCitationView(documentId: string, chunkId?: string, pageIndex?: number, exactQuote?: string, signal?: AbortSignal, pageHint?: number, quoteHint?: string, excerpt?: string, quoteOnly = false): Promise<{
-    kind: 'pdf' | 'scan' | 'no-match' | 'unsupported'
-    page: number
-    pageCount: number
-    width: number
-    height: number
-    boxes: readonly CitationRect[]
-    reason?: string
-    imageUrl?: string
-    revision?: string
-    publication?: string
-    source?: 'text' | 'ocr'
-    retryable?: boolean
-  }> {
-    this.citationBackfill.foreground()
-    const document = documentHeaderById(this.requireStore(), documentId)
-    if (document === undefined) throw new Error(`document not found: ${documentId}`)
-    const chunk = chunkId === undefined ? undefined : this.requireStore().getChunk(chunkId, false)
-    const chunkText = chunk !== undefined && chunk.docId === documentId ? chunk.text : undefined
-    // The chat links carry the exact sentence that was quoted when the client
-    // can recover it. Matching that sentence is far more precise than matching
-    // the page-sized chunk that also contains unrelated table rows.
-    const quote = citationQuote(chunkText, exactQuote, quoteHint, excerpt)
-    const explicit = !!quote?.trim()
-    const wanted = explicit ? quote!.trim() : chunkText
-    const staleMapping = chunk?.docId === documentId && !matchesCitationRevision(document, chunk)
-    const spans = chunk?.docId === documentId && !staleMapping ? chunk.sourceSpans ?? [] : []
-    const range = explicit && wanted && chunkText ? locateCitationText(chunkText, chunkText, () => [], wanted) : undefined
-    const relevant = range ? spans.filter(span => span.chunkStart < range.end && span.chunkEnd > range.start) : []
-    const anchored = explicit ? relevant : spans
-    const spanPage = anchored.find(span => span.pageIndex !== undefined)?.pageIndex
-    const evidence = (page: number): CitationEvidence => ({
-      explicit, context: chunkText, regions: anchored.flatMap(span => span.pageIndex === page && span.bbox ? [span.bbox] : []),
-    })
-    const initialPage = pageIndex ?? spanPage ?? pageHint ?? 0
-    const revision = this.citationHeaderRevision(document)
-    return this.withCitationPdf<Awaited<ReturnType<KnowledgeService['getCitationView']>>>(documentId, revision, signal, async raw => {
-      if (raw === 'count_failed') {
-        return { kind: 'unsupported', page: 0, pageCount: 0, width: 0, height: 0, boxes: [], retryable: true,
-          reason: citationReasons.citationCount }
-      }
-      if (!raw) {
-        return {
-          kind: 'unsupported', page: 0, pageCount: 0, width: 0, height: 0, boxes: [],
-          ...(extensionOf(document.fileName ?? '') === 'pdf' || document.mimeType?.split(';')[0]?.trim().toLowerCase() === 'application/pdf'
-            ? { reason: citationReasons.citationUnsupported }
-            : {}),
-        }
-      }
-      this.assertCitationRevision(documentId, revision)
-      if (raw.pageCount > MAX_CITATION_PAGE_INDEX + 1) {
-        return {
-          kind: 'unsupported', page: 0, pageCount: 0, width: 0, height: 0, boxes: [],
-          reason: citationReasons.citationLimit,
-        }
-      }
-      const loadMany = async (pages: readonly number[], subscriber = signal): Promise<Array<(PdfPageText & { pageCount: number }) | undefined>> => {
-        subscriber?.throwIfAborted()
-        const keyOf = (page: number): string => `${documentId}:${revision}:${page}`
-        const results = new Array<(PdfPageText & { pageCount: number }) | undefined>(pages.length)
-        this.pruneCitationTexts()
-        // Loading misses can evict hits, including pages in this batch.
-        const missing = new Set<number>()
-        for (const [i, page] of pages.entries()) {
-          const cached = this.citationPageTexts.get(keyOf(page))
-          if (cached) { cached.at = Date.now(); results[i] = cached.page }
-          else missing.add(page)
-        }
-        const unique = [...missing].sort((a, b) => a - b)
-        const loaded = unique.length ? await this.citationTextBatches.run(keyOf(unique[0]!) + '/' + unique.join(','), subscriber, async owner => {
-          try {
-            const values = await readPdfPagesText(raw.bytes, unique, owner, this.pdfViewWorkers)
-            owner.throwIfAborted()
-            this.assertCitationRevision(documentId, revision)
-            unique.forEach((page, i) => {
-              const text = values[i]
-              if (text) this.citationPageTexts.set(keyOf(page), { at: Date.now(), page: text })
-            })
-            this.pruneCitationTexts()
-            return values
-          } catch {
-            owner.throwIfAborted()
-            this.ctx.logger.warn('knowledge: PDF page text unavailable')
-            return unique.map(() => undefined)
-          }
-        }) : []
-        subscriber?.throwIfAborted()
-        for (const [i, page] of pages.entries()) {
-          if (missing.has(page)) results[i] = loaded[unique.indexOf(page)]
-        }
-        return results
-      }
-      if (pageIndex !== undefined && !validPageIndex(pageIndex, raw.pageCount)) {
-        throw new NotFoundError('The requested page is outside this PDF.')
-      }
-      const requested = validPageIndex(initialPage, raw.pageCount) ? initialPage : 0
-      const first = (await loadMany([requested]))[0]
-      if (first === undefined) {
-        return { kind: 'unsupported', page: 0, pageCount: 0, width: 0, height: 0, boxes: [], retryable: true, reason: citationReasons.citationRender }
-      }
-      if (!validPageIndex(requested, first.pageCount)) throw new NotFoundError('The requested page is outside this PDF.')
-      const page = requested
-      const show = (index: number, text: PdfPageText, boxes: readonly CitationRect[], reason?: string) => {
-        this.assertCitationRevision(documentId, revision)
-        return { kind: boxes.length ? 'pdf' as const : 'no-match' as const, page: index,
-          pageCount: first.pageCount, width: text.width, height: text.height, boxes, reason, revision, publication: documentRevision(document),
-          ...(boxes.length ? { source: 'text' as const } : {}),
-          imageUrl: `/knowledge/documents/${encodeURIComponent(documentId)}/page-image?page=${index}&revision=${revision}` }
-      }
-      if (staleMapping) return show(page, first, [], citationReasons.citationEarlier)
-      if (chunkId !== undefined && exactQuote !== undefined && !exactQuote.trim()) return show(page, first, [], citationReasons.citationVerify)
-      const navigate = quoteOnly && chunkText && !explicit && !excerpt && !exactQuote?.trim()
-      if (chunkId !== undefined && (!chunkText || (quoteOnly && !explicit && !navigate) || (explicit && !range))) {
-        return show(page, first, [], citationReasons.citationVerify)
-      }
-      if (spanPage !== undefined && !validPageIndex(spanPage, raw.pageCount) && pageIndex === undefined) {
-        return show(page, first, [], citationReasons.citationBounds)
-      }
-      if (pageIndex !== undefined && spanPage !== undefined && !anchored.some(span => span.pageIndex === pageIndex)) {
-        return show(page, first, [], citationReasons.citationDifferent)
-      }
-      // A legacy citation without page coordinates still needs the unique
-      // page lookup. Navigation alone must not mark the whole passage.
-      if (navigate && (pageIndex !== undefined || pageHint !== undefined || spanPage !== undefined || first.pageCount === 1)) {
-        return show(page, first, [])
-      }
-      if (wanted && (chunkText || pageIndex === undefined) && spanPage === undefined && first.pageCount > 1) {
-        const release = await this.citationScans.acquire(1, signal)
-        let found
-        try { found = await legacyCitationPage(first, page, wanted, chunkText ?? wanted, explicit, loadMany, signal) }
-        finally { release() }
-        return found && (pageIndex === undefined || found.page === pageIndex)
-          ? show(found.page, found.text, navigate ? [] : found.boxes)
-          : show(page, first, [], citationReasons.citationUnique)
-      }
-      const match = matchCitation(first, wanted, evidence(page))
-      let boxes = match.boxes
-      let reason = match.reason
-      let source: 'text' | 'ocr' | undefined = match.kind === 'match' ? 'text' : undefined
-      // The cross-page case above requires conclusive evidence. A known
-      // page can use OCR when the native text is only a header or footer.
-      if (!match.ambiguous && match.kind !== 'match' && wanted?.trim()) {
-        const ocr = this.processingGate.paused ? undefined : await this.ocrCitationBoxes(documentId, page, revision, wanted, signal, evidence(page))
-        if (ocr !== undefined && ocr.boxes.length > 0) {
-          boxes = ocr.boxes
-          source = 'ocr'
-          reason = citationReasons.citationOcr
-        } else {
-          reason = ocr?.truncated ? citationReasons.citationOcrLimit : ocr?.ambiguous ? citationReasons.citationMultiple : this.processingGate.paused
-            ? citationReasons.citationOcrPaused
-            : citationReasons.citationScroll
-        }
-      }
-      const finalPage = page === requested ? first : (await loadMany([page]))[0] ?? first
-      const result = {
-        kind: source === 'ocr' || match.kind === 'scan' ? 'scan' as const : match.kind === 'match' ? 'pdf' as const : 'no-match' as const,
-        page,
-        pageCount: first.pageCount,
-        width: finalPage.width,
-        height: finalPage.height,
-        boxes,
-        ...(reason === undefined ? {} : { reason }),
-        ...(source === undefined ? {} : { source }),
-        revision, publication: documentRevision(document),
-        imageUrl: `/knowledge/documents/${encodeURIComponent(documentId)}/page-image?page=${String(page)}&revision=${revision}`,
-      }
-      this.assertCitationRevision(documentId, revision)
-      return result
-    })
-  }
-
-  /** Yield to chat and indexing. Native text pages usually need no word OCR.
-   * A failed background page is retried on the next sweep or citation click. */
   private backfillCitationPage() {
     if (this.shutdown.signal.aborted || this.processingGate.paused || !this.store) return
     const store = this.store
     const idle = () => !this.processingGate.paused && !this.exporting && !this.activeSearches.size && !this.activeInteractiveAgents.size &&
       !this.indexing.size && !this.activePublications.size && !this.storageTasks.size &&
       ![...this.jobs.values()].some(job => !job.done && !job.cancelled)
-    return this.citationBackfill.tick(store, idle,
+    return this.citationViewer.backfill(store, idle,
       id => this.isEnabled() && this.baseVisibleToService(id) && this.resolveInvocationScope().enabled.some(base => base.id === id),
-      async (doc, firstPage, signal, advance) => {
-        if (!this.documentVisibleToService(doc.id)) return
-        const revision = this.citationHeaderRevision(doc)
-        return this.withCitationPdf(doc.id, revision, signal, async raw => {
-          if (!raw || raw === 'count_failed' || raw.pageCount > MAX_CITATION_PAGE_INDEX + 1 ||
-              !validPageIndex(firstPage, raw.pageCount)) return
-          // Amortize a remote original read over a short burst. Commit each
-          // page separately so a foreground request can preempt immediately.
-          const until = performance.now() + 10_000
-          const end = Math.min(raw.pageCount, firstPage + 8)
-          for (let page = firstPage; page < end; page++) {
-            signal.throwIfAborted()
-            if (!idle() || !this.documentVisibleToService(doc.id)) return
-            // A corrupt page must not prevent later pages from being prepared.
-            const [native] = await readPdfPagesText(raw.bytes, [page], signal, this.pdfViewWorkers).catch(() => [])
-            signal.throwIfAborted()
-            this.assertCitationRevision(doc.id, revision)
-            if (!idle()) return
-            const sample = store.citationSample?.(doc.id, page) ?? ''
-            const plain = native?.text.replace(/\s+/gu, ' ').trim() ?? ''
-            // A scan can contain a native page number or a running header.
-            const nativeText = plain.length >= 80 && (!sample || plain.includes(sample.replace(/\s+/gu, ' ').trim().slice(0, 60)))
-            const failed = !nativeText && !await this.ocrCitationBoxes(doc.id, page, revision, sample || doc.title, signal)
-            // Avoid scheduling every scan for retry when the engine is offline.
-            if (failed && !await this.citationRuntime.available(signal)) return
-            if (!advance(raw.pageCount, failed) || performance.now() >= until) return
-          }
-        })
-      }, this.processingGate.signal)
-  }
-
-  /** Persist raw word positions, never a reader's quote or their selection. */
-  private async ocrCitationBoxes(
-    documentId: string,
-    page: number,
-    revision: string,
-    chunkText: string,
-    signal?: AbortSignal,
-    evidence: CitationEvidence = {},
-  ): Promise<{ boxes: readonly CitationRect[]; ambiguous?: boolean; truncated?: boolean; width: number; height: number } | undefined> {
-    // Key on the installed selection tesseract will actually run, not on the
-    // requested script: a host with only `eng` recognizes both an English and
-    // a CJK quote with `eng`, so those requests share one page result. When CJK
-    // traineddata is installed the selection differs and the CJK quote gets its
-    // own recognition (the selection is included in the returned OcrPage too).
-    const epoch = AbortSignal.any([this.processingGate.signal, this.shutdown.signal])
-    const demand = signal ? AbortSignal.any([epoch, signal]) : epoch
-    let languages: string[]
-    try {
-      languages = await selectedTesseractLanguages(chunkText, demand, this.citationRuntime)
-    } catch (error) {
-      if (epoch.aborted) return undefined
-      throw error
-    }
-    signal?.throwIfAborted()
-    if (epoch.aborted) return undefined
-    this.assertCitationRevision(documentId, revision)
-    const store = this.requireStore().citationWords
-    const token = store?.generation(documentId)?.token
-    const language = languages.join('+')
-    const key = `${documentId}:${revision}:${page}:${language}:${token ?? ''}`
-    const locate = (words: OcrPage) => {
-      let ambiguous = false
-      const boxes = matchOcrCitation(words, chunkText, evidence, () => { ambiguous = true })
-      return { boxes, ambiguous, truncated: words.truncated, width: words.width, height: words.height }
-    }
-    this.pruneCitationOcr()
-    const cached = this.citationOcr.get(key)
-    if (cached !== undefined) {
-      cached.at = Date.now()
-      return locate(cached.page)
-    }
-    const saved = token && store?.read(documentId, token, page, language)
-    if (saved) {
-      this.citationOcr.set(key, { at: Date.now(), page: saved })
-      this.pruneCitationOcr()
-      return locate(saved)
-    }
-    const pageResult = await this.citationOcrPending.run(key, signal, async owner => {
-      const combined = AbortSignal.any([epoch, owner])
-      try {
-        if (combined.aborted || !await this.citationRuntime.available(combined)) return undefined
-        const image = await this.renderCitationPage(documentId, page, revision, combined)
-        if (!image || combined.aborted) return undefined
-        const ocr = await ocrPageWords(image.png, chunkText, languages, combined, this.citationRuntime)
-        if (!ocr || combined.aborted) return undefined
-        this.assertCitationRevision(documentId, revision)
-        if (token && store && !store.save(documentId, token, page, language, ocr)) return undefined
-        this.citationOcr.set(key, { at: Date.now(), page: ocr })
-        this.pruneCitationOcr()
-        return ocr
-      } catch (error) {
-        owner.throwIfAborted()
-        if (epoch.aborted) return undefined
-        if (error instanceof OcrCapacityError) throw error
-        this.ctx.logger.warn(`knowledge: OCR citation boxes failed for ${documentId} page ${page}: ${error instanceof Error ? error.message : String(error)}`)
-        return undefined
-      }
-    })
-    return !pageResult ? undefined : locate(pageResult)
-  }
-
-  private pruneCitationOcr(): void {
-    pruneBoundedCache(this.citationOcr, value => value.page.words.length * 96 + 128, {
-      maxEntries: 40,
-      maxBytes: 8 * 1024 * 1024,
-      ttlMs: 10 * 60_000,
-    })
-  }
-
-  private pruneCitationTexts(): void {
-    pruneBoundedCache(this.citationPageTexts, value => value.page.text.length * 2 +
-      value.page.lines.reduce((bytes, line) => bytes + 48 + (line.glyphs?.byteLength ?? 0), 0), {
-      maxEntries: 60,
-      maxBytes: 32 * 1024 * 1024,
-      ttlMs: 10 * 60_000,
-    })
-  }
-
-  private pruneCitationImages(): void {
-    pruneBoundedCache(this.citationPageImages, value => value.image.png.byteLength, {
-      maxEntries: 24,
-      maxBytes: 64 * 1024 * 1024,
-      ttlMs: 10 * 60_000,
-    })
-  }
-
-  /** Drop every cached view of a document (delete or a new revision). */
-  private evictCitationCaches(documentId: string): void {
-    this.citationTextSources.delete(documentId)
-    const prefix = `${documentId}:`
-    for (const map of [this.recentCitationSources, this.citationLines, this.citationPageTexts, this.citationPageImages, this.citationOcr]) {
-      for (const key of map.keys()) {
-        if (key.startsWith(prefix)) map.delete(key)
-      }
-    }
+      id => this.documentVisibleToService(id))
   }
 
   private verifiedOriginalText(doc: KnowledgeDocument): Uint8Array | undefined {
@@ -10403,7 +9682,7 @@ export class KnowledgeService extends Service {
   }
 
   private searchLifetime<T>(signal: AbortSignal | undefined, work: (combined: AbortSignal) => Promise<T>): Promise<T> {
-    this.citationBackfill.foreground()
+    this.citationViewer.foreground()
     const combined = signal ? AbortSignal.any([this.shutdown.signal, signal]) : this.shutdown.signal
     combined.throwIfAborted()
     const task = work(combined)
@@ -10801,7 +10080,7 @@ export class KnowledgeService extends Service {
     if (!row) return undefined
     const base = store.getBase(row.baseId)
     if (!base || graphPublicationPending(base, row)) return undefined
-    return sha256(JSON.stringify([this.citationHeaderRevision(row), accessPolicy(base), row.title,
+    return sha256(JSON.stringify([this.citationViewer.headerRevision(row), accessPolicy(base), row.title,
       row.sourcePath, row.sharePointPath, row.acl]))
   }
 
@@ -11767,7 +11046,7 @@ export class KnowledgeService extends Service {
       this.ctx.logger.warn('knowledge: generation published, journal acknowledgement deferred')
     })
     if (options?.replace) this.clearIndexingHistory(options.replace.id)
-    this.evictCitationCaches(document.id)
+    this.citationViewer.evict(document.id)
     // Completed means the publication transaction committed. An aborted
     // inference or a failed metadata write must never leave a success row.
     this.progressLinger.delete(document.id)
@@ -12176,20 +11455,6 @@ function safeIndexingErrorMessage(message: string): string {
   return normalized.slice(0, snapSliceEnd(normalized, 300))
 }
 
-/** A friendly base name from the first dropped file, or the generic fallback. */
-function autoBaseName(fileName?: string): string {
-  if (fileName === undefined || fileName.trim() === '') return AUTO_BASE_NAME
-  const stem = basename(fileName, extname(fileName)).trim()
-  const cleaned = stem.replace(/[\u0000-\u001f<>:"/\\|?*]+/g, ' ').replace(/\s+/g, ' ').trim()
-  return cleaned.length > 0 ? cleaned.slice(0, 120) : AUTO_BASE_NAME
-}
-
-function matchesCitationRevision(doc: DocumentHeader, chunk: KnowledgeChunk): boolean {
-  const revision = doc.processing?.revision
-  return (chunk.processingRevision === undefined || chunk.processingRevision === revision)
-    && !chunk.sourceSpans?.some(span => span.revision !== revision)
-}
-
 function requiresProcessorRecovery(error: unknown): boolean {
   return ['submission_unknown', 'result_not_saved', 'poll_interrupted', 'job_lost'].includes(processorErrorCode(error))
 }
@@ -12231,21 +11496,6 @@ function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
 export function clampRawTextLimit(limit: number | undefined): number | undefined {
   if (limit === undefined || !Number.isFinite(limit)) return undefined
   return Math.min(MAX_RAW_TEXT_LIMIT, Math.max(0, Math.trunc(limit)))
-}
-
-/** Drop empty-string config fields so a base only stores real overrides. */
-function compactBaseConfig(config: BaseConfig): BaseConfig {
-  const next: Record<string, unknown> = {}
-  for (const [key, value] of Object.entries(config)) {
-    if (typeof value === 'string') {
-      if (!clearsBaseSetting(key, value)) next[key] = value
-    } else if (typeof value === 'boolean') {
-      next[key] = value
-    } else if (value != null && (Number.isFinite(value) || typeof value === 'object')) {
-      next[key] = value
-    }
-  }
-  return next as BaseConfig
 }
 
 /** Intersect a caller's metadata filter with the ACL allow-list. */

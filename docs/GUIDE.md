@@ -179,13 +179,12 @@ The chunk database is a separate SQLite file owned by the plugin:
 | `document_generation_stage` / `_chunk` / `_commit` | generation journal for crash-safe publication |
 | `chunk_meta` | migration markers |
 
-The SQLite vector search streams rows that do not fit its shared cache.
-The defaults allow 1 GiB across up to 128 bases. Above 400,000 vectors in
-a base, search compares compact sign bits first and normally selects 512
-candidates by Hamming distance for exact cosine scoring. A relevant passage
-can fall outside that shortlist. Test representative queries on the full
-library before relying on a large index. See [cache limits](FEATURES.md)
-and `src/knowledge/chunkdb.ts`.
+SQLite vector search caches up to 1 GiB across 128 bases by default and
+streams the remaining rows. Above 400,000 vectors in a base it builds
+persistent int8 pages on first use. These pages rule out vectors whose
+upper score bound cannot beat the current results. All winning scores
+come from the original float32 vectors. See [cache limits](FEATURES.md)
+for disk usage, build recovery and fallback behavior.
 
 Downgrade caveat: after the one-time migration, documents live only in
 `knowledge-chunks.sqlite`. A build that still reads `documents` from the
@@ -1348,7 +1347,7 @@ processes at the same files.
 | `localWorkerIdleTimeoutMs` | Releases idle ONNX indexing and reranking models. Zero keeps them loaded. Use **Pause all** to release query and multi-device workers too. |
 | `autoRetrieveWeight` | Per-base injection seats; 0 excludes a base. |
 | Ingest concurrency | Five uploads per base. Directory imports and reindexes each use one to eight slots. Shared parsers and inference workers can limit throughput. |
-| Vector cache | `KB_VECTOR_CACHE_BYTES` limits the shared cache (1 GiB by default). `KB_VECTOR_CACHE_LIMIT` controls the switch to approximate candidate selection above 400,000 vectors per base. Uncached rows stream from SQLite. |
+| Vector cache | `KB_VECTOR_CACHE_BYTES` limits the shared cache (1 GiB by default). `KB_VECTOR_CACHE_LIMIT` controls the switch to persisted int8 pages above 400,000 vectors per base. |
 
 Measured numbers (from `docs/performance.md`, development machine: RTX PRO
 5000 + 20-core CPU, local models; these are measurements, not guarantees):
@@ -2012,7 +2011,10 @@ The exact permission map is `requiredPermission` in `src/knowledge/http.ts`.
 | `src/knowledge/http.ts` | `/knowledge/*` routing, auth, body limits, raw downloads |
 | `src/knowledge/domain.ts` | storage-domain spec and zod schemas |
 | `src/knowledge/store.ts` | domain/chunk/raw facade, recovery, generation journal |
-| `src/knowledge/chunkdb.ts` | SQLite engine, FTS5, vector cache |
+| `src/knowledge/chunkdb.ts`, `chunk-row.ts` | SQLite facade, row encoding and publication |
+| `src/knowledge/chunk-fts.ts`, `lexical-sql.ts`, `lexical-scoring.ts` | FTS5 setup, scoped SQL, keyword ranking |
+| `src/knowledge/vector-cache.ts`, `vector-pages.ts`, `vector-quantization.ts` | Float32 cache, persistent pages and residual bounds |
+| `src/knowledge/research-journal-store.ts`, `research-work.ts` | Research checkpoints, credits and elapsed time |
 | `src/knowledge/chunk.ts`, `structured-chunk.ts` | chunking |
 | `src/knowledge/parse.ts`, `document-processing.ts`, `ocr.ts`, `ovis.ts` | parsing/OCR |
 | `src/knowledge/embed.ts`, `embed-worker.ts`, `embed-process.ts` | local/remote embeddings |

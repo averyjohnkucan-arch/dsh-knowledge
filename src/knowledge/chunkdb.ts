@@ -2,46 +2,44 @@
  * SQLite stores document payloads and published passages alongside staged
  * generations. The host domain holds the base definitions and settings.
  * The external-content FTS5 trigram index covers context and body text.
- * Embeddings are little-endian float32 blobs. Search scans cached vectors
- * or shortlists by sign bits and reads the original vectors for cosine
- * scoring. Cache memory grows with the loaded scope.
+ * Embeddings are little-endian float32 blobs. Large bases use persisted
+ * int8 pages to rule out noncompetitive rows before exact cosine scoring.
  * @module dsh-knowledge/knowledge/chunkdb
  */
 
 import { storageLimitBytes } from './bounds.js'
 import { WalCheckpoint } from './wal-checkpoint.js'
 import { setImmediate as yieldTurn } from 'node:timers/promises'
-import { createHash } from 'node:crypto'
-import { DatabaseSync, type StatementSync } from 'node:sqlite'
+import { DatabaseSync } from 'node:sqlite'
 import { CitationWordStore } from './citation-word-store.js'
 import { closeSync, mkdirSync, openSync, statSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { ResearchCall, ResearchJournalEntry, ResearchOutcome } from './research-journal.js'
-import { installResearchWork, recordCall, researchRuns, researchTotals } from './research-work.js'
+import { ResearchJournalStore } from './research-journal-store.js'
 import type { KnowledgeChunk, KnowledgeDocument } from './types.js'
 import { LexicalReader } from './lexical-reader.js'
-import { BestScores, cosineFloat32, hamming, magnitude, signBits, VectorCache } from './vector-cache.js'
+import { prepareVectorPages, searchVectorPages } from './vector-pages.js'
+import { MAX_DIMENSIONS } from './vector-quantization.js'
+import { BestScores, cosineFloat32, magnitude, VectorCache } from './vector-cache.js'
 import type { DocumentHeader } from './document-header.js'
 import { validSourceSpan } from './source-spans.js'
-import { extractStrictIdentifiers, identifierFragments } from './identifier.js'
-import { isShortCode } from './lexical-query.js'
-import { normalizeBm25, searchTextOf } from './retrieval.js'
-import { asksForTime, datedEventMatcher, namedSubjectMatcher, nearbyEvidence, QUESTION_WORDS, stripQuestionSuffixes } from './keyword-evidence.js'
+import { searchTextOf } from './retrieval.js'
+import {
+  CHUNK_COLUMNS, INSERT_CHUNK, type ChunkRow, decodeEmbedding, decodeEmbeddingFloat32,
+  encodeEmbedding, hashEmbeddingText, rowToChunk, writeChunk,
+} from './chunk-row.js'
+import {
+  docFilterSql, throwIfDeadlineExpired,
+  type LaneHit, type LaneResult, type RetrievalDocumentFilter, type RetrievalLane,
+} from './retrieval-lane.js'
+import { executeLexical } from './lexical-sql.js'
+import { installChunkFts, installPassageCounts } from './chunk-fts.js'
 
+export { hashEmbeddingText } from './chunk-row.js'
+export type { LaneHit, LaneResult, RetrievalDocumentFilter, RetrievalLane } from './retrieval-lane.js'
 export { searchTextOf } from './retrieval.js'
-
-// Publication, recovery and legacy migration must persist the same evidence.
-const INSERT_CHUNK = 'INSERT INTO chunk (chunk_id, doc_id, base_id, idx, text, search_text, heading, context, embedding, embedding_model, embedding_text_hash, source_spans, processing_revision, heading_separator) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-
-function writeChunk(statement: StatementSync, chunk: KnowledgeChunk): void {
-  const text = searchTextOf(chunk)
-  statement.run(chunk.id, chunk.docId, chunk.baseId, chunk.index, chunk.text, text,
-    chunk.heading ?? null, chunk.context ?? null, chunk.embedding?.length ? encodeEmbedding(chunk.embedding) : null,
-    chunk.embedding?.length ? chunk.embeddingModel ?? null : null, chunk.embedding?.length ? hashEmbeddingText(text) : null,
-    chunk.sourceSpans !== undefined ? JSON.stringify(chunk.sourceSpans) : null, chunk.processingRevision ?? null, chunk.headingSeparator ?? null)
-}
 
 /** Resolve the chunk database path: explicit config, else `<DSH_HOME>/storages/`. */
 export function resolveChunkStorePath(explicit: string | undefined): string {
@@ -100,231 +98,7 @@ const DELETE_YIELD_BUDGET_MS = 50
 const VACUUM_MIN_FREELIST_RATIO = 0.2
 const VACUUM_MIN_FREED_BYTES = 8 * 1024 * 1024
 
-function throwIfDeadlineExpired(deadlineAt: number | undefined): void {
-  if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
-    throw new DOMException('knowledge search deadline exceeded', 'TimeoutError')
-  }
-}
-
-// ── FTS query compilation (trigram tokenizer) ────────────────────────────────
-
-/**
- * Cap on MATCH terms per query. Bounds the term *count* a long CJK question can
- * contribute (each character past the second adds a trigram), not the size of
- * any one term. Whole words rank ahead of trigram windows in
- * {@link lexicalTerms}, so the cap sheds the tail of a long clause rather
- * than a rare word sitting at the end of the question (Cherry's ftsQuery.ts).
- */
-const MAX_MATCH_TERMS = 64
-
-// Long short-token queries can exceed SQLite's expression-depth limit
-// with a flat AND chain. Balance the predicates without dropping terms.
-function allPredicates(predicate: string, count: number): string {
-  if (count === 0) return ''
-  if (count === 1) return predicate
-  const left = Math.floor(count / 2)
-  return `(${allPredicates(predicate, left)} AND ${allPredicates(predicate, count - left)})`
-}
-
-/** Extract word/number tokens (Unicode letters, numbers, underscore) from free user text. */
-function extractFtsTokens(query: string): string[] {
-  return query.match(/[\p{L}\p{N}_]+/gu) ?? []
-}
-
-/** Tokens a trigram index can MATCH: whole words (≥3 chars) and CJK trigram windows. */
-function lexicalTerms(query: string) {
-  const trigrams: string[] = []
-  const words: string[] = []
-  // Strip informal openings only in question position. A code in "zone
-  // HI" or "U leave" must still participate in the short-token filter.
-  const cleaned = stripQuestionSuffixes(query)
-    .replace(/^\s*(?:[Hh]i|[Oo]k)\b[,\s!]+(?=\p{L})/u, '')
-    .replace(/\b([Cc]an|[Cc]ould|[Ww]ould|[Ww]ill)\s+u\b/g, '$1 you')
-  for (const token of extractFtsTokens(cleaned)) {
-    const chars = [...token]
-    let cursor = 0
-    while (cursor < chars.length) {
-      const unsegmented = UNSEGMENTED_SCRIPT.test(chars[cursor])
-      let end = cursor + 1
-      while (end < chars.length && UNSEGMENTED_SCRIPT.test(chars[end]) === unsegmented) end += 1
-      const run = chars.slice(cursor, end)
-      if (!unsegmented || run.length <= 3) {
-        words.push(run.join(''))
-      } else {
-        for (let start = 0; start + 3 <= run.length; start += 1) trigrams.push(run.slice(start, start + 3).join(''))
-      }
-      cursor = end
-    }
-  }
-  // Use the same script boundaries for both filters, including e.g. IN报销条款.
-  // In a question, "I" is usually a pronoun. Preserve short identifiers
-  // in titles such as "Appendix I", and leave all-short searches alone.
-  const firstPerson = /\b(?:am|can|could|did|do|have|how|may|might|must|should|shall|was|will|would|if|when|where|why|that)\s+i\b|^\s*i\s+\p{L}/iu.test(cleaned)
-  // Preserve punctuated IDs as whole trigram phrases even in a sentence.
-  // Mandatory LIKE filters on their fragments would reject sibling passages.
-  const identifiers = extractStrictIdentifiers(cleaned)
-  const fragments = identifierFragments(identifiers)
-  const compounds = identifiers.filter(id => id.kind === 'compound' && /[.:/-]/.test(id.value)).map(id => id.value)
-  const short = [...new Set(words.filter(word => [...word].length < 3 && !fragments.has(word.toLowerCase()) &&
-    !(firstPerson && /^[iI]$/.test(word)) && !isShortFunctionWord(word)))]
-  const long = words.filter(word => [...word].length >= 3)
-  const distinct = [...new Set([...compounds, ...queryTerms(cleaned, long, short), ...trigrams])]
-  if (distinct.length > MAX_MATCH_TERMS) {
-    console.warn(`[dsh-knowledge] BM25 query exceeds the MATCH term cap; shedding the tail (${distinct.length} terms)`)
-  }
-  // In a multi-part question short terms can describe just one source.
-  // Score these as complete words instead of requiring them on every row.
-  // Retain terse filters, mixed scripts and explicit qualifiers ("in DC").
-  const comparison = /\b(?:compare|versus|between|vs)\b/i.test(cleaned) ||
-    (cleaned.includes('?') && /(?:\band\b|,\s+(?:The\s+)?[A-Z])/u.test(cleaned))
-  const names = new Set(words.filter(word => /^[A-Z][a-z]+$/.test(word) && !QUESTION_WORDS.has(word.toLowerCase())))
-  const multiTerm = !UNSEGMENTED_SCRIPT.test(cleaned) && (comparison || wordTerms(distinct).length > 1)
-  const multiCode = short.filter(isShortCode).length > 1
-  const location = cleaned.match(/\bin\s+([A-Z]{2})[?.!\s]*$/i)?.[1]
-  const rankedShort = short.filter(word => {
-    if (isShortCode(word)) return multiCode
-    if (comparison && names.size >= 3 && names.has(word)) return true
-    if (!multiTerm) return false
-    if (/^\d{1,2}$/.test(word)) return true
-    return /^[A-Z]{2}$/.test(word) && !SHORT_FUNCTION_WORDS.has(word.toLowerCase()) && word !== location
-  })
-  const mandatory = short.filter(word => !rankedShort.includes(word) && !(multiCode && /^vs$/i.test(word)))
-  return { matchTerms: distinct.slice(0, MAX_MATCH_TERMS), shortTerms: mandatory, rankedShort }
-}
-
-// In a ranked query, English function words must not become mandatory
-// substring matches. For example, "be" in "can receipts be submitted" can
-// otherwise exclude the actual policy while matching an unrelated "number".
-// Preserve uppercase identifiers, numbers, CJK, and pure short-token queries.
-function isShortFunctionWord(word: string): boolean {
-  // Sentence case is common at the start of questions. Keep codes like IT.
-  return SHORT_FUNCTION_WORDS.has(word) || (/^[A-Z][a-z]$/.test(word) && SHORT_FUNCTION_WORDS.has(word.toLowerCase()))
-}
-
-const SHORT_FUNCTION_WORDS = new Set([
-  'a', 'an', 'am', 'as', 'at', 'be', 'by', 'do', 'go', 'if', 'in', 'is', 'it',
-  'he', 'me', 'my', 'of', 'on', 'or', 'so', 'to', 'uh', 'um', 'up', 'us', 'we',
-])
-
-// The substring lane is OR-based. Searching for "please" or "you" there
-// can fill all six places even when the topic itself has no matches.
-// Keep bare titles, acronyms and all-filler queries intact.
-function queryTerms(query: string, words: string[], short: string[]): string[] {
-  if (!/\?|\b(?:please|could|can|tell|how|where|when|why|what|which|who)\b/i.test(query)) return words
-  const content = words.filter(word => !QUESTION_WORDS.has(word.toLowerCase()) || /^[A-Z]+$/.test(word))
-  if (!content.length && short.length) return []
-  return content.some(word => /\p{L}/u.test(word)) ? content : words
-}
-
-function wordTerms(terms: string[]): string[] {
-  return [...new Set(terms.map(t => t.toLowerCase()))]
-    .filter(t => !QUESTION_WORDS.has(t) && !UNSEGMENTED_SCRIPT.test(t) && !/[.:/-]/.test(t) && /\p{L}/u.test(t))
-}
-
-/**
- * SQL fragment + params narrowing a chunk query to a document subset, or
- * `null` when unrestricted. Each id set uses one JSON parameter, so large
- * metadata filters do not exceed SQLite's bound-parameter limit.
- */
-function docFilterSql(filter: RetrievalDocumentFilter | undefined, column: string): { sql: string; params: string[] } | null {
-  if (filter === undefined) return null
-  if (filter.docIds !== undefined && filter.docIds.length === 0) return { sql: ' AND 0 = 1', params: [] }
-  const conditions: string[] = []
-  const params: string[] = []
-  if (filter.docIds !== undefined) {
-    conditions.push(` AND ${column} IN (SELECT value FROM json_each(?))`)
-    params.push(JSON.stringify(filter.docIds))
-  }
-  if (filter.excludeDocIds !== undefined && filter.excludeDocIds.length > 0) {
-    conditions.push(` AND ${column} NOT IN (SELECT value FROM json_each(?))`)
-    params.push(JSON.stringify(filter.excludeDocIds))
-  }
-  if (filter.excludeChunkIds?.length) {
-    const chunk = column === 'c.doc_id' ? 'c.chunk_id' : 'chunk_id'
-    conditions.push(` AND ${chunk} NOT IN (SELECT value FROM json_each(?))`)
-    params.push(JSON.stringify(filter.excludeChunkIds))
-  }
-  return conditions.length > 0 ? { sql: conditions.join(''), params } : null
-}
-
-const UNSEGMENTED_SCRIPT = /[\p{Script_Extensions=Han}\p{Script_Extensions=Hiragana}\p{Script_Extensions=Katakana}]/u
-
-/** `%`-wrapped LIKE pattern matching `token` as a literal substring. */
-function toLikePattern(token: string): string {
-  return `%${token.replace(/[\\%_]/g, ch => `\\${ch}`)}%`
-}
-
-// ── embedding BLOB codec (little-endian float32) ─────────────────────────────
-
-function encodeEmbedding(values: readonly number[]): Buffer {
-  return Buffer.from(new Float32Array(values).buffer)
-}
-
-function decodeEmbedding(blob: Buffer | null | undefined): number[] | undefined {
-  const floats = decodeEmbeddingFloat32(blob)
-  if (!floats) return undefined
-  const values = new Array<number>(floats.length)
-  for (let i = 0; i < floats.length; i++) values[i] = floats[i]!
-  return values
-}
-
-/** Decode an embedding BLOB straight into a Float32Array (cache path). */
-function decodeEmbeddingFloat32(blob: Buffer | null | undefined): Float32Array | undefined {
-  if (!blob?.byteLength || blob.byteLength % 4) return undefined
-  return new Float32Array(blob.buffer, blob.byteOffset, blob.byteLength / 4)
-}
-
-/**
- * Stable hash of the exact text fed to the embedding model — the dedup key for
- * vector reuse (Cherry's `embedding_text_hash` / decision A4). Two chunks with
- * the same hash + embedding model share one embedding, so a re-embed (reindex,
- * chunk-size change) reuses stored vectors instead of re-spending the API.
- * The hash covers the SAME text `embedTexts` receives (context + body), so an
- * identical hash guarantees an identical vector.
- */
-export function hashEmbeddingText(text: string): string {
-  return createHash('sha256').update('direct-v2\0').update(text, 'utf8').digest('hex')
-}
-
 // ── the store ────────────────────────────────────────────────────────────────
-
-/** One candidate returned by a retrieval lane: a chunk plus its lane score. */
-export interface LaneHit extends KnowledgeChunk {
-  score: number
-  /** Positive whole-word BM25 evidence before normalization and fusion. */
-  wordScore?: number
-}
-
-export interface LaneResult {
-  /** Size of the scanned candidate pool (the pre-limit corpus). */
-  total: number
-  hits: LaneHit[]
-  /** The lexical lane narrowed its results to locally corroborated matches. */
-  focused?: boolean
-}
-
-/** Document selection shared by lexical and vector candidate retrieval. */
-export interface RetrievalDocumentFilter {
-  readonly focus?: boolean
-  /** @deprecated Vector retrieval always searches the entire authorized scope. */
-  readonly globalVector?: boolean
-  readonly onVectorScan?: (scanned: number) => void
-  readonly timing?: boolean
-  /** A query vector is comparable only within its generating model. */
-  readonly excludeChunkIds?: readonly string[]
-  readonly encoder?: string
-  /** Absent means unrestricted; an empty array matches no documents. */
-  readonly docIds?: readonly string[]
-  /** Exact ids removed before counting, scoring, or limiting candidates. */
-  readonly excludeDocIds?: readonly string[]
-}
-
-export interface RetrievalLane {
-  /** FTS5 BM25 hits over the scope (score normalized into [0, 1)). */
-  lexical(query: string, baseIds: readonly string[], limit: number, filter?: RetrievalDocumentFilter, deadlineAt?: number, signal?: AbortSignal): Promise<LaneResult>
-  /** Cosine hits from the full scan or compact shortlist. */
-  vector(embedding: readonly number[], baseIds: readonly string[], limit: number, filter?: RetrievalDocumentFilter, deadlineAt?: number, signal?: AbortSignal): Promise<LaneResult>
-}
 
 export type StagedHeader = Pick<KnowledgeDocument, 'id' | 'baseId' | 'createdAt' | 'rawFilePath'> & { revision?: string }
 
@@ -377,9 +151,10 @@ export class ChunkDatabase implements RetrievalLane {
   readonly citationWords: CitationWordStore
   private readonly db: DatabaseSync
   private readonly reader: LexicalReader
+  private readonly research: ResearchJournalStore
 
   /** Track writes overlapping a scan so readers can discard stale scores.
-   * The lazy cache holds full vectors or compact signs per base. */
+   * Large bases store derived vector pages in SQLite instead of the heap. */
   private readonly vectorScans = new Set<{ scope: ReadonlySet<string>; changed: boolean }>()
   private readonly vectorCache = new Map<string, VectorCache>()
   /** Prepared upsert reused by single-row and bulk document writes. */
@@ -399,8 +174,6 @@ export class ChunkDatabase implements RetrievalLane {
   private static readonly VECTOR_CACHE_LIMIT = Number(process.env.KB_VECTOR_CACHE_LIMIT ?? 400_000)
   private documentCacheDataVersion: number | undefined
 
-  private static readonly SELECT_COLUMNS = 'chunk_id, doc_id, base_id, idx, text, heading, context, embedding, embedding_model, source_spans, processing_revision, heading_separator'
-
   private readonly path: string
   private readonly backgroundCheckpoint?: WalCheckpoint
   private ended = false
@@ -418,6 +191,7 @@ export class ChunkDatabase implements RetrievalLane {
     this.db = new DatabaseSync(path)
     try {
       this.initialize()
+      this.research = new ResearchJournalStore(this.db)
       this.citationWords = new CitationWordStore(this.db)
       if (path && path !== ':memory:') this.backgroundCheckpoint = new WalCheckpoint(path)
     } catch (error) {
@@ -508,36 +282,20 @@ export class ChunkDatabase implements RetrievalLane {
         WHERE json_extract(payload, '$.incomplete') = 1;
       CREATE INDEX IF NOT EXISTS document_progress_idx
         ON document(base_id, json_extract(payload, '$.chunkCount'), json_extract(payload, '$.sourceType'));
-      CREATE VIRTUAL TABLE IF NOT EXISTS chunk_fts USING fts5(
-        search_text, content='chunk', content_rowid='fts_rowid', tokenize='trigram'
-      );
-      -- fts_rowid is a STABLE surrogate key assigned by the insert trigger (never
-      -- app code): the implicit rowid is renumbered by VACUUM, which would silently
-      -- desync this external-content FTS from its rows (Cherry's #16132-class fix).
-      CREATE TRIGGER IF NOT EXISTS chunk_ai AFTER INSERT ON chunk BEGIN
-        UPDATE chunk SET fts_rowid = (SELECT COALESCE(MAX(fts_rowid), 0) + 1 FROM chunk)
-          WHERE chunk_id = NEW.chunk_id;
-        INSERT INTO chunk_fts(rowid, search_text)
-        SELECT fts_rowid, search_text FROM chunk WHERE chunk_id = NEW.chunk_id;
-      END;
-      CREATE TRIGGER IF NOT EXISTS chunk_ad AFTER DELETE ON chunk BEGIN
-        INSERT INTO chunk_fts(chunk_fts, rowid, search_text) VALUES ('delete', OLD.fts_rowid, OLD.search_text);
-      END;
-      -- fts_rowid is stable across a text edit, so it is not reassigned — only the
-      -- FTS row is re-keyed.
-      CREATE TRIGGER IF NOT EXISTS chunk_au AFTER UPDATE OF search_text ON chunk BEGIN
-        INSERT INTO chunk_fts(chunk_fts, rowid, search_text) VALUES ('delete', OLD.fts_rowid, OLD.search_text);
-        INSERT INTO chunk_fts(rowid, search_text) VALUES (NEW.fts_rowid, NEW.search_text);
-      END;
     `)
+    this.db.exec('CREATE TABLE IF NOT EXISTS chunk_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+    this.db.exec('CREATE TABLE IF NOT EXISTS usage_event (user_id TEXT NOT NULL, kind TEXT NOT NULL, at INTEGER NOT NULL, tokens INTEGER NOT NULL DEFAULT 0, ms INTEGER NOT NULL DEFAULT 0)')
+    this.db.exec('CREATE INDEX IF NOT EXISTS usage_event_user ON usage_event(user_id, at)')
+    this.db.exec('CREATE TABLE IF NOT EXISTS notification (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, at INTEGER NOT NULL, read INTEGER NOT NULL DEFAULT 0)')
+    this.db.exec('CREATE TABLE IF NOT EXISTS managed_user (user_id TEXT PRIMARY KEY, disabled INTEGER NOT NULL DEFAULT 0, storage_limit_bytes INTEGER, updated_at INTEGER NOT NULL)')
+    this.db.exec('CREATE TABLE IF NOT EXISTS auth_event (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL, kind TEXT NOT NULL, ok INTEGER NOT NULL, detail TEXT NOT NULL, at INTEGER NOT NULL)')
+    this.db.exec('CREATE INDEX IF NOT EXISTS auth_event_at ON auth_event(at DESC)')
+    this.db.exec('CREATE INDEX IF NOT EXISTS notification_user ON notification(user_id, at)')
     this.migrateEmbeddingHashColumn()
-    this.migrateFtsRowidColumn()
-    this.migrateFtsUpdateGuard()
-    this.migrateWordIndex()
-    this.db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS chunk_word_frequency USING fts5vocab(chunk_words, 'row')")
+    installChunkFts(this.db)
     this.migrateEvidenceColumns()
     this.migrateFromBundleLayout()
-    this.migratePassageCounts()
+    installPassageCounts(this.db)
     this.repairInvalidEmbeddings()
   }
 
@@ -554,88 +312,6 @@ export class ChunkDatabase implements RetrievalLane {
         WHERE rowid IN (SELECT rowid FROM ${table} INDEXED BY ${index} WHERE ${invalid} LIMIT 256)`)
       while (Number(clear.run().changes)) this.checkpoint()
     }
-  }
-
-  /** Count published chunks in the same SQLite transaction as each change.
-   * A rare indexed lookup should never enumerate every passage for its total. */
-  private migratePassageCounts(): void {
-    if (this.readMeta('passage_counts') === '1') return
-    const add = `INSERT INTO passage_count_base VALUES(NEW.base_id, 1)
-      ON CONFLICT(base_id) DO UPDATE SET n = n + 1;
-      INSERT INTO passage_count_doc VALUES(NEW.base_id, NEW.doc_id, 1)
-      ON CONFLICT(base_id, doc_id) DO UPDATE SET n = n + 1;`
-    const remove = `UPDATE passage_count_base SET n = n - 1 WHERE base_id = OLD.base_id;
-      DELETE FROM passage_count_base WHERE base_id = OLD.base_id AND n = 0;
-      UPDATE passage_count_doc SET n = n - 1 WHERE base_id = OLD.base_id AND doc_id = OLD.doc_id;
-      DELETE FROM passage_count_doc WHERE base_id = OLD.base_id AND doc_id = OLD.doc_id AND n = 0;`
-    this.db.exec('BEGIN IMMEDIATE')
-    try {
-      if (this.readMeta('passage_counts') !== '1') {
-        this.db.exec(`CREATE TABLE passage_count_base(base_id TEXT PRIMARY KEY, n INTEGER NOT NULL) WITHOUT ROWID;
-          CREATE TABLE passage_count_doc(base_id TEXT NOT NULL, doc_id TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(base_id, doc_id)) WITHOUT ROWID;
-          INSERT INTO passage_count_doc SELECT base_id, doc_id, COUNT(*) FROM chunk GROUP BY doc_id, base_id;
-          INSERT INTO passage_count_base SELECT base_id, SUM(n) FROM passage_count_doc GROUP BY base_id;
-          CREATE TRIGGER passage_count_insert AFTER INSERT ON chunk BEGIN ${add} END;
-          CREATE TRIGGER passage_count_delete AFTER DELETE ON chunk BEGIN ${remove} END;
-          CREATE TRIGGER passage_count_move AFTER UPDATE OF base_id, doc_id ON chunk
-            WHEN OLD.base_id IS NOT NEW.base_id OR OLD.doc_id IS NOT NEW.doc_id BEGIN ${remove} ${add} END;`)
-        this.writeMeta('passage_counts', '1')
-      }
-      this.db.exec('COMMIT')
-    } catch (error) { this.db.exec('ROLLBACK'); throw error }
-  }
-
-  /** A second external-content index gives whole words their own document
-   * frequencies. The trigram index cannot distinguish a name from a substring.
-   * Use the stable row key assigned by chunk_ai, regardless of trigger order. */
-  private migrateWordIndex(): void {
-    if (this.readMeta('word_index') === '2') return
-    this.db.exec('BEGIN IMMEDIATE')
-    try {
-      if (this.readMeta('word_index') !== '2') {
-        // Early builds split identifiers such as AB_123. Only the derived
-        // FTS index changes. Its triggers and vocabulary refer to it by name.
-        this.db.exec(`
-          DROP TABLE IF EXISTS chunk_words;
-          CREATE VIRTUAL TABLE chunk_words USING fts5(
-            search_text, content='chunk', content_rowid='fts_rowid',
-            tokenize='unicode61 remove_diacritics 0 tokenchars ''_'''
-          );
-          CREATE TRIGGER IF NOT EXISTS chunk_words_ai AFTER UPDATE OF fts_rowid ON chunk
-          WHEN OLD.fts_rowid IS NULL AND NEW.fts_rowid IS NOT NULL BEGIN
-            INSERT INTO chunk_words(rowid, search_text) VALUES (NEW.fts_rowid, NEW.search_text);
-          END;
-          CREATE TRIGGER IF NOT EXISTS chunk_words_ad AFTER DELETE ON chunk BEGIN
-            INSERT INTO chunk_words(chunk_words, rowid, search_text) VALUES ('delete', OLD.fts_rowid, OLD.search_text);
-          END;
-          CREATE TRIGGER IF NOT EXISTS chunk_words_au AFTER UPDATE OF search_text ON chunk
-          WHEN OLD.search_text IS NOT NEW.search_text BEGIN
-            INSERT INTO chunk_words(chunk_words, rowid, search_text) VALUES ('delete', OLD.fts_rowid, OLD.search_text);
-            INSERT INTO chunk_words(rowid, search_text) VALUES (NEW.fts_rowid, NEW.search_text);
-          END;
-          INSERT INTO chunk_words(chunk_words) VALUES('rebuild');
-        `)
-        this.writeMeta('word_index', '2')
-      }
-      this.db.exec('COMMIT')
-    } catch (error) { this.db.exec('ROLLBACK'); throw error }
-  }
-
-  /** Vector-only upserts name search_text even when its value is unchanged.
-   * Do not generate trigram deletes/inserts for those embedding checkpoints. */
-  private migrateFtsUpdateGuard(): void {
-    if (this.readMeta('fts_update_guard') === '1') return
-    this.db.exec('BEGIN IMMEDIATE')
-    try {
-      this.db.exec(`DROP TRIGGER IF EXISTS chunk_au;
-        CREATE TRIGGER chunk_au AFTER UPDATE OF search_text ON chunk
-        WHEN OLD.search_text IS NOT NEW.search_text BEGIN
-          INSERT INTO chunk_fts(chunk_fts, rowid, search_text) VALUES ('delete', OLD.fts_rowid, OLD.search_text);
-          INSERT INTO chunk_fts(rowid, search_text) VALUES (NEW.fts_rowid, NEW.search_text);
-        END`)
-      this.writeMeta('fts_update_guard', '1')
-      this.db.exec('COMMIT')
-    } catch (error) { this.db.exec('ROLLBACK'); throw error }
   }
 
   private migrateEvidenceColumns(): void {
@@ -661,164 +337,33 @@ export class ChunkDatabase implements RetrievalLane {
     `)
   }
 
-  /**
-   * Schema evolution for the stable FTS surrogate key: older stores keyed the
-   * external-content FTS on the implicit `rowid`, which VACUUM renumbers — the
-   * FTS then silently points at the wrong rows (Cherry's #16132 class). Adds
-   * the `fts_rowid` column, backfills it from the current rowid, and rebuilds
-   * `chunk_fts` (virtual tables cannot change their content_rowid in place).
-   * Idempotent: a fresh store already has both, so only the unique index is
-   * ensured. `fts_rowid` must be unique so the MAX+1 assignment in the insert
-   * trigger stays a correct key — the UNIQUE index makes a violation loud.
-   */
-  private migrateFtsRowidColumn(): void {
-    // Guard on a PERSISTED MARKER, not on the schema text. A migration
-    // interrupted between CREATE VIRTUAL TABLE and 'rebuild' leaves a table
-    // whose SQL is exactly what the old textual check accepted
-    // (`fts.sql.includes('fts_rowid')`), so the rebuild was skipped forever and
-    // every lexical query silently returned nothing for pre-existing content.
-    // The marker is written inside the same transaction as the rebuild, so it
-    // can never exist for a half-applied migration; a store upgraded from an
-    // older build simply rebuilds once. (FTS5's own 'integrity-check' cannot be
-    // used here: on an external-content table it accepts an empty index.)
-    this.db.exec('CREATE TABLE IF NOT EXISTS chunk_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
-    this.db.exec('CREATE TABLE IF NOT EXISTS research_usage (run_id TEXT PRIMARY KEY NOT NULL, user_id TEXT, at INTEGER NOT NULL)')
-    this.db.exec('CREATE INDEX IF NOT EXISTS research_usage_user ON research_usage(user_id, at)')
-    this.db.exec(`CREATE TABLE IF NOT EXISTS research_job (
-      id TEXT PRIMARY KEY NOT NULL, owner TEXT NOT NULL, fingerprint TEXT NOT NULL,
-      deadline INTEGER NOT NULL, updated_at INTEGER NOT NULL, finished INTEGER NOT NULL DEFAULT 0,
-      payload TEXT NOT NULL
-    )`)
-    this.db.exec("CREATE INDEX IF NOT EXISTS research_job_updated ON research_job(updated_at) WHERE payload != ''")
-    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('research_job') WHERE name='stop_digest'").get()) {
-      this.db.exec('ALTER TABLE research_job ADD COLUMN stop_digest TEXT')
-    }
-    this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS research_job_stop ON research_job(stop_digest) WHERE stop_digest IS NOT NULL')
-    installResearchWork(this.db)
-    this.db.exec('CREATE TABLE IF NOT EXISTS usage_event (user_id TEXT NOT NULL, kind TEXT NOT NULL, at INTEGER NOT NULL, tokens INTEGER NOT NULL DEFAULT 0, ms INTEGER NOT NULL DEFAULT 0)')
-    this.db.exec('CREATE INDEX IF NOT EXISTS usage_event_user ON usage_event(user_id, at)')
-    this.db.exec('CREATE TABLE IF NOT EXISTS notification (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, at INTEGER NOT NULL, read INTEGER NOT NULL DEFAULT 0)')
-    this.db.exec('CREATE TABLE IF NOT EXISTS managed_user (user_id TEXT PRIMARY KEY, disabled INTEGER NOT NULL DEFAULT 0, storage_limit_bytes INTEGER, updated_at INTEGER NOT NULL)')
-    this.db.exec('CREATE TABLE IF NOT EXISTS auth_event (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL, kind TEXT NOT NULL, ok INTEGER NOT NULL, detail TEXT NOT NULL, at INTEGER NOT NULL)')
-    this.db.exec('CREATE INDEX IF NOT EXISTS auth_event_at ON auth_event(at DESC)')
-    this.db.exec('CREATE INDEX IF NOT EXISTS notification_user ON notification(user_id, at)')
-    if (this.readMeta('fts_rowid_migrated') === '1') return
-
-    const columns = this.db.prepare('PRAGMA table_info(chunk)').all() as Array<{ name: string }>
-    const hasFtsRowid = columns.some(column => column.name === 'fts_rowid')
-    const fts = this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'chunk_fts'").get() as { sql: string } | undefined
-    const keyedOnFtsRowid = fts !== undefined && fts.sql.includes('fts_rowid')
-
-    // The migration replaces the FTS table and its triggers in ~8 statements, so
-    // make it atomic: a partial application is what produced the state above.
-    this.db.exec('BEGIN IMMEDIATE')
-    try {
-      if (!hasFtsRowid) this.db.exec('ALTER TABLE chunk ADD COLUMN fts_rowid INTEGER')
-      this.db.exec('UPDATE chunk SET fts_rowid = rowid WHERE fts_rowid IS NULL')
-      this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS chunk_fts_rowid_uniq ON chunk(fts_rowid)')
-      if (!keyedOnFtsRowid) {
-        this.db.exec('DROP TRIGGER IF EXISTS chunk_ai')
-        this.db.exec('DROP TRIGGER IF EXISTS chunk_ad')
-        this.db.exec('DROP TRIGGER IF EXISTS chunk_au')
-        this.db.exec('DROP TABLE IF EXISTS chunk_fts')
-        this.db.exec(`CREATE VIRTUAL TABLE chunk_fts USING fts5(
-          search_text, content='chunk', content_rowid='fts_rowid', tokenize='trigram'
-        )`)
-        this.db.exec(`CREATE TRIGGER chunk_ai AFTER INSERT ON chunk BEGIN
-          UPDATE chunk SET fts_rowid = (SELECT COALESCE(MAX(fts_rowid), 0) + 1 FROM chunk)
-            WHERE chunk_id = NEW.chunk_id;
-          INSERT INTO chunk_fts(rowid, search_text)
-          SELECT fts_rowid, search_text FROM chunk WHERE chunk_id = NEW.chunk_id;
-        END`)
-        this.db.exec(`CREATE TRIGGER chunk_ad AFTER DELETE ON chunk BEGIN
-          INSERT INTO chunk_fts(chunk_fts, rowid, search_text) VALUES ('delete', OLD.fts_rowid, OLD.search_text);
-        END`)
-        this.db.exec(`CREATE TRIGGER chunk_au AFTER UPDATE OF search_text ON chunk BEGIN
-          INSERT INTO chunk_fts(chunk_fts, rowid, search_text) VALUES ('delete', OLD.fts_rowid, OLD.search_text);
-          INSERT INTO chunk_fts(rowid, search_text) VALUES (NEW.fts_rowid, NEW.search_text);
-        END`)
-      }
-      this.db.exec(`INSERT INTO chunk_fts(chunk_fts) VALUES('rebuild')`)
-      this.writeMeta('fts_rowid_migrated', '1')
-      this.db.exec('COMMIT')
-    } catch (error) {
-      try {
-        this.db.exec('ROLLBACK')
-      } catch {
-        // the original failure is the one worth reporting
-      }
-      throw error
-    }
-  }
-
   recordResearch(runId: string, userId: string | null, at: number): void {
-    this.db.prepare('INSERT INTO research_usage (run_id, user_id, at) VALUES (?, ?, ?) ON CONFLICT(run_id) DO NOTHING')
-      .run(runId, userId, at)
+    this.research.recordResearch(runId, userId, at)
   }
 
-  researchJob(id: string): ResearchJournalEntry | undefined {
-    const row = this.db.prepare(`SELECT id, owner, fingerprint, deadline, updated_at AS updatedAt, finished, payload,
-      stop_digest AS stopDigest, (SELECT started_at FROM research_work WHERE run_id=id) AS startedAt,
-      EXISTS(SELECT 1 FROM research_usage WHERE run_id=id) AS credited
-      FROM research_job WHERE id = ?`).get(id) as (Omit<ResearchJournalEntry, 'finished'> & { finished: number }) | undefined
-    return row && { ...row, finished: row.finished === 1 }
-  }
+  researchJob(id: string) { return this.research.researchJob(id) }
 
-  researchByStop(digest: string): ResearchJournalEntry | undefined {
-    const row = this.db.prepare('SELECT id FROM research_job WHERE stop_digest=?').get(digest)
-    return typeof row?.id === 'string' ? this.researchJob(row.id) : undefined
-  }
+  researchByStop(digest: string) { return this.research.researchByStop(digest) }
 
-  bindResearchStop(id: string, digest: string) {
-    this.db.prepare('UPDATE research_job SET stop_digest=? WHERE id=? AND finished=0').run(digest, id)
-  }
+  bindResearchStop(id: string, digest: string) { this.research.bindResearchStop(id, digest) }
 
   admitResearchJob(job: Pick<ResearchJournalEntry, 'id' | 'owner' | 'fingerprint' | 'deadline' | 'stopDigest'>, payload: string, now: number, decision: 'confirm' | 'decline'): boolean {
-    if (Buffer.byteLength(payload) > 1_048_576) throw new Error('Research checkpoint exceeds the storage limit.')
-    return this.db.prepare(`INSERT INTO research_job (id, owner, fingerprint, deadline, updated_at, payload, finished, stop_digest)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`)
-      .run(job.id, job.owner, job.fingerprint, job.deadline, now, payload, decision === 'confirm' ? 0 : 1, job.stopDigest ?? null).changes === 1
+    return this.research.admitResearchJob(job, payload, now, decision)
   }
 
-  researchTotals() { return researchTotals(this.db) }
+  researchTotals() { return this.research.researchTotals() }
 
-  researchRuns(userId: string, before?: string) { return researchRuns(this.db, userId, before) }
+  researchRuns(userId: string, before?: string) { return this.research.researchRuns(userId, before) }
 
-  recordResearchCall(id: string, call: ResearchCall) { recordCall(this.db, id, call) }
+  recordResearchCall(id: string, call: ResearchCall) { this.research.recordResearchCall(id, call) }
 
   saveResearchJob(id: string, payload: string, now: number, finish?: ResearchOutcome, reservedSteps?: number): boolean {
-    if (Buffer.byteLength(payload) > 1_048_576) throw new Error('Research checkpoint exceeds the storage limit.')
-    this.db.exec('BEGIN IMMEDIATE')
-    try {
-      const result = this.db.prepare(`UPDATE research_job SET payload = ?, updated_at = ?, finished = ?
-        WHERE id = ? AND finished = 0 RETURNING owner`).get(payload, now, finish ? 1 : 0, id) as { owner: string } | undefined
-      if (result && reservedSteps !== undefined) {
-        this.db.prepare('UPDATE research_work SET reserved_steps=? WHERE run_id=?').run(reservedSteps, id)
-      }
-      if (result && finish) {
-        if (finish === 'complete') this.recordResearch(id, result.owner, now)
-        this.db.prepare('UPDATE research_work SET ended_at=?, outcome=? WHERE run_id=? AND ended_at IS NULL')
-          .run(now, finish, id)
-      }
-      this.db.exec('COMMIT')
-      return result !== undefined
-    } catch (error) {
-      this.db.exec('ROLLBACK')
-      throw error
-    }
+    return this.research.saveResearchJob(id, payload, now, finish, reservedSteps)
   }
 
-  pruneResearchJobs(now: number): void {
-    // Keep the approval key after removing retained evidence so an old client
-    // replay cannot start a second investigation.
-    this.db.prepare(`UPDATE research_job SET payload = '', finished = 1
-      WHERE updated_at < ? AND payload != ''`).run(now - 86_400_000)
-  }
+  pruneResearchJobs(now: number) { this.research.pruneResearchJobs(now) }
 
-  researchUsage(): Array<{ userId: string | null; runs: number; lastAt: number }> {
-    return this.db.prepare(`SELECT user_id AS userId, COUNT(*) AS runs, MAX(at) AS lastAt
-      FROM research_usage GROUP BY user_id ORDER BY lastAt DESC, user_id`).all() as Array<{ userId: string | null; runs: number; lastAt: number }>
-  }
+  researchUsage() { return this.research.researchUsage() }
 
   /** Record one metered request for admin usage reporting. */
   recordUsage(userId: string, kind: string, tokens: number, ms: number): void {
@@ -1012,13 +557,13 @@ export class ChunkDatabase implements RetrievalLane {
   }
 
   listChunks(baseId: string): KnowledgeChunk[] {
-    const rows = this.db.prepare(`SELECT ${ChunkDatabase.SELECT_COLUMNS} FROM chunk WHERE base_id = ? ORDER BY doc_id, idx`).all(baseId) as unknown as ChunkRow[]
+    const rows = this.db.prepare(`SELECT ${CHUNK_COLUMNS} FROM chunk WHERE base_id = ? ORDER BY doc_id, idx`).all(baseId) as unknown as ChunkRow[]
     return rows.map(rowToChunk)
   }
 
   getChunk(id: string, includeEmbeddings = true): KnowledgeChunk | undefined {
     const row = this.db.prepare(
-      `SELECT ${includeEmbeddings ? ChunkDatabase.SELECT_COLUMNS : ChunkDatabase.SELECT_COLUMNS.replace(', embedding,', ', NULL AS embedding,')} FROM chunk WHERE chunk_id = ?`,
+      `SELECT ${includeEmbeddings ? CHUNK_COLUMNS : CHUNK_COLUMNS.replace(', embedding,', ', NULL AS embedding,')} FROM chunk WHERE chunk_id = ?`,
     ).get(id) as unknown as ChunkRow | undefined
     return row === undefined ? undefined : rowToChunk(row)
   }
@@ -1037,8 +582,8 @@ export class ChunkDatabase implements RetrievalLane {
   }
 
   listChunksByDoc(docId: string, limit?: number, offset?: number, includeEmbeddings = true): KnowledgeChunk[] {
-    const columns = includeEmbeddings ? ChunkDatabase.SELECT_COLUMNS
-      : ChunkDatabase.SELECT_COLUMNS.replace(', embedding,', ', NULL AS embedding,')
+    const columns = includeEmbeddings ? CHUNK_COLUMNS
+      : CHUNK_COLUMNS.replace(', embedding,', ', NULL AS embedding,')
     const sql = `SELECT ${columns} FROM chunk WHERE doc_id = ? ORDER BY idx`
     const rows = limit !== undefined
       ? this.db.prepare(`${sql} LIMIT ? OFFSET ?`).all(docId, limit, offset ?? 0)
@@ -1050,7 +595,7 @@ export class ChunkDatabase implements RetrievalLane {
    *  sibling context around a search hit, fetched with one bounded SQL query. */
   listChunksByIndexRange(docId: string, fromIdx: number, toIdx: number, includeEmbeddings = true): KnowledgeChunk[] {
     const rows = this.db.prepare(
-      `SELECT ${includeEmbeddings ? ChunkDatabase.SELECT_COLUMNS : ChunkDatabase.SELECT_COLUMNS.replace(', embedding,', ', NULL AS embedding,')} FROM chunk WHERE doc_id = ? AND idx >= ? AND idx <= ? ORDER BY idx`,
+      `SELECT ${includeEmbeddings ? CHUNK_COLUMNS : CHUNK_COLUMNS.replace(', embedding,', ', NULL AS embedding,')} FROM chunk WHERE doc_id = ? AND idx >= ? AND idx <= ? ORDER BY idx`,
     ).all(docId, fromIdx, toIdx) as unknown as ChunkRow[]
     return rows.map(rowToChunk)
   }
@@ -1061,7 +606,7 @@ export class ChunkDatabase implements RetrievalLane {
     const clauses = ranges.map(() => '(doc_id = ? AND idx >= ? AND idx <= ?)').join(' OR ')
     const params = ranges.flatMap(range => [range.docId, Math.trunc(range.fromIdx), Math.trunc(range.toIdx)])
     const rows = this.db.prepare(
-      `SELECT ${ChunkDatabase.SELECT_COLUMNS} FROM chunk WHERE ${clauses} ORDER BY doc_id, idx`,
+      `SELECT ${CHUNK_COLUMNS} FROM chunk WHERE ${clauses} ORDER BY doc_id, idx`,
     ).all(...params) as unknown as ChunkRow[]
     return rows.map(rowToChunk)
   }
@@ -2067,7 +1612,7 @@ export class ChunkDatabase implements RetrievalLane {
 
   async lexical(query: string, baseIds: readonly string[], limit: number, filter?: RetrievalDocumentFilter, deadlineAt?: number, signal?: AbortSignal): Promise<LaneResult> {
     try {
-      return await this.lexicalUnchecked(query, baseIds, limit, filter, deadlineAt, signal)
+      return await executeLexical(this.db, this.reader, { query, baseIds, limit, filter, deadlineAt, signal })
     } catch (error) {
       signal?.throwIfAborted()
       // node:sqlite wraps exceptions raised by a user-defined function. Restore
@@ -2080,201 +1625,28 @@ export class ChunkDatabase implements RetrievalLane {
     }
   }
 
-  private async lexicalUnchecked(query: string, baseIds: readonly string[], limit: number, filter?: RetrievalDocumentFilter, deadlineAt?: number, signal?: AbortSignal): Promise<LaneResult> {
-    throwIfDeadlineExpired(deadlineAt)
-    const scope = [...baseIds]
-    if (scope.length === 0) return { total: 0, hits: [] }
-    if (filter?.docIds !== undefined && filter.docIds.length === 0) return { total: 0, hits: [] }
-    // An empty query must never scan the whole corpus (LIKE '%%' matches
-    // everything) — the service layer guards too, but the lane stands alone.
-    if (query.trim().length === 0) return { total: 0, hits: [] }
-    const docFilter = docFilterSql(filter, 'c.doc_id')
-    const placeholders = scope.map(() => '?').join(',')
-    const deadlineSql = deadlineAt !== undefined || signal ? ' AND knowledge_before_deadline(?, c.rowid)' : ''
-    const scopeSql = `c.base_id IN (${placeholders})${docFilter?.sql ?? ''}${deadlineSql}`
-    const params: Array<string | number> = [...scope, ...(docFilter?.params ?? []), ...(deadlineSql ? [deadlineAt ?? Number.MAX_SAFE_INTEGER] : [])]
-    // Count exclusions by primary key. Scanning the entire chunk table
-    // for each omitted passage would lose the aggregate-count fast path.
-    const counts = filter?.excludeChunkIds?.length ? docFilterSql({ ...filter, excludeChunkIds: undefined }, 'c.doc_id') : docFilter
-    const countTable = counts ? 'passage_count_doc' : 'passage_count_base'
-    const countScope = `c.base_id IN (${placeholders})${counts?.sql ?? ''}`
-    const countParams = [...scope, ...(counts?.params ?? [])]
-    const count = { sql: `SELECT coalesce(sum(n), 0) AS c FROM ${countTable} c WHERE ${countScope}`, params: countParams }
-    if (filter?.excludeChunkIds?.length) {
-      count.sql = `SELECT (${count.sql}) - (SELECT count(*) FROM chunk c WHERE c.chunk_id IN (SELECT value FROM json_each(?)) AND ${countScope}) AS c`
-      count.params = [...countParams, JSON.stringify(filter.excludeChunkIds), ...countParams]
-    }
-
-    const { shortTerms, matchTerms, rankedShort } = lexicalTerms(query)
-    if (!matchTerms.length && !rankedShort.length) {
-      // Cherry's bm25LikeSearch: nothing trigram-indexable (e.g. a bare
-      // two-character CJK term) — a pure LIKE scan with one AND-ed filter per
-      // token (a single whole-query pattern would demand a verbatim contiguous
-      // substring), ordered by text length (dense chunks first) with a
-      // length-based score as the relevance proxy.
-      const tokens = shortTerms.length ? shortTerms : [...new Set(extractFtsTokens(query))]
-      if (tokens.length === 0) return { total: (await this.reader.execute(this.db, { count, deadline: deadlineAt }, signal)).total, hits: [] }
-      const filters = allPredicates(`(c.search_text LIKE ? ESCAPE '\\' OR c.context LIKE ? ESCAPE '\\')`, tokens.length)
-      const sql = `
-        SELECT ${ChunkDatabase.SELECT_COLUMNS}, length(c.search_text) AS score_length FROM chunk c
-        WHERE ${scopeSql} AND ${filters}
-        ORDER BY score_length ASC, c.chunk_id ASC
-        LIMIT ?
-      `
-      for (const token of tokens) {
-        const pattern = toLikePattern(token)
-        params.push(pattern, pattern)
-      }
-      params.push(limit)
-      const { rows, total } = await this.reader.execute<ChunkRow & { score_length: number }>(
-        this.db, { count, deadline: deadlineAt, main: { sql, params } }, signal)
-      return {
-        total,
-        hits: rows.map(row => ({
-          ...rowToChunk(row),
-          score: 1024 / (1024 + Math.max(1, row.score_length)),
-        })),
-      }
-    }
-    const matchQuery = matchTerms.map(term => `"${term.replaceAll('"', '""')}"`).join(' OR ') || '""'
-    const terms = [...new Set([...wordTerms(matchTerms), ...rankedShort.map(word => word.toLowerCase())])].slice(0, MAX_MATCH_TERMS)
-    // A short acronym in a question can match inside an unrelated word
-    // (DC in "broadcast"). Such a hit would suppress the relaxed search.
-    // Retain substring semantics for terse filters, codes and mixed scripts.
-    const acronym = shortTerms.length === 1 && /^[A-Z]{2}$/.test(shortTerms[0]) && terms.length >= 3
-      && /\?/.test(query) && matchTerms.every(t => /^[a-z]+$/i.test(t))
-    const shortFilters = acronym
-      ? "(' ' || lower(c.search_text) || ' ') GLOB ?"
-      : allPredicates(`(c.search_text LIKE ? ESCAPE '\\')`, shortTerms.length)
-    const shortParams = acronym ? ['*[^a-z0-9_]' + shortTerms[0].toLowerCase() + '[^a-z0-9_]*'] : shortTerms.map(toLikePattern)
-    const words = terms.map(term => '"' + term + '"').join(' OR ')
-    const timing = filter?.timing || asksForTime(query)
-    const pool = words && limit > 0 && (timing || terms.length > 1) ? Math.max(160, limit) : limit
-    // Both pools share the same snapshot and apply scope, exclusions and
-    // short identifiers before LIMIT. Carry only row keys through the sort.
-    const statement = (strict: boolean) => {
-      const predicate = strict && shortFilters ? ' AND ' + shortFilters : ''
-      const suffix = [...(strict ? shortParams : []), limit]
-      const trigram = (expression: string) => `SELECT c.fts_rowid AS rid, bm25(chunk_fts) AS r
-        FROM chunk_fts JOIN chunk c ON c.fts_rowid = chunk_fts.rowid
-        WHERE ${scopeSql} AND chunk_fts MATCH ${expression}${predicate} ORDER BY r LIMIT ?`
-      if (!words) return {
-        sql: `WITH fragments AS MATERIALIZED (${trigram('?')})
-          SELECT ${ChunkDatabase.SELECT_COLUMNS}, r AS fts_score FROM fragments
-          JOIN chunk c ON c.fts_rowid = rid ORDER BY r`, params: [...params, matchQuery, ...suffix],
-      }
-      // BM25 length normalization strongly favors short snippets over pages
-      // from a scan. Partially compensate, with a cap for very long chunks.
-      // Temper the length penalty on rare terms with a presence bonus. The
-      // minimum IDF below 1% document frequency is approximately ln(99).
-      // A typo absent from the vocabulary contributes nothing. MATCH returns
-      // row keys from the inverted index, never an unfiltered passage.
-      // Avoid scanning millions of substring matches for conversational
-      // filler if the scoped, distinctive words already supply a shortlist.
-      // Keep mixed-script and number searches on both indexes.
-      const focus = !!filter?.focus && !shortTerms.length && !rankedShort.length && matchTerms.every(t => /^\p{L}+$/u.test(t) && !UNSEGMENTED_SCRIPT.test(t))
-      const filtered = [...params, ...suffix.slice(0, -1)]
-      const sql = `WITH
-        size AS (SELECT sum(n) AS n FROM passage_count_base),
-        frequency AS MATERIALIZED (
-          SELECT term, doc FROM chunk_word_frequency WHERE term IN (SELECT value FROM json_each(?))
-        ), rare AS MATERIALIZED (
-          SELECT group_concat('"' || term || '"', ' OR ') AS expression, group_concat(term, ' ') AS terms FROM frequency
-          WHERE doc <= max(5 * (SELECT min(doc) FROM frequency), 0.001 * (SELECT n FROM size))
-            AND doc < 0.01 * (SELECT n FROM size)
-        ), anchors AS MATERIALIZED (
-          SELECT c.fts_rowid AS rid FROM chunk_words JOIN chunk c ON c.fts_rowid = chunk_words.rowid
-          WHERE ${scopeSql} AND chunk_words MATCH (SELECT coalesce(expression, '""') FROM rare)${predicate}
-        ), focused AS MATERIALIZED (
-          SELECT ? AND (SELECT n FROM size) >= 50000 AND (SELECT count(*) FROM anchors) >= ? AS enough
-        ), fragments AS MATERIALIZED (
-          ${trigram(`(SELECT CASE WHEN enough THEN '""' ELSE ? END FROM focused)`)}
-        ),
-        words AS MATERIALIZED (
-          SELECT c.fts_rowid AS rid, bm25(chunk_words) * (0.76 + 0.00071 * min(length(c.search_text), 1900))
-            - CASE WHEN c.fts_rowid IN (SELECT rid FROM anchors) THEN 4.6 ELSE 0 END AS r
-          FROM chunk_words JOIN chunk c ON c.fts_rowid = chunk_words.rowid
-          WHERE ${scopeSql} AND chunk_words MATCH
-            (SELECT CASE WHEN enough THEN expression ELSE ? || coalesce(' OR ' || expression, '') END FROM rare, focused)${predicate}
-          ORDER BY r LIMIT ?
-        ), best AS (
-          SELECT rid, min(r) AS fts_score, min(exact) AS word_score FROM (
-            SELECT rid, r, NULL AS exact FROM fragments
-            UNION ALL SELECT rid, 1.5 * r, r FROM words
-          ) GROUP BY rid ORDER BY fts_score, rid LIMIT ?
-        )
-        SELECT ${ChunkDatabase.SELECT_COLUMNS}, fts_score, word_score, (SELECT terms FROM rare) AS rare_terms FROM best
-        JOIN chunk c ON c.fts_rowid = rid ORDER BY fts_score, rid`
-      return { sql, params: [JSON.stringify(terms), ...filtered, Number(focus), Math.max(1, Math.min(10, limit)),
-        ...params, matchQuery, ...suffix, ...params, words, ...suffix.slice(0, -1), pool, pool] }
-    }
-    const { rows, total } = await this.reader.execute<ChunkRow & { fts_score: number; word_score?: number; rare_terms?: string }>(this.db, {
-      count, deadline: deadlineAt, main: statement(true),
-      // Let meaningful MATCH terms rank results when a short filler word
-      // would otherwise eliminate all candidates.
-      relaxed: shortTerms.length ? statement(false) : undefined,
-    }, signal)
-    const rare = new Set(rows[0]?.rare_terms?.split(' ') ?? [])
-    const keywords = new Set(terms)
-    const clues = new Map<ChunkRow, number>()
-    const datedEvent = datedEventMatcher(keywords, timing)
-    const namedSubject = namedSubjectMatcher(query, keywords)
-    if (datedEvent || namedSubject || (rare.size && (timing || keywords.size > 1 || filter?.focus))) {
-      for (const row of rows) {
-        if (row.word_score == null) continue
-        let proximity = nearbyEvidence(row.text, rare, keywords, timing)
-        const heading = row.context?.toLowerCase().match(/[\p{L}\p{M}\p{N}_]+/gu)
-        const subject = heading?.some(term => rare.has(term))
-        // Prefer a named article's introduction to incidental mentions in
-        // relatives' biographies. Ignore filename disambiguators and IDs.
-        if (filter?.focus && row.context && subject) {
-          const name = row.context.split(' > ', 1)[0]!.toLowerCase()
-            .replace(/\.[a-z0-9]{1,8}$/, '').replace(/\s+[—–-]\s+\d+$/, '')
-          const parts = name.match(/[\p{L}\p{M}\p{N}_]+/gu) ?? []
-          if (parts.length && parts.every(term => keywords.has(term)) && (parts.length > 1 || keywords.size === 1)) {
-            const intro = row.idx <= 2 && row.text.trim().length > 70
-            proximity = Math.max(proximity, intro ? 5 : 2)
-          }
-        }
-        if (proximity) clues.set(row, proximity)
-        // These tie-breakers change order only. Do not let them exclude a
-        // prerequisite from another document in the focused search below.
-        const relevance = Math.max(proximity, datedEvent?.(row.text) ? 3 : 0)
-        row.word_score -= 4.6 * (2 * relevance + (subject ? 1 : 0) + (namedSubject?.(row.text) ? 2 : 0))
-        row.fts_score = Math.min(row.fts_score, 1.5 * row.word_score)
-      }
-      rows.sort((a, b) => a.fts_score - b.fts_score)
-    }
-    // Filter on co-occurrence before scores saturate. A normalized BM25 of
-    // .98 versus .97 can hide a twofold difference in underlying evidence.
-    // Keep weaker linked facts, but do not fill vacant slots with incidental
-    // name matches. Preserve explicitly constrained codes and mixed scripts.
-    const useFocus = filter?.focus && total >= 50_000 && !shortTerms.length && !rankedShort.length &&
-      matchTerms.every(t => /^\p{L}+$/u.test(t) && !UNSEGMENTED_SCRIPT.test(t))
-    const strongest = useFocus ? Math.max(0, ...clues.values()) : 0
-    const candidates = strongest > 0 ? rows.filter(row => {
-      const score = clues.get(row) ?? 0
-      // A full date for a different event must not exclude a direct match
-      // that only gives a year, or a prerequisite without a date.
-      return score * 2 >= strongest || (score > 0 && timing && nearbyEvidence(row.text, rare, keywords, false) > 0)
-    }) : useFocus && keywords.size === 1 && rare.size ? rows.filter(row => row.word_score != null) : rows
-    const hits: LaneHit[] = candidates.slice(0, limit).map(row => ({ ...rowToChunk(row), score: normalizeBm25(-row.fts_score),
-      ...(row.word_score != null && { wordScore: -row.word_score }) }))
-    const focused = strongest > 0 || (useFocus && keywords.size === 1 && rare.size && hits.length >= limit)
-    return { total, hits, ...(focused && { focused: true }) }
-  }
-
   async vector(embedding: readonly number[], baseIds: readonly string[], limit: number, filter?: RetrievalDocumentFilter, deadlineAt?: number, signal?: AbortSignal): Promise<LaneResult> {
     signal?.throwIfAborted()
     if (!baseIds.length || filter?.docIds?.length === 0) return { total: 0, hits: [] }
-    const version = this.readPragmaInt('data_version')
     const scan = { scope: new Set(baseIds), changed: false }
+    const current = () => {
+      signal?.throwIfAborted()
+      throwIfDeadlineExpired(deadlineAt)
+      return !scan.changed && !this.ended
+    }
     this.vectorScans.add(scan)
     try {
-      const result = await this.cachedVector(embedding, baseIds, limit, filter, deadlineAt, signal, scan)
+      if (embedding.length <= MAX_DIMENSIONS && baseIds.some(id => this.vectorEntry(id).paged)) {
+        await prepareVectorPages(this.db, current, () => this.checkpoint())
+      }
+      const version = this.readPragmaInt('data_version')
+      const result = current() && await this.cachedVector(embedding, baseIds, limit, filter, deadlineAt, signal, scan, current)
       if (result && !scan.changed && this.readPragmaInt('data_version') === version) return result
+    } catch (error) {
+      // Running out of room for derived pages must not hide the source.
+      if ((error as NodeJS.ErrnoException)?.code !== 'ERR_SQLITE_ERROR') throw error
     } finally { this.vectorScans.delete(scan) }
-    // A writer changed the scope while scoring. Recompute totals, scores
+    // Missing pages or an overlapping edit. Recompute totals, scores
     // and returned rows together on the existing read-only snapshot worker.
     signal?.throwIfAborted()
     throwIfDeadlineExpired(deadlineAt)
@@ -2290,7 +1662,7 @@ export class ChunkDatabase implements RetrievalLane {
     const answer = await this.reader.execute<ChunkRow & { similarity: number }>(this.db, {
       vector: Float32Array.from(embedding), deadline: deadlineAt,
       count: { sql: `SELECT count(*) AS c FROM chunk WHERE ${match}`, params },
-      main: { sql: `SELECT ${ChunkDatabase.SELECT_COLUMNS}, similarity FROM (${ranked}) AS ranks
+      main: { sql: `SELECT ${CHUNK_COLUMNS}, similarity FROM (${ranked}) AS ranks
         JOIN chunk ON chunk.rowid = ranks.rid ORDER BY similarity DESC, rid`,
         params: [...params, ...(known ? [] : [width]), Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : -1] },
     }, signal)
@@ -2309,7 +1681,7 @@ export class ChunkDatabase implements RetrievalLane {
 
   private async cachedVector(embedding: readonly number[], baseIds: readonly string[], limit: number,
     filter: RetrievalDocumentFilter | undefined, deadlineAt: number | undefined, signal: AbortSignal | undefined,
-    scan: { changed: boolean }): Promise<LaneResult | undefined> {
+    scan: { changed: boolean }, current: () => boolean): Promise<LaneResult | undefined> {
     signal?.throwIfAborted()
     throwIfDeadlineExpired(deadlineAt)
     if (!baseIds.length || filter?.docIds?.length === 0) return { total: 0, hits: [] }
@@ -2320,13 +1692,27 @@ export class ChunkDatabase implements RetrievalLane {
     const visible = (docId: string) => (!allowed || allowed.has(docId)) && !excluded.has(docId)
     const query = Float32Array.from(embedding)
     const queryNorm = magnitude(query)
-    const signs = signBits(query)
     const top = new BestScores(limit)
     let total = 0
     let scanned = 0
     for (const baseId of scope) {
       const cache = this.vectorEntry(baseId)
-      const candidates = cache.compact ? new BestScores(Math.max(512, limit)) : undefined
+      if (cache.paged) {
+        let nextProgress = 65_536
+        const count = await searchVectorPages(this.db, {
+          base: baseId, expected: cache.count, query, norm: queryNorm, top, encoder: filter?.encoder, visible, omitted,
+          current,
+          progress: n => {
+            if (n >= nextProgress) {
+              filter?.onVectorScan?.(total + n)
+              nextProgress += 65_536
+            }
+          },
+        })
+        if (count === undefined) return
+        total += count
+        continue
+      }
       for await (const page of this.vectorPages(baseId, cache, deadlineAt, signal, scan)) {
         for (const [docId, doc] of page.documents) {
           if ((scanned++ & 255) === 0) {
@@ -2356,29 +1742,11 @@ export class ChunkDatabase implements RetrievalLane {
             }
             const id = segment.ids[i]!
             if (filter?.onVectorScan && total && (total & 65535) === 0) filter.onVectorScan(total)
-            if (candidates) candidates.offer(id, -hamming(signs, segment.signs!, i))
-            else top.offer(id, cosineFloat32(query, segment.vectors![i]!, queryNorm, segment.norms![i]!))
+            top.offer(id, cosineFloat32(query, segment.vectors[i], queryNorm, segment.norms[i]))
           }
         }
       }
       if (scan.changed) return undefined
-      if (candidates) {
-        // Only the candidate selection uses signs. Final scores always come
-        // from the stored full-precision vectors, including during a rebuild.
-        const ids = candidates.winners().map(row => row.id)
-        for (let i = 0; i < ids.length; i += 400) {
-          throwIfDeadlineExpired(deadlineAt)
-          const batch = ids.slice(i, i + 400)
-          const sql = `SELECT chunk_id, base_id, doc_id, embedding_model, embedding FROM chunk WHERE chunk_id IN (${batch.map(() => '?').join(',')})`
-          const rows = this.db.prepare(sql).iterate(...batch) as Iterable<{ chunk_id: string; base_id: string; doc_id: string; embedding_model: string | null; embedding: Buffer }>
-          for (const row of rows) {
-            if (row.base_id !== baseId || !visible(row.doc_id)
-              || (filter?.encoder !== undefined && row.embedding_model !== filter.encoder)) continue
-            const vector = decodeEmbeddingFloat32(row.embedding)
-            if (vector?.length === query.length) top.offer(row.chunk_id, cosineFloat32(query, vector, queryNorm))
-          }
-        }
-      }
     }
     signal?.throwIfAborted()
     throwIfDeadlineExpired(deadlineAt)
@@ -2396,6 +1764,7 @@ export class ChunkDatabase implements RetrievalLane {
     if (!cache || cache.version !== version) {
       const { vectors } = this.vectorProgress(baseId)
       cache = new VectorCache(version, vectors > ChunkDatabase.VECTOR_CACHE_LIMIT)
+      if (cache.paged) cache.count = vectors
       if (!vectors) cache.complete = true
     }
     this.vectorCache.delete(baseId)
@@ -2443,7 +1812,7 @@ export class ChunkDatabase implements RetrievalLane {
       if (current.complete) { yield current; return }
       if (current.overflow || current !== cache) {
         yield current
-        const next: VectorCache = new VectorCache(cache.version, cache.compact)
+        const next: VectorCache = new VectorCache(cache.version, false)
         next.lastRow = current.lastRow
         current = next
       }
@@ -2462,7 +1831,7 @@ export class ChunkDatabase implements RetrievalLane {
     for (const chunk of chunks) {
       if (chunk.embedding?.length) cache.append(chunk.docId, chunk.id, Float32Array.from(chunk.embedding), chunk.embeddingModel)
     }
-    if (cache.compact !== (cache.count > ChunkDatabase.VECTOR_CACHE_LIMIT)) this.vectorCache.delete(baseId)
+    if (cache.count > ChunkDatabase.VECTOR_CACHE_LIMIT) this.vectorCache.delete(baseId)
     this.trimVectorCache()
   }
 
@@ -2502,51 +1871,6 @@ export class ChunkDatabase implements RetrievalLane {
     this.checkpoint(true)
     this.db.close()
   }
-}
-
-interface ChunkRow {
-  chunk_id: string
-  doc_id: string
-  base_id: string
-  idx: number
-  text: string
-  heading: string | null
-  heading_separator: string | null
-  context: string | null
-  embedding: Buffer | null
-  embedding_model: string | null
-  source_spans: string | null
-  processing_revision: string | null
-}
-
-function rowToChunk(row: ChunkRow): KnowledgeChunk {
-  const sourceSpans = decodeSourceSpans(row.source_spans, row.text.length, row.processing_revision)
-  const chunk: KnowledgeChunk = {
-    id: row.chunk_id,
-    docId: row.doc_id,
-    baseId: row.base_id,
-    index: row.idx,
-    text: row.text,
-    ...(row.heading_separator != null ? { headingSeparator: row.heading_separator } : {}),
-    ...(row.heading !== null ? { heading: row.heading } : {}),
-    ...(row.context !== null ? { context: row.context } : {}),
-    ...(sourceSpans !== undefined ? { sourceSpans } : {}),
-    ...(row.processing_revision != null ? { processingRevision: row.processing_revision } : {}),
-  }
-  const embedding = decodeEmbedding(row.embedding)
-  return {
-    ...chunk,
-    ...(embedding !== undefined ? { embedding } : {}),
-    ...(row.embedding_model !== null ? { embeddingModel: row.embedding_model } : {}),
-  }
-}
-
-function decodeSourceSpans(json: string | null, length: number, revision: string | null): KnowledgeChunk['sourceSpans'] {
-  if (json == null) return undefined
-  const value: unknown = JSON.parse(json)
-  if (!Array.isArray(value) || !value.every(span => validSourceSpan(span) && span.chunkEnd <= length
-    && (revision == null || span.revision === revision))) throw new Error('invalid persisted source spans')
-  return value
 }
 
 /**

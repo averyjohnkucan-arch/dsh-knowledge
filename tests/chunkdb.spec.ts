@@ -42,20 +42,39 @@ describe('ChunkDatabase lexical lane', () => {
   })
 
   it('preserves underscores in identifiers and rebuilds the early tokenizer on upgrade', async () => {
-    const db = open()
+    const dir = await mkdtemp(join(tmpdir(), 'kb-fts-word-'))
+    const path = join(dir, 'index.sqlite')
+    let db: ChunkDatabase | undefined
     try {
+      db = new ChunkDatabase(path)
       db.putChunks(['AB 123', 'AB-123', 'AB_123', 'AB_1234'].map((text, index) =>
         ({ text, baseId: 'b', docId: 'doc', id: String(index), index })))
-      const raw = (db as unknown as { db: DatabaseSync }).db
-      raw.exec("UPDATE chunk_meta SET value='1' WHERE key='word_index'")
-      db['migrateWordIndex']()
+      db.close()
+      db = undefined
+      const legacy = new DatabaseSync(path)
+      try {
+        // Simulate revision 1 where underscores split words. Upgrade
+        // through the real startup path, including persisted triggers.
+        legacy.exec(`
+          DROP TABLE chunk_words;
+          CREATE VIRTUAL TABLE chunk_words USING fts5(
+            search_text, content='chunk', content_rowid='fts_rowid', tokenize='unicode61'
+          );
+          INSERT INTO chunk_words(chunk_words) VALUES('rebuild');
+          UPDATE chunk_meta SET value='1' WHERE key='word_index';
+        `)
+      } finally { legacy.close() }
+      db = new ChunkDatabase(path)
       const hits = (await db.lexical('AB_123', ['b'], 10)).hits
       expect(hits.map(h => h.text)).toEqual(['AB_123', 'AB_1234'])
       expect(hits[0]?.wordScore).toBeGreaterThan(0)
       expect(hits[1]?.wordScore).toBeUndefined()
       db.putChunkBatch([{ text: 'X_999', baseId: 'b', docId: 'doc', id: '2', index: 2 }])
       expect((await db.lexical('X_999', ['b'], 10)).hits[0]?.wordScore).toBeGreaterThan(0)
-    } finally { db.close() }
+    } finally {
+      db?.close()
+      await rm(dir, { recursive: true, force: true, maxRetries: 4 })
+    }
   })
 
   it('ranks timing and multi-word dependencies among many competing exact names', async () => {
