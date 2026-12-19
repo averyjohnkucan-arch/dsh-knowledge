@@ -8,7 +8,10 @@ import { extractPdfWithMineru } from './mineru.js'
 import { extractWithMineruLocal, ProcessorError } from './mineru-local.js'
 import { parsedTextDocument } from './parsed-document.js'
 
+type PageWords = Map<number, import('./citation-ocr.js').OcrPage>
+
 export interface ProcessedFile {
+  readonly words?: Readonly<PageWords>
   readonly text: string
   readonly parsed: ParsedDocument
   readonly processing: DocumentProcessingInfo
@@ -251,13 +254,17 @@ async function processWithWriter(input: ProcessFileInput): Promise<ProcessedFile
         }
       }
     }
+    let words: PageWords | undefined
     receivedResult = output !== undefined
     if (output === undefined) {
       if (remoteFailure !== undefined) await settleSubmission(job)
       if (remoteFailure !== undefined) warnings.push({ code: 'processor_fallback', message: `${processorErrorMessage(remoteFailure)}; used built-in local parsing` })
       progress({ stage: 'parsing' })
       try {
-        const parse = (signal?: AbortSignal) => parseDocumentBuffer(bytes, input.fileName, input.mimeType, signal)
+        const parse = (signal?: AbortSignal) => {
+          words = pdf ? new Map() : undefined
+          return parseDocumentBuffer(bytes, input.fileName, input.mimeType, signal, words)
+        }
         const local = () => input.gate === undefined ? parse(input.signal) : input.gate.parse(baseId, input.signal, parse)
         const text = input.retryLocal ? await input.retryLocal(local) : await local()
         input.signal?.throwIfAborted()
@@ -321,7 +328,7 @@ async function processWithWriter(input: ProcessFileInput): Promise<ProcessedFile
     input.signal?.throwIfAborted()
     const processing = target ? await save(() => artifacts.save(baseId, documentId, result)) : artifact
     if (target) await save(() => artifacts.saveJob({ ...completed, artifact: processing }))
-    return { text: output.document.text, parsed: output.document, processing }
+    return { text: output.document.text, parsed: output.document, processing, ...(words?.size ? { words } : {}) }
   } catch (error) {
     await progressWrite.catch(() => {})
     if (job.state === 'completed') throw error

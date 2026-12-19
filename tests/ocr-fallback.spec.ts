@@ -16,11 +16,14 @@ it.each(['ocr_gpu_busy', 'ocr_unavailable'])('uses CPU only when enabled on %s a
   await withNativeOwner(new Map(), async () => {
     vi.mocked(ovisOcrPdfPages).mockRejectedValue(ocrError(code, 'no GPU'))
     const subset = new Uint8Array([3])
-    const scan = () => ocrPdfText(new Uint8Array(), undefined, [{ text: 'cover', scan: false }, { text: '', scan: true }], subset)
+    const words = new Map()
+    const scan = () => ocrPdfText(new Uint8Array(), undefined, [{ text: 'cover', scan: false }, { text: '', scan: true }], subset, { words })
     await expect(scan()).rejects.toMatchObject({ code })
     ocrSettings().ocrCpuFallback = true
-    vi.mocked(cpuOcrPages).mockResolvedValueOnce([{ page: 1, text: 'invoice', verifiedOcr: true }])
+    const boxes = { width: 600, height: 800, words: [] }
+    vi.mocked(cpuOcrPages).mockResolvedValueOnce([{ page: 1, text: 'invoice', verifiedOcr: true, boxes }])
     expect(splitMarkedPages(await scan())).toMatchObject([{ pageIndex: 0, text: 'cover' }, { pageIndex: 1, text: 'invoice' }])
+    expect([...words]).toEqual([[1, boxes]])
     expect(cpuOcrPages).toHaveBeenLastCalledWith(subset, 1, undefined)
     vi.mocked(ovisOcrPdfPages).mockRejectedValueOnce(ocrError('ocr_incomplete', 'missing'))
     await expect(scan()).rejects.toMatchObject({ code: 'ocr_incomplete' })

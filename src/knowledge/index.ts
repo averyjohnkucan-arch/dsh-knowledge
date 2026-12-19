@@ -2731,7 +2731,7 @@ export class KnowledgeService extends Service {
       controller.signal.throwIfAborted()
       await this.withProcessingPublication(baseId, controller.signal, () => undefined, () => {
         this.validateRebuiltContent(previous, next)
-        return this.publishGeneration(store, next, publishedChunks, { expectedUpdatedAt: current.updatedAt, validate: () => { controller.signal.throwIfAborted(); validateQuota?.() } })
+        return this.publishGeneration(store, next, publishedChunks, { expectedUpdatedAt: current.updatedAt, validate: () => { controller.signal.throwIfAborted(); validateQuota?.() } }, processed?.words)
       })
     } catch (error) {
       if (quota && delta > 0 && !(error as { published?: boolean })?.published) await this.creditStorageQuota(quota, delta)
@@ -3978,7 +3978,7 @@ export class KnowledgeService extends Service {
           charCount: extracted.text.length, tokenCount: estimateTokens(extracted.text),
           ...completedChunkState(chunks.length), sharePointPath: input.relPath, acl: grant, ...stamp,
           updatedAt, sharePointContentUpdatedAt: existing?.sourceHash === sourceHash ? previousContentTime : updatedAt,
-        }, next => this.publishGeneration(store, next, chunks, { expectedUpdatedAt: marker.updatedAt }))
+        }, next => this.publishGeneration(store, next, chunks, { expectedUpdatedAt: marker.updatedAt }, extracted?.words))
         if (marker.rawFilePath) await store.raw?.delete(marker.rawFilePath).catch(() => {})
         await this.touchBase(input.baseId)
       })
@@ -4526,7 +4526,7 @@ export class KnowledgeService extends Service {
           signal.throwIfAborted()
           await this.publishGeneration(store, next, chunks, {
             replace: { id: old.id, createdAt: old.createdAt }, expectedUpdatedAt: old.updatedAt, validate: () => { validate(); validateQuota?.() },
-          })
+          }, file.words)
         } catch (error) {
           if (!store.getDocument(id)) {
             if (quota) await this.creditStorageQuota(quota, delta)
@@ -6847,7 +6847,7 @@ export class KnowledgeService extends Service {
       await this.withProcessingPublication(document.baseId, signal, () => grant?.authorize(signal), async () => {
         grant?.validate()
         this.validateRebuiltContent(document, next)
-        await this.publishGeneration(store, next, chunks, { expectedUpdatedAt: markerAt, validate: () => { signal.throwIfAborted(); grant?.validate(); validateQuota?.() } })
+        await this.publishGeneration(store, next, chunks, { expectedUpdatedAt: markerAt, validate: () => { signal.throwIfAborted(); grant?.validate(); validateQuota?.() } }, rebuilt.processed?.words)
         candidateCommitted = true
         this.deferredDocuments.delete(id)
         if (quota) this.quotaLedgerOf(quota).baseline.delete(id)
@@ -10906,7 +10906,7 @@ export class KnowledgeService extends Service {
               : {}),
             updatedAt: nextPublicationTime(current.updatedAt),
           }
-          await this.publishGeneration(store, next, chunks, { expectedUpdatedAt: current.updatedAt, validate: () => { signal?.throwIfAborted(); input.validate?.(); validateQuota?.() } })
+          await this.publishGeneration(store, next, chunks, { expectedUpdatedAt: current.updatedAt, validate: () => { signal?.throwIfAborted(); input.validate?.(); validateQuota?.() } }, input.processed?.words)
           if (embeddingError === undefined && this.indexingFailures.get(half.id)?.phase === 'embedding') {
             this.indexingFailures.delete(half.id)
           }
@@ -11029,7 +11029,7 @@ export class KnowledgeService extends Service {
   }
 
   private async publishGeneration(store: Store, document: KnowledgeDocument, chunks: KnowledgeChunk[],
-    options?: Parameters<Store['commitDocumentGeneration']>[2]): Promise<void> {
+    options?: Parameters<Store['commitDocumentGeneration']>[2], words?: ProcessedFile['words']): Promise<void> {
     const validate = () => {
       options?.validate?.()
       this.assertSourceSession()
@@ -11045,6 +11045,20 @@ export class KnowledgeService extends Service {
       if (!(error instanceof DocumentGenerationCommitError)) throw error
       this.ctx.logger.warn('knowledge: generation published, journal acknowledgement deferred')
     })
+    // Only attach derived geometry to the revision that was just committed.
+    // A cache write failure cannot roll back an already published document.
+    if (words?.size && store.citationWords) {
+      try {
+        const token = store.citationWords.generation(document.id)?.token
+        if (token && samePublication(document, documentHeaderById(store, document.id))) {
+          for (const [page, boxes] of words) {
+            if (!store.citationWords.save(document.id, token, page, 'eng', boxes)) break
+          }
+        }
+      } catch {
+        this.ctx.logger.warn('knowledge: citation word cache unavailable, deferring recognition')
+      }
+    }
     if (options?.replace) this.clearIndexingHistory(options.replace.id)
     this.citationViewer.evict(document.id)
     // Completed means the publication transaction committed. An aborted

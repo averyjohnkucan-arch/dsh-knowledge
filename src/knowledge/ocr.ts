@@ -7,6 +7,7 @@
 import { deflateSync } from 'node:zlib'
 import { dirname } from 'node:path'
 import { createRequire } from 'node:module'
+import type { OcrPage } from './citation-ocr.js'
 import { cpuOcrPages, ocrSettings } from './ocr-fallback.js'
 import { isOvisAvailable, ovisOcrPdfPages } from './ovis.js'
 import { createPageToken, pageMarker } from './page-markers.js'
@@ -448,18 +449,24 @@ function mergeScanText(recognized: string, native: string): string {
  * Merge recognized text in source order and reject incomplete page coverage. */
 export async function ocrPdfText(
   bytes: Uint8Array, signal?: AbortSignal, native?: readonly { text: string; scan: boolean }[],
-  scannedSubset?: Uint8Array, options: { repair?: boolean; pageCount?: number } = {},
+  scannedSubset?: Uint8Array, options: { repair?: boolean; pageCount?: number; words?: Map<number, OcrPage> } = {},
 ): Promise<string> {
   const indices = native?.flatMap((page, i) => page.scan ? [i] : []) ?? []
   const required = new Set(indices.map((page, i) => (scannedSubset ? i : page) + 1))
   // Without a trusted native page map every page needs OCR evidence.
   const force = !!scannedSubset || !native?.length || indices.length === native.length
   const input = scannedSubset ?? bytes
+  const recognized = new Map<number, OcrPage>()
   let pages = await ovisOcrPdfPages(input, signal, required, force).catch(async error => {
     signal?.throwIfAborted()
     if (!ocrSettings().ocrCpuFallback || !['ocr_unavailable', 'ocr_gpu_busy'].includes(error?.code)) throw error
     const count = scannedSubset ? indices.length : native?.length ?? options.pageCount
-    return cpuOcrPages(input, count, signal)
+    const cpu = await cpuOcrPages(input, count, signal)
+    for (const { page, boxes } of cpu) {
+      const index = scannedSubset ? indices[page - 1] : page - 1
+      if (boxes && index !== undefined) recognized.set(index, boxes)
+    }
+    return cpu
   })
   if (scannedSubset && native) {
     if (pages.length !== indices.length) throw ocrError('ocr_incomplete', 'OCR response does not cover every scanned page')
@@ -485,5 +492,7 @@ export async function ocrPdfText(
     }
     return text.trim() ? `${pageMarker(page, token)}\n${text}` : ''
   })
+  // Publish only after validating coverage and remapping the scan subset.
+  for (const [index, boxes] of recognized) options.words?.set(index, boxes)
   return output.filter(Boolean).join('\n\n')
 }

@@ -75,16 +75,19 @@ export function mimeTypeForFileName(fileName: string, declared?: string): string
   return Object.hasOwn(MIME_BY_EXTENSION, extension) ? MIME_BY_EXTENSION[extension] : type || undefined
 }
 
+type PageWords = Map<number, import('./citation-ocr.js').OcrPage>
+
 /** Return the parsed text of a document buffer, dispatching on extension. */
 export async function parseDocumentBuffer(
   buffer: Uint8Array,
   fileName: string,
   mimeType?: string,
   signal?: AbortSignal,
+  words?: PageWords,
 ): Promise<string> {
   signal?.throwIfAborted()
   const ext = extensionOf(fileName)
-  if (mimeType === 'application/pdf' || ext === 'pdf') return parsePdf(buffer, signal)
+  if (mimeType === 'application/pdf' || ext === 'pdf') return parsePdf(buffer, signal, words)
   if (mimeType === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' || ext === 'docx') {
     return parseDocx(buffer, signal)
   }
@@ -270,11 +273,11 @@ function markNativePages(pages: readonly string[]): string {
 }
 
 /** OCR fallback shared by the empty-text and corrupt-text-layer paths. */
-async function ocrFallback(bytes: Uint8Array, signal?: AbortSignal, fragmented?: PdfParseResult['pages'], pageCount?: number): Promise<string> {
+async function ocrFallback(bytes: Uint8Array, signal?: AbortSignal, fragmented?: PdfParseResult['pages'], pageCount?: number, words?: PageWords): Promise<string> {
   const { isOcrReady, ocrPdfText } = await import('./ocr.js')
   if (!isOcrReady()) return ''
   signal?.throwIfAborted()
-  return ocrPdfText(bytes, signal, fragmented, undefined, { repair: true, pageCount })
+  return ocrPdfText(bytes, signal, fragmented, undefined, { repair: true, pageCount, words })
 }
 
 // Never accept a blank insert, a repeated stamp, or just a selectable
@@ -284,7 +287,7 @@ function canUseNativePages(pages: NonNullable<PdfParseResult['pages']>): boolean
     new Set(text.split(/\r?\n/).map(line => line.trim()).filter(Boolean)).size >= 4))
 }
 
-async function parsePdf(buffer: Uint8Array, signal?: AbortSignal): Promise<string> {
+async function parsePdf(buffer: Uint8Array, signal?: AbortSignal, words?: PageWords): Promise<string> {
   // Preserve page identity across native extraction and OCR recovery.
   let primaryError: Error | null = null
   let text = ''
@@ -312,7 +315,7 @@ async function parsePdf(buffer: Uint8Array, signal?: AbortSignal): Promise<strin
     })
     if (!count) throw new Error(`PDF parsing failed: ${primaryError.message}`)
     if (count > 1) {
-      const recovered = await ocrFallback(buffer, signal, undefined, count)
+      const recovered = await ocrFallback(buffer, signal, undefined, count, words)
       if (!recovered) throw ocrError('ocr_incomplete', 'Cannot verify all PDF pages')
       return recovered
     }
@@ -322,7 +325,7 @@ async function parsePdf(buffer: Uint8Array, signal?: AbortSignal): Promise<strin
     signal?.throwIfAborted()
     if (isOcrReady()) {
       try {
-        return await ocrPdfText(buffer, signal, pages, scannedSubset)
+        return await ocrPdfText(buffer, signal, pages, scannedSubset, { words })
       } catch (error) {
         signal?.throwIfAborted()
         if (!['ocr_unavailable', 'ocr_gpu_busy'].includes((error as { code?: string }).code ?? '')) throw error
@@ -347,7 +350,7 @@ async function parsePdf(buffer: Uint8Array, signal?: AbortSignal): Promise<strin
     }
     let recognized = ''
     try {
-      recognized = await ocrFallback(buffer, signal, pages)
+      recognized = await ocrFallback(buffer, signal, pages, undefined, words)
     } catch (error) {
       signal?.throwIfAborted()
       if (['ocr_incomplete', 'ocr_gpu_busy', 'ocr_busy'].includes((error as { code?: string })?.code ?? '')) throw error
@@ -384,7 +387,7 @@ async function parsePdf(buffer: Uint8Array, signal?: AbortSignal): Promise<strin
     ocrReady = isOcrReady()
     signal?.throwIfAborted()
     if (ocrReady) {
-      const recognized = await ocrPdfText(buffer, signal)
+      const recognized = await ocrPdfText(buffer, signal, undefined, undefined, { words })
       if (recognized.trim().length > 0) return recognized
     }
   } catch (error) {
