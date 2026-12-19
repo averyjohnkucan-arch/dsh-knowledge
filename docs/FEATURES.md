@@ -1152,15 +1152,15 @@ pause the service explicitly switches to lexical search.
 
 The SQLite lexical lane recognizes letters, numbers and underscores.
 Queries without any such tokens (for example, `!!!`) return no matches.
-When tokens exist but none can use the trigram index, every token must
-match the text or context by substring. This LIKE scan prefers shorter text
-with score `1024 / (1024 + max(1, length))`.
+When neither the trigram nor the word index can rank a query, each
+retained token must match the text or context by substring. This LIKE
+scan prefers shorter text with score `1024 / (1024 + max(1, length))`.
 
-Otherwise FTS5 MATCH uses up to 64 distinct terms. In a mixed query,
-short tokens add required substring filters on the text, except for
-common lowercase English words such as `be` and `in`. Uppercase codes like
-`IN` keep their filters. If the combination returns no matches, SQLite
-retries without the short-token filters.
+Otherwise FTS5 MATCH uses up to 64 distinct terms. Terse searches can
+require short tokens as substring filters. Common lowercase English words
+such as `be` and `in` are ignored. Uppercase codes like `IN` keep their
+filters. If the combination returns no matches, SQLite retries without the
+short-token filters.
 
 For word-based queries the SQLite store also retrieves candidates from a
 Unicode word index. The first open builds it from stored search text in a
@@ -1174,10 +1174,15 @@ of passages get extra weight if they are within five times the rarest
 matched frequency or occur in at most one passage per thousand. Words
 with zero hits cannot set that threshold.
 
-At 50,000 passages, a word-only search can focus on those distinctive
+At 50,000 passages, a focused lexical search can narrow to those distinctive
 terms if they already supply at least ten eligible passages (or the
-requested limit when smaller). Otherwise it retains the broader search.
-Numeric and mixed-script queries keep their trigram candidates. Scores
+requested limit when smaller). Auto mode enables this by default. Deep
+Research disables it. Both auto and hybrid search query the vector index
+across the entire authorized scope whenever a query embedding is available.
+Numeric and mixed-script queries keep their trigram candidates. Short
+acronyms and numbers in multi-part questions can contribute to ranking
+without being mandatory in every passage. Comparison searches can collect
+evidence for each version or model code separately. Scores
 also consider other query words in the same sentence within 140 characters
 of a distinctive word. A matching heading helps distinguish the subject
 of a document from a passing reference. Timing questions favor dates tied

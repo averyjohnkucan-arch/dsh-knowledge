@@ -1,5 +1,5 @@
 import { containsStrictIdentifier, extractStrictIdentifiers } from './identifier.js'
-import { compileLexicalQuery } from './lexical-query.js'
+import { compileLexicalQuery, isShortCode } from './lexical-query.js'
 
 interface Candidate {
   id: string
@@ -9,7 +9,27 @@ interface Candidate {
 }
 
 export function comparisonSubjects(query: string) {
-  if (!/分别|各自|对比|比较|不同之处|区别|差异|各是多少/u.test(query)) return []
+  const hanComparison = /分别|各自|对比|比较|不同之处|区别|差异|各是多少/u.test(query)
+  // Condensed queries from the research planner often omit "versus".
+  // Separate short model codes still identify independent subjects.
+  const short = /\d/.test(query) ? compileLexicalQuery(query).short.filter(isShortCode) : []
+  if (short.length > 1) {
+    // A version belongs to its own product. Without its name, an unrelated
+    // product at the same version could occupy the reserved comparison slot.
+    const products = new Map<string, string>()
+    for (const [, name, version] of query.matchAll(/\b([a-z]{3,})\s+(v\d)\b/gi)) {
+      if (!/^(?:compare|versus|between|and|or|the|version|with)$/i.test(name)) products.set(version, name)
+    }
+    return short.slice(0, 3).map(value => {
+      const name = products.get(value)
+      return {
+        text: name ? name + ' ' + value : value,
+        matches: (body: string) => containsStrictIdentifier(body, { value, kind: 'compound' })
+          && (!name || containsStrictIdentifier(body, { value: name, kind: 'compound' })),
+      }
+    })
+  }
+  if (!hanComparison) return []
   const codes = extractStrictIdentifiers(query)
   if (codes.length >= 2) return codes.slice(0, 3).map(code => ({
     text: code.value,

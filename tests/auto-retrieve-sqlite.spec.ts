@@ -125,7 +125,7 @@ afterEach(() => {
 })
 
 describe('auto retrieval through the real SQLite lane', () => {
-  it('scores a local shortlist for chat, with a full semantic lane for research and vocabulary gaps', async () => {
+  it('keeps the full semantic lane for focused chat, research and vocabulary gaps', async () => {
     const { service, close } = await mountService()
     try {
       const base = await service.createBase({ name: 'Records', config: {
@@ -141,7 +141,8 @@ describe('auto retrieval through the real SQLite lane', () => {
       try { db.exec('UPDATE passage_count_base SET n=500000') } finally { db.close() }
       const req = { baseId: base.id, query: 'Cypress permit', topK: 5 }
       const normal = await service.search({ ...req, mode: 'auto' })
-      expect(normal.hits.map(hit => hit.docId)).toEqual([target.id])
+      expect(normal.hits.map(hit => hit.docId)).toEqual([target.id, other.id])
+      expect(normal.retrieval?.vector).toMatchObject({ succeeded: true, returnedCount: 2 })
       expect(normal.hits[0]?.vectorScore).toBeCloseTo(1)
       const semantic = await service.search({ ...req, query: 'synonymous concept', mode: 'auto' })
       expect(semantic.hits.map(hit => hit.docId)).toContain(other.id)

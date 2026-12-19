@@ -2,14 +2,13 @@ import { embeddingKey, EmbeddingChangedError, hasValidEmbeddingNorm, runtimeSett
 import { documentHeaderById, documentHeaders, documentHeadersByIds, type DocumentHeader } from './document-header.js'
 import { clampInt } from './bounds.js'
 import { preferNeighbors } from './folder-rank.js'
-import type { LaneHit, LaneResult, RetrievalDocumentFilter } from './chunkdb.js'
+import type { LaneResult, RetrievalDocumentFilter } from './chunkdb.js'
 import { comparisonSubjects, coverComparison } from './comparison.js'
 import { refinePassages } from './han-relevance.js'
 import { containsStrictIdentifier, rankingIdentifiers } from './identifier.js'
 import { compileLexicalQuery, isShortCode, MAX_MATCH_TERMS } from './lexical-query.js'
 import { DEFAULT_LOCAL_MODEL, embedTexts, isLocalModelDownloaded } from './embed.js'
 import { assertSearchScope } from './search-scope.js'
-import { cosineFloat32, magnitude } from './vector-cache.js'
 import { throwIfAborted } from './net.js'
 import { maximalMarginalRelevance, mmrTarget, normalizeBm25, queryReferenceMatcher, rankWithLanes, reciprocalRankFusion, RRF_K, searchTextOf, type RankedHit } from './retrieval.js'
 import { attachContextWindows, publishedHits, searchHitOf } from './search-context.js'
@@ -83,22 +82,23 @@ async function lexicalCandidates(
   const result = await lookup(sampled ? match.join(' ') : query, limit)
   if (!result.total) return result
   const codes = short.filter(isShortCode)
-  const accepts = (hit: LaneHit) => codes.every(value =>
-    containsStrictIdentifier(searchTextOf(hit), { value, kind: 'compound' }))
-  const pool = new Map(result.hits.filter(accepts).map(hit => [hit.id, hit]))
+  const subjects = comparisonSubjects(query)
+  const accepts = (body: string) => subjects.length && codes.length > 1
+    ? subjects.some(subject => subject.matches(body))
+    : codes.every(value => containsStrictIdentifier(body, { value, kind: 'compound' }))
+  const pool = new Map(result.hits.filter(hit => accepts(searchTextOf(hit))).map(hit => [hit.id, hit]))
   async function supplement(term: string, matches: (body: string) => boolean) {
     if ([...pool.values()].some(hit => matches(searchTextOf(hit)))) return
     const extra = await lookup(term, Math.min(32, limit))
     for (const hit of extra.hits) {
-      if (accepts(hit) && matches(searchTextOf(hit))) pool.set(hit.id, hit)
+      if (matches(searchTextOf(hit))) pool.set(hit.id, hit)
     }
   }
   // Two-character LIKE searches scan the scoped rows. Restrict additional
   // scans to small scopes, and require two distinct pairs as evidence.
-  const subjects = comparisonSubjects(query)
   if (result.total <= 512) {
-    if (codes.length && !pool.size && codes.join(' ') !== query) {
-      await supplement(codes.join(' '), () => true)
+    if (!subjects.length && codes.length && !pool.size && codes.join(' ') !== query) {
+      await supplement(codes.join(' '), accepts)
     } else if (!subjects.length && hanOnly && pairs.length > 1) {
       const first = pairs[0], last = pairs.at(-1)!
       await supplement(first + ' ' + last, body => body.includes(first) && body.includes(last))
@@ -246,8 +246,7 @@ export class KnowledgeSearch {
       const vector = vectors.get(id) ?? this.embedQuery(encoder, key, variant, execution.signal)
       vectors.set(id, vector)
       return vector
-    }, (execution.focus !== undefined || mode === 'auto')
-      ? { ...documentFilter, focus: true, globalVector: execution.focus === false, onVectorScan: execution.onVectorScan && trackScan() } : documentFilter,
+    }, { ...documentFilter, focus: execution.focus ?? (mode === 'auto'), onVectorScan: execution.onVectorScan && trackScan() },
     execution.signal, execution.deadlineAt, accepts, observed, execution.omitted)))
     if (single) return report(await tasks[0]!())
     const results: SearchResult[] = []
@@ -309,8 +308,8 @@ export class KnowledgeSearch {
           : store.listBases().map(base => base.id)
       const poolSize = Math.min(Math.max(topK * 4, 20), LANE_CANDIDATE_CAP)
 
-      // Start lexical retrieval and query embedding together. A specific
-      // query may be resolved against the returned passage vectors directly.
+      // Focus may prune lexical results, never the authorized vector scope.
+      // Start lexical retrieval and query embedding together.
       const wantLexical = requestedMode !== 'vector'
       const lexicalSoon = wantLexical
         ? lexicalCandidates(query, poolSize, (term, count) =>
@@ -340,23 +339,9 @@ export class KnowledgeSearch {
       if (useVector) {
         vectorAttempted = true
         try {
-          const early = documentFilter?.focus && !documentFilter.globalVector && lexicalSoon ? await lexicalSoon : undefined
           throwIfAborted(signal)
           throwIfDeadline(deadlineAt)
-          const shortlist = early && 'hits' in early && early.hits.focused ? early.hits : undefined
-          if (shortlist) {
-            const needle = Float32Array.from(queryVector!)
-            const norm = magnitude(needle)
-            const hits = shortlist.hits.flatMap(hit => {
-              if (hit.embeddingModel !== key || hit.embedding?.length !== needle.length) return []
-              const score = cosineFloat32(needle, Float32Array.from(hit.embedding), norm)
-              return [{ ...hit, score }]
-            }).sort((a, b) => b.score - a.score)
-            vec = hits.length ? { total: hits.length, hits }
-              : await lane.vector(queryVector!, scope, poolSize, { ...documentFilter, encoder: key }, deadlineAt, signal)
-          } else {
-            vec = await lane.vector(queryVector!, scope, poolSize, { ...documentFilter, encoder: key }, deadlineAt, signal)
-          }
+          vec = await lane.vector(queryVector!, scope, poolSize, { ...documentFilter, encoder: key }, deadlineAt, signal)
           vectorSucceeded = true
           vectorReturned = vec.hits.length
           total = Math.max(total, vec.total)

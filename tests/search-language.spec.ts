@@ -1,5 +1,7 @@
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { ChunkDatabase } from '../src/knowledge/chunkdb.js'
+import { embeddingKey } from '../src/knowledge/embedding-runtime.js'
+import { compileLexicalQuery } from '../src/knowledge/lexical-query.js'
 import { Config, resolveConfig } from '../src/knowledge/config.js'
 import { containsStrictIdentifier, extractStrictIdentifiers, rankingIdentifiers } from '../src/knowledge/identifier.js'
 import { rank, tokenize } from '../src/knowledge/retrieval.js'
@@ -177,3 +179,80 @@ it('keeps uppercase acronyms and complete supplementary Han characters in memory
   expect(rank('IT support', rows, options).map(hit => hit.id)).toContain('it')
   expect(rank('it support', rows, options).map(hit => hit.id)).toEqual(['other'])
 })
+
+it.each([false, true])('keeps compound identifiers intact in full prose (SQLite %s)', async sqlite => {
+  const query = 'Which shipment contains XQ-7B and where is SN-9941-K8 stored?'
+  expect(compileLexicalQuery(query).short).toEqual([])
+  const { search } = await fixture([
+    row('shipment', 'The item XQ-7B arrived Tuesday.'),
+    row('warehouse', 'SN-9941-K8 is in the vault.'),
+  ], sqlite)
+  const { hits } = await search().search({ query })
+  expect(hits.map(hit => hit.docId).sort()).toEqual(['shipment', 'warehouse'])
+})
+
+it.each([false, true])('covers each short code even after a crowded initial pool (SQLite %s)', async sqlite => {
+  for (const [first, second] of [['Atlas v2', 'Hermes v3'], ['M1', 'M2']]) {
+    const { search } = await fixture([
+      ...Array.from({ length: 80 }, (_, i) => row(String(i), first + ' capacity')),
+      row('new', 'Notes '.repeat(300) + second + ' capacity 16.'),
+      row('other', second + ' capacity 12.', 'other'),
+      row('omitted', second + ' capacity 7.'),
+    ], sqlite)
+    for (const query of [first + ' vs ' + second, first + ' ' + second + ' capacity']) {
+      const request = { query, topK: 2, baseId: 'library' }
+      const { hits } = await search().search(request, { omitted: new Set(['omitted']) })
+      expect(hits.map(hit => hit.docId)).toContain('new')
+      expect(hits.some(hit => hit.text.includes(first))).toBe(true)
+      expect(hits.some(hit => hit.docId === 'omitted' || hit.docId === 'other')).toBe(false)
+    }
+  }
+})
+
+it.each(['QA', '26'])('ranks %s without excluding a sibling document', async term => {
+  const { search } = await fixture([
+    row('approval', term + ' approval was signed.'),
+    row('inspection', 'Inspection completed yesterday.'),
+  ], true)
+  const { hits } = await search().search({ query: 'When were requirements for ' + term + ' approval and inspection completed?' })
+  expect(hits.map(hit => hit.docId).sort()).toEqual(['approval', 'inspection'])
+})
+
+it('searches the full semantic scope across the 50,000-passage boundary', async () => {
+  const encoder = resolveConfig(Config({} as Config), { embeddingProvider: 'openai',
+    embeddingBaseUrl: 'https://fixture.invalid', embeddingModel: 'test', rerankModel: '', siblingChunks: 0 })
+  const embeddingModel = embeddingKey(encoder)
+  const chunks = [
+    { ...row('target', 'Magnolia permit'), embeddingModel, embedding: [0, 1] },
+    { ...row('semantic', 'The authorization has passed.'), embeddingModel, embedding: [1, 0] },
+    ...Array.from({ length: 10 }, (_, i) => row(String(i), 'Magnolia timber')),
+    row('partial', 'Magnolias'),
+  ]
+  const { store, search } = await fixture(chunks, true)
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ data: [{ embedding: [1, 0] }] })))
+  onTestFinished(() => { vi.unstubAllGlobals() })
+  const db = store.retrievalLane as ChunkDatabase
+  const scan = vi.spyOn(db, 'vector')
+  const engine = search(() => encoder)
+  const query = 'Magnolia permit'
+  let n = chunks.length
+  for (const total of [49_915, 50_025]) {
+    while (n < total) {
+      const rows = Array.from({ length: Math.min(1000, total - n) }, () =>
+        ({ id: 'filler' + n, docId: 'noise', baseId: 'library', index: n++, text: 'Elsewhere' }))
+      db.putChunkBatch(rows)
+    }
+    for (const mode of ['auto', 'hybrid'] as const) {
+      for (const focus of [undefined, true, false]) {
+        scan.mockClear()
+        const result = await engine.search({ query, mode, baseId: 'library', topK: 20 }, { focus })
+        expect(scan).toHaveBeenCalledOnce()
+        expect(result.total).toBe(total)
+        expect(result.retrieval).toMatchObject({ effectiveMode: 'hybrid', vector: { succeeded: true, returnedCount: 2 } })
+        expect(result.hits.find(hit => hit.docId === 'semantic')?.vectorScore).toBeCloseTo(1)
+        const focused = total >= 50_000 && (focus ?? (mode === 'auto'))
+        expect(result.retrieval?.lexical.returnedCount).toBe(focused ? 1 : 12)
+      }
+    }
+  }
+}, 30_000)

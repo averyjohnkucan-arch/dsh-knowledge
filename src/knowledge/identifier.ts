@@ -60,8 +60,7 @@ export function identifierFragments(ids: readonly StrictIdentifier[]): Set<strin
  * a full prose sentence (a scientific finding, for example) may have many
  * written forms. Keep the original word or trigram weighting in that case.
  * Backticks and setting names convey an explicit literal even in prose. */
-export function rankingIdentifiers(query: string): StrictIdentifier[] {
-  const ids = extractStrictIdentifiers(query)
+export function rankingIdentifiers(query: string, ids = extractStrictIdentifiers(query)): StrictIdentifier[] {
   if (!ids.length || /\p{Script=Han}/u.test(query)) return ids
   const words = query.match(/[a-z0-9._:/-]+/gi) ?? []
   if (words.length <= 4) return ids

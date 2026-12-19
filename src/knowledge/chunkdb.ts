@@ -25,6 +25,8 @@ import { LexicalReader } from './lexical-reader.js'
 import { BestScores, cosineFloat32, hamming, magnitude, signBits, VectorCache } from './vector-cache.js'
 import type { DocumentHeader } from './document-header.js'
 import { validSourceSpan } from './source-spans.js'
+import { extractStrictIdentifiers, identifierFragments } from './identifier.js'
+import { isShortCode } from './lexical-query.js'
 import { normalizeBm25, searchTextOf } from './retrieval.js'
 import { asksForTime, datedEventMatcher, namedSubjectMatcher, nearbyEvidence, QUESTION_WORDS, stripQuestionSuffixes } from './keyword-evidence.js'
 
@@ -158,22 +160,36 @@ function lexicalTerms(query: string) {
   // In a question, "I" is usually a pronoun. Preserve short identifiers
   // in titles such as "Appendix I", and leave all-short searches alone.
   const firstPerson = /\b(?:am|can|could|did|do|have|how|may|might|must|should|shall|was|will|would|if|when|where|why|that)\s+i\b|^\s*i\s+\p{L}/iu.test(cleaned)
-  const short = [...new Set(words.filter(word => [...word].length < 3 &&
+  // Preserve punctuated IDs as whole trigram phrases even in a sentence.
+  // Mandatory LIKE filters on their fragments would reject sibling passages.
+  const identifiers = extractStrictIdentifiers(cleaned)
+  const fragments = identifierFragments(identifiers)
+  const compounds = identifiers.filter(id => id.kind === 'compound' && /[.:/-]/.test(id.value)).map(id => id.value)
+  const short = [...new Set(words.filter(word => [...word].length < 3 && !fragments.has(word.toLowerCase()) &&
     !(firstPerson && /^[iI]$/.test(word)) && !isShortFunctionWord(word)))]
   const long = words.filter(word => [...word].length >= 3)
-  const distinct = [...new Set([...queryTerms(cleaned, long, short), ...trigrams])]
+  const distinct = [...new Set([...compounds, ...queryTerms(cleaned, long, short), ...trigrams])]
   if (distinct.length > MAX_MATCH_TERMS) {
     console.warn(`[dsh-knowledge] BM25 query exceeds the MATCH term cap; shedding the tail (${distinct.length} terms)`)
   }
-  // A short name in one title must not eliminate every other title in
-  // a comparison. Score it as a word. Keep codes, digits, mixed scripts
-  // and single-subject lookups as mandatory substring constraints.
+  // In a multi-part question short terms can describe just one source.
+  // Score these as complete words instead of requiring them on every row.
+  // Retain terse filters, mixed scripts and explicit qualifiers ("in DC").
   const comparison = /\b(?:compare|versus|between|vs)\b/i.test(cleaned) ||
     (cleaned.includes('?') && /(?:\band\b|,\s+(?:The\s+)?[A-Z])/u.test(cleaned))
   const names = new Set(words.filter(word => /^[A-Z][a-z]+$/.test(word) && !QUESTION_WORDS.has(word.toLowerCase())))
-  const rankedNames = comparison && names.size >= 3 && distinct.length
-    ? short.filter(word => names.has(word)) : []
-  return { matchTerms: distinct.slice(0, MAX_MATCH_TERMS), shortTerms: short.filter(word => !rankedNames.includes(word)), rankedNames }
+  const multiTerm = !UNSEGMENTED_SCRIPT.test(cleaned) && (comparison || wordTerms(distinct).length > 1)
+  const multiCode = short.filter(isShortCode).length > 1
+  const location = cleaned.match(/\bin\s+([A-Z]{2})[?.!\s]*$/i)?.[1]
+  const rankedShort = short.filter(word => {
+    if (isShortCode(word)) return multiCode
+    if (comparison && names.size >= 3 && names.has(word)) return true
+    if (!multiTerm) return false
+    if (/^\d{1,2}$/.test(word)) return true
+    return /^[A-Z]{2}$/.test(word) && !SHORT_FUNCTION_WORDS.has(word.toLowerCase()) && word !== location
+  })
+  const mandatory = short.filter(word => !rankedShort.includes(word) && !(multiCode && /^vs$/i.test(word)))
+  return { matchTerms: distinct.slice(0, MAX_MATCH_TERMS), shortTerms: mandatory, rankedShort }
 }
 
 // In a ranked query, English function words must not become mandatory
@@ -202,7 +218,7 @@ function queryTerms(query: string, words: string[], short: string[]): string[] {
 
 function wordTerms(terms: string[]): string[] {
   return [...new Set(terms.map(t => t.toLowerCase()))]
-    .filter(t => !QUESTION_WORDS.has(t) && !UNSEGMENTED_SCRIPT.test(t) && /\p{L}/u.test(t))
+    .filter(t => !QUESTION_WORDS.has(t) && !UNSEGMENTED_SCRIPT.test(t) && !/[.:/-]/.test(t) && /\p{L}/u.test(t))
 }
 
 /**
@@ -283,13 +299,14 @@ export interface LaneResult {
   /** Size of the scanned candidate pool (the pre-limit corpus). */
   total: number
   hits: LaneHit[]
-  /** The reader found enough local evidence to rescore this shortlist. */
+  /** The lexical lane narrowed its results to locally corroborated matches. */
   focused?: boolean
 }
 
 /** Document selection shared by lexical and vector candidate retrieval. */
 export interface RetrievalDocumentFilter {
   readonly focus?: boolean
+  /** @deprecated Vector retrieval always searches the entire authorized scope. */
   readonly globalVector?: boolean
   readonly onVectorScan?: (scanned: number) => void
   readonly timing?: boolean
@@ -2088,8 +2105,8 @@ export class ChunkDatabase implements RetrievalLane {
       count.params = [...countParams, JSON.stringify(filter.excludeChunkIds), ...countParams]
     }
 
-    const { shortTerms, matchTerms, rankedNames } = lexicalTerms(query)
-    if (!matchTerms.length) {
+    const { shortTerms, matchTerms, rankedShort } = lexicalTerms(query)
+    if (!matchTerms.length && !rankedShort.length) {
       // Cherry's bm25LikeSearch: nothing trigram-indexable (e.g. a bare
       // two-character CJK term) — a pure LIKE scan with one AND-ed filter per
       // token (a single whole-query pattern would demand a verbatim contiguous
@@ -2119,8 +2136,8 @@ export class ChunkDatabase implements RetrievalLane {
         })),
       }
     }
-    const matchQuery = matchTerms.map(term => `"${term.replaceAll('"', '""')}"`).join(' OR ')
-    const terms = wordTerms([...matchTerms, ...rankedNames])
+    const matchQuery = matchTerms.map(term => `"${term.replaceAll('"', '""')}"`).join(' OR ') || '""'
+    const terms = [...new Set([...wordTerms(matchTerms), ...rankedShort.map(word => word.toLowerCase())])].slice(0, MAX_MATCH_TERMS)
     // A short acronym in a question can match inside an unrelated word
     // (DC in "broadcast"). Such a hit would suppress the relaxed search.
     // Retain substring semantics for terse filters, codes and mixed scripts.
@@ -2155,7 +2172,7 @@ export class ChunkDatabase implements RetrievalLane {
       // Avoid scanning millions of substring matches for conversational
       // filler if the scoped, distinctive words already supply a shortlist.
       // Keep mixed-script and number searches on both indexes.
-      const focus = !shortTerms.length && matchTerms.every(t => /^\p{L}+$/u.test(t) && !UNSEGMENTED_SCRIPT.test(t))
+      const focus = !!filter?.focus && !shortTerms.length && !rankedShort.length && matchTerms.every(t => /^\p{L}+$/u.test(t) && !UNSEGMENTED_SCRIPT.test(t))
       const filtered = [...params, ...suffix.slice(0, -1)]
       const sql = `WITH
         size AS (SELECT sum(n) AS n FROM passage_count_base),
@@ -2232,7 +2249,7 @@ export class ChunkDatabase implements RetrievalLane {
     // .98 versus .97 can hide a twofold difference in underlying evidence.
     // Keep weaker linked facts, but do not fill vacant slots with incidental
     // name matches. Preserve explicitly constrained codes and mixed scripts.
-    const useFocus = filter?.focus && total >= 50_000 && !shortTerms.length &&
+    const useFocus = filter?.focus && total >= 50_000 && !shortTerms.length && !rankedShort.length &&
       matchTerms.every(t => /^\p{L}+$/u.test(t) && !UNSEGMENTED_SCRIPT.test(t))
     const strongest = useFocus ? Math.max(0, ...clues.values()) : 0
     const candidates = strongest > 0 ? rows.filter(row => {

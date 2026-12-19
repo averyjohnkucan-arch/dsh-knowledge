@@ -1,4 +1,4 @@
-import { identifierFragments, rankingIdentifiers } from './identifier.js'
+import { extractStrictIdentifiers, identifierFragments, rankingIdentifiers } from './identifier.js'
 
 /** Bound SQL complexity independently of the agent's context character budget.
  * Uniform sampling retains both ends, including identifiers at the very end. */
@@ -41,7 +41,8 @@ export function compileLexicalQuery(query: string) {
   const words = new Set<string>()
   // Preserve punctuation across FTS trigram boundaries, e.g. a prefix and
   // digits that occur separately in thousands of other product rows.
-  const identifiers = rankingIdentifiers(query)
+  const allIdentifiers = extractStrictIdentifiers(query)
+  const identifiers = rankingIdentifiers(query, allIdentifiers)
   for (const { value } of identifiers) words.add(value)
   const grams = new Set<string>()
   const short = new Set<string>()
@@ -81,9 +82,8 @@ export function compileLexicalQuery(query: string) {
   const match = [...latin, ...sampleTerms([...grams], MAX_MATCH_TERMS - latin.length)]
   // The v1 and v2 fragments of two API paths must not become mandatory
   // simultaneous LIKE conditions. Retain standalone priorities such as P2.
-  const fragments = identifierFragments(identifiers)
-  const literals = identifiers.length
-    ? [...short].filter(term => isShortCode(term) && !fragments.has(term.toLowerCase()))
-    : [...short]
+  const fragments = identifierFragments(allIdentifiers)
+  const literals = [...short].filter(term => !fragments.has(term.toLowerCase())
+    && (!identifiers.length || isShortCode(term)))
   return { match, short: sampleTerms(literals, MAX_MATCH_TERMS), pairs: sampleTerms([...pairs], 16) }
 }
