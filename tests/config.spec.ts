@@ -28,6 +28,8 @@ const base: Config = {
   siblingChunks: 1,
   localModelCacheDir: '',
   ocrInstallDir: '',
+  ocrCpuFallback: false,
+  ocrMinFreeGpuMiB: 4096,
   hfEndpoint: '',
   mineruPythonIndexUrl: 'https://pypi.org/simple',
   chunkStorePath: '',

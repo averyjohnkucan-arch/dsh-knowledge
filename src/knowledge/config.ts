@@ -63,6 +63,8 @@ export interface Config {
    * never written or removed.
    */
   ocrInstallDir?: string
+  ocrCpuFallback?: boolean
+  ocrMinFreeGpuMiB?: number
   /** Deployment-only. Install managed OCR when a new empty storage domain first opens. */
   autoInstallOcr?: boolean
   /** Hugging Face endpoint override (mirror); empty = official hub / `HF_ENDPOINT` env. */
@@ -221,6 +223,8 @@ export const Config: Schema<Config> = Schema.object({
   siblingChunks: Schema.number().default(1),
   localModelCacheDir: Schema.string().default(''),
   ocrInstallDir: Schema.string().default(''),
+  ocrCpuFallback: Schema.boolean().default(false),
+  ocrMinFreeGpuMiB: Schema.number().default(4096),
   autoInstallOcr: Schema.boolean().default(false),
   hfEndpoint: Schema.string().default(''),
   mineruPythonIndexUrl: Schema.string().default('https://pypi.org/simple'),
@@ -351,6 +355,8 @@ export function resolveConfig(config: Config, overrides: ConfigOverrides): Knowl
     autoRetrieveWeight: limitSetting('autoRetrieveWeight', overrides.autoRetrieveWeight ?? config.autoRetrieveWeight, 3),
     localWorkerIdleTimeoutMs: clampInt(overrides.localWorkerIdleTimeoutMs ?? config.localWorkerIdleTimeoutMs, 0, 24 * 3600 * 1000, 60000),
     localModelCacheDir: overrides.localModelCacheDir ?? config.localModelCacheDir,
+    ocrCpuFallback: overrides.ocrCpuFallback ?? config.ocrCpuFallback ?? false,
+    ocrMinFreeGpuMiB: clampInt(overrides.ocrMinFreeGpuMiB ?? config.ocrMinFreeGpuMiB, 0, 1048576, 4096),
     ocrInstallDir: overrides.ocrInstallDir ?? config.ocrInstallDir ?? '',
     sharepointTenantId: overrides.sharepointTenantId ?? config.sharepointTenantId ?? '',
     sharepointClientId: overrides.sharepointClientId ?? config.sharepointClientId ?? '',

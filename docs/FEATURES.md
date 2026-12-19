@@ -740,6 +740,10 @@ an explicit reparse and may incur another charge.
 Ingestion uses OvisOCR3. View-time bounding boxes can use Tesseract.
 The old download and removal endpoints return `409 ocr_managed`.
 
+In OCR settings, enable **Use CPU OCR** to run the local `pdftoppm` and `tesseract` commands when OvisOCR3 is absent or cannot obtain the configured GPU reserve. Install Poppler, Tesseract and English language data on the indexing host first. This fallback is off by default. It processes one page at a time with up to two documents in flight. The minimum free GPU memory defaults to 4096 MiB. `DSH_KNOWLEDGE_OCR_MIN_FREE_GPU_MIB` overrides the saved setting, followed in priority by the older `DSH_KNOWLEDGE_OCR_MIN_FREE_MIB`. A value of zero disables the cold-start memory check.
+
+Searchable facsimiles with substantial native text and ordinary form boxes can stay on the native path. If OCR is unavailable, the parser can retain substantial text on every flagged page with a diagnostic warning. A missing scan or a lone footer still prevents publication.
+
 The PDF worker inspects page text and painted content with MuPDF. The legacy PDF.js reader is a fallback for damaged files. The worker considers the union of visible image footprints, sparse native lines and significant vector drawings. Small logos and blank separators can remain native. An affected page triggers OCR
 before any whole-document text or glyph reconstruction can be accepted.
 

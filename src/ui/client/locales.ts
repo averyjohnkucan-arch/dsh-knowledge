@@ -196,6 +196,8 @@ export type KnowledgeKey =
   | 'ocrStateDetected'
   | 'ocrStateError'
   | 'ocrLegacyDetectedHint'
+  | 'ocrCpuFallback'
+  | 'ocrReserve'
   | 'ocrInstallDir'
   | 'ocrInstallUnsupported'
   | 'ocrInstallDirHint'
@@ -934,6 +936,8 @@ export const zh: Record<KnowledgeKey, string> = {
   ocrStateDetected: '已检测到',
   ocrStateError: '安装失败',
   ocrLegacyDetectedHint: '已检测到既有安装（legacy）。托管安装不会覆盖或移除它，因此这里不提供安装按钮。',
+  ocrCpuFallback: 'GPU 不可用时使用 CPU OCR（需要 pdftoppm 和 tesseract）',
+  ocrReserve: '最低可用显存 (MiB)',
   ocrInstallDir: '安装目录',
   ocrInstallUnsupported: '托管安装需要 Linux x86-64。',
   ocrInstallDirHint: '留空使用 <DSH_HOME>/storages/knowledge-ocr3/ocr3。安装会下载约 1.7GB 的固定版本模型并创建独立 Python 环境；不会改动 legacy 安装。',
@@ -1684,6 +1688,8 @@ export const en: Record<KnowledgeKey, string> = {
   ocrStateDetected: 'Detected',
   ocrStateError: 'Install failed',
   ocrLegacyDetectedHint: 'An existing legacy install is detected. The managed installer never overwrites or removes it, so no install button is shown.',
+  ocrCpuFallback: 'Use CPU OCR when the GPU is unavailable (requires pdftoppm and tesseract)',
+  ocrReserve: 'Minimum free GPU memory (MiB)',
   ocrInstallDir: 'Install directory',
   ocrInstallUnsupported: 'Managed installation requires Linux x86-64.',
   ocrInstallDirHint: 'Leave empty for <DSH_HOME>/storages/knowledge-ocr3/ocr3. Installation downloads about 1.7 GB of pinned model data and creates a private Python environment; the legacy install is never touched.',

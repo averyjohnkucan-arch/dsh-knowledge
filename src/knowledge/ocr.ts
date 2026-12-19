@@ -1,14 +1,13 @@
 /**
  * Managed OvisOCR3 handles PDF recognition in a separate worker at 200 dpi.
- * The legacy raster helpers below are independent utilities.
+ * An optional CPU path recognizes scans when GPU admission is unavailable.
  * @module dsh-knowledge/knowledge/ocr
  */
 
 import { deflateSync } from 'node:zlib'
-import { readdir } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { dirname } from 'node:path'
 import { createRequire } from 'node:module'
-import { localModelCacheDir } from './embed.js'
+import { cpuOcrPages, ocrSettings } from './ocr-fallback.js'
 import { isOvisAvailable, ovisOcrPdfPages } from './ovis.js'
 import { createPageToken, pageMarker } from './page-markers.js'
 import { lineBreaks } from './line-breaks.mjs'
@@ -32,52 +31,17 @@ export interface OcrModelStatus {
   message: string
 }
 
-export const DEFAULT_OCR_MIRROR = 'https://hf-mirror.com'
-
-/** Join a configured HF endpoint with an OCR model's repo path (Cherry model mirror posture). */
-export function buildOcrUrl(mirror: string | undefined, repoPath: string): string {
-  const base = (mirror === undefined || mirror.trim() === '' ? DEFAULT_OCR_MIRROR : mirror).trim().replace(/\/+$/, '')
-  return `${base}${repoPath}`
-}
-
-function ocrCacheDir(): string {
-  return join(localModelCacheDir(), 'ocr')
-}
-
-/** Parse a PaddleOCR inference.yml `character_dict` block (list of `- 'x'` / `- x` lines). */
-export function parseCharacterDict(yml: string): string[] {
-  const lines = yml.split('\n')
-  const idx = lines.findIndex(line => line.trim() === 'character_dict:')
-  if (idx < 0) return []
-  const chars: string[] = []
-  for (let i = idx + 1; i < lines.length; i += 1) {
-    // Note: no trim() on the value — the CJK full-width space (U+3000) is a
-    // legitimate dictionary entry and trim() would strip it.
-    const stripped = lines[i].replace(/^\s+/, '')
-    if (!stripped.startsWith('- ')) break
-    let value = stripped.slice(2)
-    // YAML strings may be wrapped in single OR double quotes (`- '中'`,
-    // `- "'"` for a literal quote character, or `- "\""`). Strip whichever
-    // wrapper actually wraps the value.
-    if (value.length >= 2) {
-      if (value.startsWith("'") && value.endsWith("'")) value = value.slice(1, -1)
-      else if (value.startsWith('"') && value.endsWith('"')) value = value.slice(1, -1)
-    }
-    chars.push(value)
-  }
-  return chars
-}
-
 // ── status / download management (settings panel) ────────────────────────────
 
 export function getOcrModelStatus(): OcrModelStatus {
-  if (isOcrReady()) return { status: 'ready', progress: 100, message: 'OvisOCR3 detected' }
+  if (isOvisAvailable()) return { status: 'ready', progress: 100, message: 'OvisOCR3 detected' }
+  if (ocrSettings().ocrCpuFallback) return { status: 'ready', progress: 100, message: 'CPU OCR enabled (system Tesseract)' }
   return { status: 'idle', progress: 0, message: '' }
 }
 
 /** Check whether the OvisOCR3 pipeline is available. */
 export function isOcrReady(): boolean {
-  return isOvisAvailable()
+  return isOvisAvailable() || ocrSettings().ocrCpuFallback
 }
 
 /** Retired endpoint. Use the managed OvisOCR3 installer. Throws `ocr_managed`. */
@@ -490,7 +454,13 @@ export async function ocrPdfText(
   const required = new Set(indices.map((page, i) => (scannedSubset ? i : page) + 1))
   // Without a trusted native page map every page needs OCR evidence.
   const force = !!scannedSubset || !native?.length || indices.length === native.length
-  let pages = await ovisOcrPdfPages(scannedSubset ?? bytes, signal, required, force)
+  const input = scannedSubset ?? bytes
+  let pages = await ovisOcrPdfPages(input, signal, required, force).catch(async error => {
+    signal?.throwIfAborted()
+    if (!ocrSettings().ocrCpuFallback || !['ocr_unavailable', 'ocr_gpu_busy'].includes(error?.code)) throw error
+    const count = scannedSubset ? indices.length : native?.length ?? options.pageCount
+    return cpuOcrPages(input, count, signal)
+  })
   if (scannedSubset && native) {
     if (pages.length !== indices.length) throw ocrError('ocr_incomplete', 'OCR response does not cover every scanned page')
     let scan = 0
@@ -516,107 +486,4 @@ export async function ocrPdfText(
     return text.trim() ? `${pageMarker(page, token)}\n${text}` : ''
   })
   return output.filter(Boolean).join('\n\n')
-}
-
-/** Nearest-neighbour 2x upscale for low-resolution rasters (pure JS). */
-function upscale2x(width: number, height: number, rgba: Uint8ClampedArray): { width: number; height: number; data: Uint8ClampedArray } {
-  const out = new Uint8ClampedArray(width * height * 4 * 4)
-  for (let y = 0; y < height; y += 1) {
-    for (let x = 0; x < width; x += 1) {
-      const src = (y * width + x) * 4
-      const r = rgba[src], g = rgba[src + 1], b = rgba[src + 2], a = rgba[src + 3]
-      for (let dy = 0; dy < 2; dy += 1) {
-        for (let dx = 0; dx < 2; dx += 1) {
-          const dst = ((y * 2 + dy) * width * 2 + (x * 2 + dx)) * 4
-          out[dst] = r; out[dst + 1] = g; out[dst + 2] = b; out[dst + 3] = a
-        }
-      }
-    }
-  }
-  return { width: width * 2, height: height * 2, data: out }
-}
-
-/**
- * Cherry's OCR input chain (sharp grayscale → normalize → sharpen) in pure JS:
- * grayscale, min-max contrast stretch, then a 3x3 unsharp kernel. Small
- * rasters are upscaled 2x before the chain so thin strokes survive.
- */
-export function prepareForOcr(width: number, height: number, rgba: Uint8ClampedArray): { width: number; height: number; data: Uint8ClampedArray } {
-  let w = width, h = height, data = rgba
-  if (w < 1200 && h < 800) {
-    const up = upscale2x(w, h, data)
-    w = up.width; h = up.height; data = up.data
-  }
-  const gray = new Uint8ClampedArray(w * h)
-  for (let i = 0; i < w * h; i += 1) {
-    // Perceptual luma (Rec. 601), same weights sharp uses for grayscale().
-    gray[i] = Math.round(0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2])
-  }
-  // normalize(): min-max stretch to the full 0-255 range.
-  let min = 255, max = 0
-  for (let i = 0; i < gray.length; i += 1) {
-    if (gray[i] < min) min = gray[i]
-    if (gray[i] > max) max = gray[i]
-  }
-  const range = max - min
-  const stretched = new Uint8ClampedArray(w * h)
-  if (range > 0) {
-    for (let i = 0; i < gray.length; i += 1) {
-      stretched[i] = Math.round(((gray[i] - min) / range) * 255)
-    }
-  } else {
-    stretched.set(gray)
-  }
-  // sharpen(): unsharp kernel on the stretched gray.
-  const sharpened = new Uint8ClampedArray(w * h)
-  for (let y = 0; y < h; y += 1) {
-    for (let x = 0; x < w; x += 1) {
-      let sum = 0
-      for (let ky = -1; ky <= 1; ky += 1) {
-        for (let kx = -1; kx <= 1; kx += 1) {
-          const px = Math.min(w - 1, Math.max(0, x + kx))
-          const py = Math.min(h - 1, Math.max(0, y + ky))
-          sum += stretched[py * w + px] * SHARPEN_KERNEL[(ky + 1) * 3 + (kx + 1)]
-        }
-      }
-      sharpened[y * w + x] = Math.min(255, Math.max(0, sum))
-    }
-  }
-  const out = new Uint8ClampedArray(w * h * 4)
-  for (let i = 0; i < w * h; i += 1) {
-    const v = sharpened[i]
-    out[i * 4] = v; out[i * 4 + 1] = v; out[i * 4 + 2] = v; out[i * 4 + 3] = 255
-  }
-  return { width: w, height: h, data: out }
-}
-
-/** 3x3 unsharp kernel (sums to 1, mild edge boost). */
-const SHARPEN_KERNEL = [
-  0, -0.4, 0,
-  -0.4, 2.6, -0.4,
-  0, -0.4, 0,
-]
-
-/**
- * Tesseract separates CJK glyphs with spaces ("中 文 测 试"); collapse spaces
- * between CJK characters so the indexed text matches natural search queries.
- * Only HORIZONTAL whitespace is folded: newlines separate OCR lines and must
- * survive (a CJK line ending next to a CJK line starting would otherwise be
- * glued into one line, destroying paragraph structure).
- */
-export function postprocessOcrText(text: string): string {
-  return text.replace(/([\u4e00-\u9fff\u3400-\u4dbf])[ \t\u3000\u00a0]+(?=[\u4e00-\u9fff\u3400-\u4dbf])/g, '$1')
-}
-
-/** Legacy PaddleOCR cache inventory for older clients. Ovis reports readiness separately. */
-export async function listOcrLanguages(): Promise<Array<{ lang: string; ready: boolean }>> {
-  let files: string[] = []
-  try {
-    files = await readdir(ocrCacheDir())
-  } catch {
-    // no cache yet
-  }
-  const onDisk = new Set(files)
-  return ['ppocrv5_det.onnx', 'ppocrv5_rec.onnx', 'ppocrv5_dict.txt']
-    .map(lang => ({ lang, ready: onDisk.has(lang) }))
 }

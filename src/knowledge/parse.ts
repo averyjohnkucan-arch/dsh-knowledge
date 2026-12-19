@@ -277,6 +277,13 @@ async function ocrFallback(bytes: Uint8Array, signal?: AbortSignal, fragmented?:
   return ocrPdfText(bytes, signal, fragmented, undefined, { repair: true, pageCount })
 }
 
+// Never accept a blank insert, a repeated stamp, or just a selectable
+// footer as evidence for a page whose visible content needs recognition.
+function canUseNativePages(pages: NonNullable<PdfParseResult['pages']>): boolean {
+  return pages.every(({ scan, text }) => !scan || (text.trim().length >= 200 &&
+    new Set(text.split(/\r?\n/).map(line => line.trim()).filter(Boolean)).size >= 4))
+}
+
 async function parsePdf(buffer: Uint8Array, signal?: AbortSignal): Promise<string> {
   // Preserve page identity across native extraction and OCR recovery.
   let primaryError: Error | null = null
@@ -313,8 +320,18 @@ async function parsePdf(buffer: Uint8Array, signal?: AbortSignal): Promise<strin
   if (pages?.some(page => page.scan)) {
     const { isOcrReady, ocrPdfText } = await import('./ocr.js')
     signal?.throwIfAborted()
-    if (!isOcrReady()) throw ocrError('ocr_incomplete', 'PDF contains pages with no extractable text. Install OCR or use MinerU.')
-    return ocrPdfText(buffer, signal, pages, scannedSubset)
+    if (isOcrReady()) {
+      try {
+        return await ocrPdfText(buffer, signal, pages, scannedSubset)
+      } catch (error) {
+        signal?.throwIfAborted()
+        if (!['ocr_unavailable', 'ocr_gpu_busy'].includes((error as { code?: string }).code ?? '')) throw error
+        if (!canUseNativePages(pages)) throw error
+      }
+    }
+    if (!canUseNativePages(pages)) throw ocrError('ocr_incomplete', 'PDF contains pages with no extractable text. Install OCR or use MinerU.')
+    console.warn('[dsh-knowledge] OCR unavailable. Indexed the selectable PDF text only. Outlined or embedded content may be missing.')
+    return markNativePages(pages.map(page => page.text))
   }
   if (text.trim().length > 0) {
     const native = () => pages?.length ? markNativePages(pages.map(page => page.text)) : text

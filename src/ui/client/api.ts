@@ -322,6 +322,8 @@ export interface KnowledgeConfig {
   imageCaptionApiKey: string
   localModelCacheDir: string
   ocrInstallDir: string
+  ocrCpuFallback: boolean
+  ocrMinFreeGpuMiB: number
   siblingChunks: number
   hfEndpoint: string
   mineruPythonIndexUrl?: string

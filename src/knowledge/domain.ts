@@ -253,6 +253,8 @@ export const configOverridesSchema = z.object({
   collapseWorking: z.boolean().optional(),
   localModelCacheDir: z.string().optional(),
   ocrInstallDir: z.string().optional(),
+  ocrCpuFallback: z.boolean().optional(),
+  ocrMinFreeGpuMiB: z.number().int().min(0).max(1048576).optional(),
   localWorkerIdleTimeoutMs: z.number().int().gte(0).optional(),
   sharepointTenantId: z.string().optional(),
   sharepointClientId: z.string().optional(),
@@ -335,6 +337,8 @@ export interface ConfigOverrides {
   localModelCacheDir?: string
   /** Managed OvisOCR3 install root; empty = the plugin default. */
   ocrInstallDir?: string
+  ocrCpuFallback?: boolean
+  ocrMinFreeGpuMiB?: number
   localWorkerIdleTimeoutMs?: number
   sharepointTenantId?: string
   sharepointClientId?: string

@@ -78,6 +78,7 @@ import type { LocalModelSummary } from './localModels.js'
 import { disposeLocalRerankProcess, loadLocalReranker, setLocalRerankIdleTimeoutMs } from './local-rerank.js'
 import { disposeOcrWorker, type OcrModelStatus } from './ocr.js'
 import { Ocr3Installer, type OcrInstallStatus, type OcrRemovalTarget } from './ocr3-installer.js'
+import { ocrSettings } from './ocr-fallback.js'
 import { OcrInstallError, resolveOcr3Root, setConfiguredOcr3Root } from './ocr3-release.js'
 import { webReadingCopy } from './html-dom.js'
 import { fetchUrlDocument, fetchUrlSource } from './url-document.js'
@@ -3023,6 +3024,8 @@ export class KnowledgeService extends Service {
     setOnnxCpuReserve(resolved.localEmbeddingCpuReserve)
     this.processingQueue.resize(clampInt(resolved.importConcurrency ?? 2, 1, 8, 2))
     setConfiguredOcr3Root(resolved.ocrInstallDir)
+    ocrSettings().ocrCpuFallback = resolved.ocrCpuFallback
+    ocrSettings().ocrMinFreeGpuMiB = resolved.ocrMinFreeGpuMiB
     setHfEndpoint(resolved.hfEndpoint)
     this.selectModelCache(resolved.localModelCacheDir)
     setLocalWorkerIdleTimeoutMs(resolved.localWorkerIdleTimeoutMs)

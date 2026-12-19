@@ -63,6 +63,11 @@ export function OcrInstallCard(props: OcrInstallCardProps): JSX.Element {
   const [busy, setBusy] = useState(false)
   const [operationError, setError] = useState<string | null>(null)
   const [dir, setDir] = useState('')
+  const [fallback, setFallback] = useState(false)
+  const [reserve, setReserve] = useState('4096')
+  const [savedOcr, setSavedOcr] = useState({ fallback: false, reserve: '4096' })
+  const changed = fallback !== savedOcr.fallback || reserve !== savedOcr.reserve
+  const valid = /^\d+$/.test(reserve) && Number(reserve) <= 1048576
   const directoryEdit = useRef(0)
   const [savedDir, setSavedDir] = useState<string | null>(null)
   const [directoryError, setDirectoryError] = useState<string | null>(null)
@@ -116,6 +121,10 @@ export function OcrInstallCard(props: OcrInstallCardProps): JSX.Element {
       if (!current()) return
       if (!('ocrInstallDir' in config)) throw new Error(t('pipelineUnavailable'))
       const path = config.ocrInstallDir ?? ''
+      const settings = { fallback: config.ocrCpuFallback ?? false, reserve: String(config.ocrMinFreeGpuMiB ?? 4096) }
+      setSavedOcr(settings)
+      setFallback(settings.fallback)
+      setReserve(settings.reserve)
       setSavedDir(path)
       if (version === directoryEdit.current) setDir(path)
     } catch (err) {
@@ -188,13 +197,17 @@ export function OcrInstallCard(props: OcrInstallCardProps): JSX.Element {
   }
 
   const saveDir = async (): Promise<void> => {
-    if (savedDir === null || dir.trim() === savedDir || busy || active) return
+    if (savedDir === null || !valid || (!changed && dir.trim() === savedDir) || busy || active) return
     setBusy(true)
     setError(null)
     try {
       review(null)
       directoryEdit.current++
-      const config = await api.setConfig({ ocrInstallDir: dir.trim() })
+      const config = await api.setConfig({
+        ...(dir.trim() !== savedDir && { ocrInstallDir: dir.trim() }),
+        ...(changed && { ocrCpuFallback: fallback, ocrMinFreeGpuMiB: Number(reserve) }),
+      })
+      setSavedOcr({ fallback, reserve })
       setDir(config.ocrInstallDir ?? '')
       setSavedDir(config.ocrInstallDir ?? '')
       setStatus(null)
@@ -289,6 +302,11 @@ export function OcrInstallCard(props: OcrInstallCardProps): JSX.Element {
 
       {!compact && (
         <div style={{ marginTop: 12, borderTop: `1px solid ${C.border}`, paddingTop: 10 }}>
+          <fieldset disabled={active || busy || savedDir === null} style={{ border: 0, padding: 0, margin: '0 0 12px', display: 'grid', gap: 8, minWidth: 0 }}>
+            <label><input type="checkbox" checked={fallback} onChange={e => setFallback(e.currentTarget.checked)} /> {t('ocrCpuFallback')}</label>
+            <label>{t('ocrReserve')} <input type="number" min={0} max={1048576} value={reserve}
+              aria-invalid={!valid} onChange={e => setReserve(e.currentTarget.value)} /></label>
+          </fieldset>
           <label style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 6 }}>{t('ocrInstallDir')}</label>
           {directoryError !== null && (
             <div style={style.error}>
@@ -310,7 +328,7 @@ export function OcrInstallCard(props: OcrInstallCardProps): JSX.Element {
                 <IconFolderSearch size={13} />
               </button>
             )}
-            <button className="kb-btn" style={style.button} disabled={active || busy || savedDir === null || dir.trim() === savedDir} onClick={() => void saveDir()}>
+            <button className="kb-btn" style={style.button} disabled={active || busy || savedDir === null || !valid || (!changed && dir.trim() === savedDir)} onClick={() => void saveDir()}>
               {t('save')}
             </button>
           </div>

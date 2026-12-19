@@ -17,6 +17,7 @@ import { lockOcr3Root } from './ocr3-lock.js'
 import { ChildShutdown } from './child-shutdown.js'
 import { Capacity, untilAbort } from './shared-work.js'
 import { WorkerLines } from './worker-lines.js'
+import { ocrMinFreeGpuMiB } from './ocr-fallback.js'
 import { ocrError } from './ocr-protocol.js'
 import { OcrInstallError, findLegacyOcr3Install, findManagedOcr3Install, ocr3RootGeneration, type OcrInstall } from './ocr3-release.js'
 
@@ -329,14 +330,6 @@ async function drainOcr(): Promise<void> {
 }
 // Disposing while another caller probes memory or waits for the shared worker
 // invalidates that caller even if a new request has since started.
-
-/** The OCR worker needs the discrete GPU; leave room for interactive models. */
-const OCR_MIN_FREE_GPU_MIB_DEFAULT = 4096
-
-function ocrMinFreeGpuMiB(): number {
-  const configured = Number(process.env.DSH_KNOWLEDGE_OCR_MIN_FREE_MIB ?? OCR_MIN_FREE_GPU_MIB_DEFAULT)
-  return Number.isFinite(configured) ? configured : OCR_MIN_FREE_GPU_MIB_DEFAULT
-}
 
 export type OcrAllocation = 'cold' | 'unknown' | 'resident'
 // The runtime timer is independent of the installation discovery cache.

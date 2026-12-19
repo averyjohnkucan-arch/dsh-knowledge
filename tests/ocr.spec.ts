@@ -8,14 +8,10 @@ import { setLocalModelCacheDir } from '../src/knowledge/embed.js'
 import * as releaseDiscovery from '../src/knowledge/ocr3-release.js'
 import { resetOvisInstallCache } from '../src/knowledge/ovis.js'
 import {
-  buildOcrUrl,
-  DEFAULT_OCR_MIRROR,
   extractPdfImages,
   isOcrReady,
   normalizeRgba,
   ocrPdfText,
-  postprocessOcrText,
-  prepareForOcr,
   renderPdfPages,
   rgbaToPng,
 } from '../src/knowledge/ocr.js'
@@ -357,55 +353,5 @@ describe('full-page rendering (mupdf, Cherry pdfPageOcr path)', () => {
     const pages = await renderPdfPages(new Uint8Array([1, 2, 3]), 10)
     // Invalid input: mupdf throws → null (fallback path).
     expect(pages).toBeNull()
-  })
-})
-
-describe('OCR input preparation (Cherry: grayscale → normalize → sharpen)', () => {
-  it('upscales small rasters 2x and returns grayscale RGBA of the new size', () => {
-    const rgba = new Uint8ClampedArray(8 * 8 * 4)
-    for (let i = 0; i < 8 * 8; i += 1) {
-      const v = (i * 3) % 256
-      rgba[i * 4] = v; rgba[i * 4 + 1] = v; rgba[i * 4 + 2] = v; rgba[i * 4 + 3] = 255
-    }
-    const out = prepareForOcr(8, 8, rgba)
-    expect(out.width).toBe(16)
-    expect(out.height).toBe(16)
-    expect(out.data.length).toBe(16 * 16 * 4)
-    // Grayscale: every channel equals the first, alpha opaque.
-    expect(out.data[4]).toBe(out.data[5])
-    expect(out.data[6]).toBe(out.data[5])
-    expect(out.data[7]).toBe(255)
-  })
-
-  it('keeps a large raster at its original size', () => {
-    const rgba = new Uint8ClampedArray(1500 * 1000 * 4)
-    rgba.fill(255)
-    const out = prepareForOcr(1500, 1000, rgba)
-    expect(out.width).toBe(1500)
-    expect(out.height).toBe(1000)
-  })
-})
-
-describe('OCR text post-processing', () => {
-  it('collapses spaces between CJK glyphs but keeps inter-word spaces', () => {
-    expect(postprocessOcrText('中 文 测 试 OCR 12345\n')).toBe('中文测试 OCR 12345\n')
-    expect(postprocessOcrText('hello world 中文 测试')).toBe('hello world 中文测试')
-  })
-})
-
-describe('OCR model download mirror (hfEndpoint)', () => {
-  const repoPath = '/PaddlePaddle/PP-OCRv5_mobile_det_onnx/resolve/main/inference.onnx'
-
-  it('defaults to the China-friendly hf-mirror.com when no endpoint is configured', () => {
-    expect(buildOcrUrl(undefined, repoPath)).toBe(`${DEFAULT_OCR_MIRROR}${repoPath}`)
-    expect(buildOcrUrl('', repoPath)).toBe(`${DEFAULT_OCR_MIRROR}${repoPath}`)
-  })
-
-  it('honors the configured endpoint for overseas users', () => {
-    expect(buildOcrUrl('https://huggingface.co', repoPath)).toBe(`https://huggingface.co${repoPath}`)
-  })
-
-  it('strips trailing slashes from the configured endpoint', () => {
-    expect(buildOcrUrl('https://huggingface.co/', repoPath)).toBe(`https://huggingface.co${repoPath}`)
   })
 })

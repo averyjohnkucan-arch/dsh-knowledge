@@ -112,7 +112,7 @@ describe('managed OCR settings card', () => {
   it('keeps a directory edit if initial config arrives late', async () => {
     let complete!: (value: unknown) => void
     const panel = renderer(apiFixture(status(), { getConfig: () => new Promise(resolve => { complete = resolve }) }))
-    const input = () => elements(panel.render()).find(element => element.type === 'input')!
+    const input = () => elements(panel.render()).find(element => element.type === 'input' && element.props.placeholder)!
     ;(input().props.onChange as (event: { target: { value: string } }) => void)({ target: { value: '/new' } })
     complete({ ocrInstallDir: '/old' })
     await settle()
@@ -130,7 +130,7 @@ describe('managed OCR settings card', () => {
     ;(save().props.onClick as () => void)()
     expect(api.setConfig).not.toHaveBeenCalled()
     await (button(panel.render(), t('localModelRetry'))!.props.onClick as () => Promise<void>)()
-    expect(elements(panel.render()).find(el => el.type === 'input')!.props.value).toBe('/my-ocr')
+    expect(elements(panel.render()).find(el => el.type === 'input' && el.props.placeholder)!.props.value).toBe('/my-ocr')
     expect(save().props.disabled).toBe(true)
   })
 
@@ -252,7 +252,7 @@ describe('managed OCR settings card', () => {
     panel.render()
     await settle()
     ;(button(panel.render(), t('ocrRemovePipeline'))!.props.onClick as () => void)()
-    const input = elements(panel.render()).find(element => element.type === 'input')!
+    const input = elements(panel.render()).find(element => element.type === 'input' && element.props.placeholder)!
     ;(input.props.onChange as (event: { target: { value: string } }) => void)({ target: { value: 'other' } })
     expect(button(panel.render(), t('ocrConfirmRemove'))).toBeUndefined()
     expect(api.removeOcrInstall).not.toHaveBeenCalled()
@@ -263,7 +263,7 @@ describe('managed OCR settings card', () => {
     const panel = renderer(api)
     panel.render()
     await settle()
-    const input = elements(panel.render()).find(element => element.type === 'input')!
+    const input = elements(panel.render()).find(element => element.type === 'input' && element.props.placeholder)!
     ;(input.props.onChange as (event: { target: { value: string } }) => void)({ target: { value: '  /data/ocr3  ' } })
     const save = button(panel.render(), t('save'))
     expect(save).toBeDefined()
