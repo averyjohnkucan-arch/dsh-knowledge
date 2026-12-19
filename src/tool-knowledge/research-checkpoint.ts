@@ -31,6 +31,7 @@ export const researchCheckpoint = z.object({
   })).max(8).optional(),
   rejectedQuery: z.string().max(500).optional(),
   retrievalGap: z.boolean(),
+  finishCorrections: z.number().int().min(0).max(2).optional(),
   invalidDecisions: z.number().int().min(0).max(16),
   retriedLimit: z.boolean(),
 })

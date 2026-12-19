@@ -18,23 +18,24 @@ const researchRole = [
   'Greet people naturally and offer library search or Deep Research. For unrelated requests, including writing code, redirect to those services. You can look up technical documentation and calculate results from evidence.',
 ].join(' ')
 
-export function registerResearchMode(ctx: Context) {
-  if (process.env.DSH_KNOWLEDGE_RESEARCH_ONLY !== '1') return
-  registerMath(ctx)
-  ctx.systemPrompt.section({ name: 'knowledge:role', order: 5, text: researchRole, interpolate: false })
+export function registerResearchMode(ctx: Context, bridge?: { publicOrigin: string; chatReaders: boolean }) {
+  const researchOnly = process.env.DSH_KNOWLEDGE_RESEARCH_ONLY === '1'
   ctx.on('connection/request', async (req, res, next) => {
     const path = req.url?.split('?')[0]
     // The Harness and indexer can be on separate hosts. This capability is
     // independent of anonymous reader access on the indexer.
     if (req.method === 'GET' && path === '/api/knowledge/research-mode') {
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
-      res.end(JSON.stringify({ researchOnly: true }))
+      res.end(JSON.stringify({ researchOnly, bridge }))
       return
     }
-    if (!path || !/^\/api\/session\/upload(?:File(?:Binary)?|Image(?:Stream)?)$/.test(path)) return next()
+    if (!researchOnly || !path || !/^\/api\/session\/upload(?:File(?:Binary)?|Image(?:Stream)?)$/.test(path)) return next()
     res.writeHead(403, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ error: 'File uploads are disabled in research mode.' }))
   })
+  if (!researchOnly) return
+  registerMath(ctx)
+  ctx.systemPrompt.section({ name: 'knowledge:role', order: 5, text: researchRole, interpolate: false })
   ctx.on('agent/created', async ({ agent }) => {
     const allow = [...readerTools].filter(name => ctx.tools.get(name, agent))
     agent.ctx.tools.restrict({ allow })

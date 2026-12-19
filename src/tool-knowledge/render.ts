@@ -43,7 +43,9 @@ export function renderKnowledgeDocumentPage(value: {
 }): string {
   if (value.readMode === 'context' && value.contextWindow !== undefined) {
     const more = value.contextWindow.hasMoreBefore || value.contextWindow.hasMoreAfter
-      ? '\n\n[partial context; call knowledge_get_document again with a wider before/after or maxTokens when needed]'
+      ? process.env.DSH_KNOWLEDGE_RESEARCH_ONLY === '1'
+        ? '\n\n[partial context; use knowledge_read_document for more text]'
+        : '\n\n[partial context; call knowledge_get_document again with a wider before/after or maxTokens when needed]'
       : '\n\n[complete context window]'
     return ensureWellFormed(`document "${value.title}" around chunk ${value.contextWindow.anchorIndex}:\n`
       + serializeContextWindow(value.contextWindow)
@@ -139,7 +141,9 @@ export function renderKnowledgeSearchResult(
   const top = value.hits[0]
   const continuation = top === undefined
     ? ''
-    : `\n\n[Need more context? Call knowledge_get_document with documentId=${JSON.stringify(top.docId)} and anchorChunkId=${JSON.stringify(top.chunkId)}.]`
+    : process.env.DSH_KNOWLEDGE_RESEARCH_ONLY === '1'
+      ? `\n\n[Need more context? Call knowledge_read_document with documentId=${JSON.stringify(top.docId)} or knowledge_read_evidence for a specific passage.]`
+      : `\n\n[Need more context? Call knowledge_get_document with documentId=${JSON.stringify(top.docId)} and anchorChunkId=${JSON.stringify(top.chunkId)}.]`
   const fixedTokens = estimateContextTokens(`${header}${continuation}`)
   const lines: string[] = []
   let usedTokens = fixedTokens

@@ -312,6 +312,9 @@ export async function runResearch(service: KnowledgeService, input: {
   }
   let rejectedQuery = resume?.rejectedQuery
   let retrievalGap = resume?.retrievalGap ?? false
+  // Duplicate searches and planner format errors must not spend a
+  // quotation repair attempt. Both budgets survive checkpoint replay.
+  let finishCorrections = resume?.finishCorrections ?? 0
   let invalidDecisions = resume?.invalidDecisions ?? 0
   let retriedLimit = resume?.retriedLimit ?? false
   for (let step = resume?.step ?? 0; step < limit; step++) {
@@ -319,7 +322,7 @@ export async function runResearch(service: KnowledgeService, input: {
     // Reserve the next planner call before it starts. A crash can waste one
     // step, but replay can never buy additional calls or reset the deadline.
     input.checkpoint?.save({
-      step: step + 1, plan, steps, seen: [...seen], feedback, rejectedQuery, retrievalGap, invalidDecisions, retriedLimit,
+      step: step + 1, plan, steps, seen: [...seen], feedback, rejectedQuery, retrievalGap, invalidDecisions, finishCorrections, retriedLimit,
       ...(matchedQuotes?.length && { matchedQuotes }),
       sources: [...sources.values()].map(source => ({
         id: source.id, documentId: source.hit.docId, stamp: source.stamp!, chunkId: source.hit.chunkId,
@@ -420,6 +423,7 @@ export async function runResearch(service: KnowledgeService, input: {
         feedback = 'A report needs a verified finding or a specific missing fact in gaps.'
         continue
       }
+      invalidDecisions = 0
       const findings: ResearchFinding[] = []
       const matched: NonNullable<ResearchTurn['matchedQuotes']> = []
       const rejected: number[] = []
@@ -451,7 +455,10 @@ export async function runResearch(service: KnowledgeService, input: {
         feedback = 'Could not verify findings at positions ' + rejected.join(', ') +
           ' (counting from 1). ' + (matched.length ? 'Resubmit relevant matchedQuotes with claims. ' : '') + corrections.join('. ') +
           '. Preserve punctuation, each full quantity and units. Report a gap if unresolved.'
-        if (step < limit - 1 && invalidDecisions < 3) continue
+        if (step < limit - 1 && finishCorrections < 2) {
+          finishCorrections++
+          continue
+        }
         if (!findings.length) return incomplete('No proposed quotation could be verified against the retrieved passages.')
         gaps.push('Some proposed findings were excluded because their quotations could not be verified.')
       }
@@ -460,7 +467,10 @@ export async function runResearch(service: KnowledgeService, input: {
         matchedQuotes = matched
         feedback = 'A claim about ' + missingRow + ' mentions a table row missing from its quotes. ' +
           'Include a separate finding for each required row, even with the same source handle. Reuse relevant matchedQuotes.'
-        if (step < limit - 1 && invalidDecisions < 3) continue
+        if (step < limit - 1 && finishCorrections < 2) {
+          finishCorrections++
+          continue
+        }
         gaps.push('A table comparison could not be verified for every named row.')
       }
       if (retrievalGap) gaps.push('A search or ranking method was unavailable. Results may be incomplete.')
