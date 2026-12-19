@@ -1,6 +1,6 @@
-# Reviewing DSH Knowledge 3.0.0-rc.1
+# Reviewing DSH Knowledge 3.0.0-rc.2
 
-Use the [tagged source](https://github.com/averyjohnkucan-arch/dsh-knowledge/tree/v3.0.0-rc.1) for a repeatable review. The plugin tarballs contain built code. The source tree also contains the server, deployment examples, benchmarks and tests. Model weights, credentials, private libraries and machine-specific profiles are external.
+Use the [tagged source](https://github.com/averyjohnkucan-arch/dsh-knowledge/tree/v3.0.0-rc.2) for a repeatable review. The plugin tarballs contain built code. The source tree also contains the server, deployment examples, benchmarks and tests. Model weights, credentials, private libraries and machine-specific profiles are external.
 
 ## Reproduce the build
 
@@ -12,7 +12,7 @@ pnpm install --frozen-lockfile
 pnpm peers check
 pnpm run typecheck
 pnpm run build:server
-node scripts/verify-release.mjs --tag v3.0.0-rc.1
+node scripts/verify-release.mjs --tag v3.0.0-rc.2
 node scripts/verify-package.mjs
 node deploy/pack-chat.mjs
 node deploy/pack-server.mjs
@@ -27,7 +27,7 @@ node deploy/demo.mjs
 1. Open the printed loopback address. The trial creates a temporary library containing three native PDFs.
 2. Search for “When can the Aster site open?” Open the commissioning record. Compare the extracted passage with the same words in **Original**.
 3. Look up the handover and clearance separately. The recorded dates are May 10 and May 16, 2026. Opening requires a three-day wait and effective clearance. The later date controls.
-4. Stop the process with Ctrl+C. For a persistent library or scanned PDFs, follow the [server instructions](https://github.com/averyjohnkucan-arch/dsh-knowledge/blob/v3.0.0-rc.1/deploy/README.md).
+4. Stop the process with Ctrl+C. For a persistent library or scanned PDFs, follow the [server instructions](https://github.com/averyjohnkucan-arch/dsh-knowledge/blob/v3.0.0-rc.2/deploy/README.md).
 
 ## Run the checks
 
@@ -40,7 +40,7 @@ node scripts/check-guides.mjs
 node --test docs/proxmox/starter/tests/*.check.ts
 ```
 
-The starter checks exercise deployment contracts. Use real hosts to validate a multi-machine installation. For the separate evidence evaluation, use the [grounding guide](https://github.com/averyjohnkucan-arch/dsh-knowledge/blob/v3.0.0-rc.1/benchmarks/grounding/README.md). Score retrieved passages, final answers and visible citations separately.
+The starter checks exercise deployment contracts. Use real hosts to validate a multi-machine installation. For the separate evidence evaluation, use the [grounding guide](https://github.com/averyjohnkucan-arch/dsh-knowledge/blob/v3.0.0-rc.2/benchmarks/grounding/README.md). Score retrieved passages, final answers and visible citations separately.
 
 ## Trace the system
 
@@ -63,6 +63,6 @@ This release uses the portable deployment source at `8ba9d8d` as its baseline. I
 
 ## Field checks still open
 
-The [implementation record](https://github.com/averyjohnkucan-arch/dsh-knowledge/blob/v3.0.0-rc.1/docs/proxmox/IMPLEMENTATION.md) separates fixture coverage from live evidence. Verify Windows installation, physical GPU scheduling, real directory and drive permissions, host restart, restore, mixed-corpus retrieval, and complete research sessions on the target infrastructure. Independent review is pending.
+The [implementation record](https://github.com/averyjohnkucan-arch/dsh-knowledge/blob/v3.0.0-rc.2/docs/proxmox/IMPLEMENTATION.md) separates fixture coverage from live evidence. Verify Windows installation, physical GPU scheduling, real directory and drive permissions, host restart, restore, mixed-corpus retrieval, and complete research sessions on the target infrastructure. Independent review is pending.
 
 For each result, record the revision, environment, test data, steps, expected behavior and observation. Keep credentials, personal records, model caches and private chat transcripts out of reports.

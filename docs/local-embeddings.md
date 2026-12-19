@@ -115,7 +115,7 @@ graphs resident at once. The common model limit remains 512 tokens.
 
 ## Bundled components
 
-`scripts/npu-driver/debs/` ships the pinned Intel NPU userspace packages
+The full source checkout includes `scripts/npu-driver/debs/`. The cross-platform npm archive omits these Ubuntu binaries. Use the checkout to install the pinned Intel NPU userspace packages
 (`intel-driver-compiler-npu`, `intel-level-zero-npu`, `intel-fw-npu` 1.39.1,
 Ubuntu 26.04). Run `bash scripts/npu-driver/install.sh --verify` without
 privileges to check the exact package set and SHA-256 hashes. From a trusted

@@ -1,5 +1,9 @@
 # Changelog
 
+## 3.0.0-rc.2 — Release review revisions
+
+[Release notes](docs/releases/v3.0.0-rc.2.md) cover PDF ingestion, large-library retrieval, research, packaging and deployment changes.
+
 ## 3.0.0-rc.1 — Consolidated review release
 
 The combined plugin, standalone indexer and chat bridge now build from one checkout using published Harness SDK packages. [Release notes](docs/releases/v3.0.0-rc.1.md) cover installation and compatibility.
@@ -343,6 +347,10 @@ The combined plugin, standalone indexer and chat bridge now build from one check
 - Tests: 884 passing, 7 skipped.
 
 # Changelog
+
+## 3.0.0-rc.2 — Release review revisions
+
+[Release notes](docs/releases/v3.0.0-rc.2.md) cover PDF ingestion, large-library retrieval, research, packaging and deployment changes.
 
 ## 0.9.13
 

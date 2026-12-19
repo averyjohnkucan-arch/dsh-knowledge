@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install the Intel NPU userspace driver bundled with this plugin.
+# Install the Intel NPU userspace driver provided in the source checkout.
 #
 # The packages are version-pinned Intel releases (1.39.1) for Ubuntu 26.04
 # (kernel 6.x/7.x). They add /dev/accel0 and the Level Zero NPU plugin that
@@ -25,6 +25,7 @@ fi
 stage="$(mktemp -d /var/tmp/dsh-npu.XXXXXXXXXX)"
 trap 'rm -rf -- "$stage"' EXIT
 shopt -s nullglob dotglob
+[[ -d "$here/debs" ]] || { echo "Install the NPU driver from the full source checkout. The npm package omits Ubuntu binaries." >&2; exit 1; }
 found=("$here"/debs/*.deb)
 [[ ! -L "$here/debs" && ${#found[@]} == 3 ]] || { echo "unexpected driver package set" >&2; exit 1; }
 pinned=()

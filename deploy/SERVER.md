@@ -25,6 +25,6 @@ Open http://127.0.0.1:8780/knowledge/ on the server. The sample uses local sign-
 
 ## Connect other services
 
-See the [deployment guide](https://github.com/averyjohnkucan-arch/dsh-knowledge/blob/v3.0.0-rc.1/deploy/README.md) for the private bridge, identity configuration and model workers. A chat host needs a separately installed Harness and the matching bridge plugin. OCR, embeddings and chat generation require separately provisioned models.
+See the [deployment guide](https://github.com/averyjohnkucan-arch/dsh-knowledge/blob/v3.0.0-rc.2/deploy/README.md) for the private bridge, identity configuration and model workers. A chat host needs a separately installed Harness and the matching bridge plugin. OCR, embeddings and chat generation require separately provisioned models.
 
-[Full source and tests](https://github.com/averyjohnkucan-arch/dsh-knowledge/tree/v3.0.0-rc.1) · [Review guide](https://github.com/averyjohnkucan-arch/dsh-knowledge/blob/v3.0.0-rc.1/docs/REVIEW-GUIDE.md)
+[Full source and tests](https://github.com/averyjohnkucan-arch/dsh-knowledge/tree/v3.0.0-rc.2) · [Review guide](https://github.com/averyjohnkucan-arch/dsh-knowledge/blob/v3.0.0-rc.2/docs/REVIEW-GUIDE.md)

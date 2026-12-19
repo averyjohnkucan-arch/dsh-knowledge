@@ -2,7 +2,7 @@
 
 Start with the [plain-English search guide](search-guide.md) or the [IT deployment and audit runbook](it-runbook.md).
 
-This reference covers `dsh-knowledge` 3.0.0-rc.1. See the
+This reference covers `dsh-knowledge` 3.0.0-rc.2. See the
 [usage guide](USAGE.md) for procedures, the [scheduler guide](SCHEDULER.md)
 for concurrency and device selection and the [measurements](performance.md)
 for the hardware and corpus used. The [verification log](verification.md)
@@ -3083,7 +3083,7 @@ Remote rerank APIs are used when the model id does not start with `local:`.
 
 The NPU lane is available when the Intel NPU userspace driver is installed and
 OpenVINO lists `NPU` in `available_devices`. `scripts/npu-driver/install.sh`
-installs the pinned userspace packages from `scripts/npu-driver/debs`; the
+installs the pinned userspace packages from `scripts/npu-driver/debs` in a full source checkout; the
 plugin does not run it automatically because it requires root and a
 kernel/driver match. Without the driver the lane is absent or fails
 qualification, and the pool continues with iGPU/CPU. NPU inference uses a

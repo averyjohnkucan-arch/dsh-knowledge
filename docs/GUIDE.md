@@ -10,7 +10,7 @@ and [Performance](performance.md) reports the isolated hardware tests.
 > **Scope.** The plugin is a DSH bundle with three host rows
 > (`knowledge`, `tool-knowledge`, and the browser client entry) plus a browser
 > panel. Harness provides the web listener, storage, agent loop and tools.
-> For standalone and split installations, use the [deployment guide](https://github.com/averyjohnkucan-arch/dsh-knowledge/blob/v3.0.0-rc.1/deploy/README.md).
+> For standalone and split installations, use the [deployment guide](https://github.com/averyjohnkucan-arch/dsh-knowledge/blob/v3.0.0-rc.2/deploy/README.md).
 
 ---
 
@@ -26,7 +26,7 @@ tenant remain site checks.
 
 ### 0.2 Version and artifacts
 
-- Package version: `3.0.0-rc.1` (`package.json`).
+- Package version: `3.0.0-rc.2` (`package.json`).
 - Bundle patch: `cordis.patch.yml` inserts the three rows and deployment
   defaults.
 - Client bundle: `lib/client.js`, built from `src/ui/client/index.tsx` and

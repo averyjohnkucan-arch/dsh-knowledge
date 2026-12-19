@@ -12,6 +12,7 @@
  * modules (react, react/jsx-runtime, cordis, and the shared client UI
  * packages) stay external; everything else is inlined.
  */
+import { normalizeReleaseTree } from './scripts/release-modes.mjs'
 import { build } from 'esbuild'
 import { copyFileSync, mkdirSync } from 'node:fs'
 import { mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
@@ -103,6 +104,7 @@ const stage = await mkdtemp('.kb-build-')
 const staged = name => join(stage, name.replace(/^lib\//, ''))
 try {
   await compile()
+  await normalizeReleaseTree(stage)
   const backup = stage + '-previous'
   let previous = false
   try {

@@ -41,10 +41,10 @@ pnpm exec vitest run --maxWorkers=4
 pnpm run test:server
 ```
 
-The [deployment guide](https://github.com/averyjohnkucan-arch/dsh-knowledge/blob/v3.0.0-rc.1/deploy/README.md) covers the shared server, the
+The [deployment guide](https://github.com/averyjohnkucan-arch/dsh-knowledge/blob/v3.0.0-rc.2/deploy/README.md) covers the shared server, the
 separate Harness host and optional inference workers. The
-[project checklist](https://github.com/averyjohnkucan-arch/dsh-knowledge/blob/v3.0.0-rc.1/docs/proxmox/MASTER-CHECKLIST.md) tracks remaining
-qualifications. See the [grounding benchmarks](https://github.com/averyjohnkucan-arch/dsh-knowledge/blob/v3.0.0-rc.1/benchmarks/grounding/README.md)
+[project checklist](https://github.com/averyjohnkucan-arch/dsh-knowledge/blob/v3.0.0-rc.2/docs/proxmox/MASTER-CHECKLIST.md) tracks remaining
+qualifications. See the [grounding benchmarks](https://github.com/averyjohnkucan-arch/dsh-knowledge/blob/v3.0.0-rc.2/benchmarks/grounding/README.md)
 for corpus preparation. Private libraries, accounts, model weights and
 machine-specific state stay outside Git.
 

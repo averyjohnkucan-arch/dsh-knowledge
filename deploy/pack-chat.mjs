@@ -1,5 +1,6 @@
 // Use the same package ID as the standard plugin. The web module loader and
 // the compiled client agree on that ID. This distribution omits KB workers.
+import { normalizeReleaseTree, checkReleaseArchive } from '../scripts/release-modes.mjs'
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { npmInvocation } from '../scripts/npm-cli.mjs'
 import { spawnSync } from 'node:child_process'
@@ -41,9 +42,12 @@ try {
   )
   await cp('deploy/chat.patch.yml', join(temp, 'cordis.patch.yml'))
   await writeFile(join(temp, 'package.json'), JSON.stringify(pkg, null, 2))
+  await normalizeReleaseTree(temp)
   const [command, args] = npmInvocation(['pack', '--ignore-scripts', '--pack-destination', '..', '--silent'])
   const packed = spawnSync(command, args, { cwd: temp, encoding: 'utf8' })
   if (packed.status !== 0) throw Error(packed.stderr || 'Could not package chat')
+  await normalizeReleaseTree(join(root, packed.stdout.trim()))
+  checkReleaseArchive(join(root, packed.stdout.trim()))
   console.log(join(root, packed.stdout.trim()))
 } finally {
   await rm(temp, { recursive: true, force: true })

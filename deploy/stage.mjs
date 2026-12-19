@@ -1,5 +1,6 @@
 // Generate a minimal build context. Never send a checkout, DSH_HOME,
 // credentials, a vendor engine or a host's native modules to the daemon.
+import { normalizeReleaseTree } from '../scripts/release-modes.mjs'
 import { cp, readFile, writeFile, mkdir, mkdtemp } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
@@ -23,6 +24,7 @@ for (const file of [
   'LICENSE',
   'lib',
   'deploy/Dockerfile',
+  'deploy/roles.example.json',
   'deploy/dist/portal.js',
   'deploy/index.html',
   ...[
@@ -42,4 +44,5 @@ for (const file of [
 ]) {
   await cp(file, join(target, file), { recursive: true, filter: (file) => !file.endsWith('.map') })
 }
+await normalizeReleaseTree(target)
 console.log(target)

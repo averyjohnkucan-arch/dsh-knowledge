@@ -2,9 +2,9 @@
 
 Start with the [plain-English search guide](search-guide.md) or the [IT deployment and audit runbook](it-runbook.md).
 
-This guide covers the combined plugin in the 3.0.0-rc.1 review release.
+This guide covers the combined plugin in the 3.0.0-rc.2 review release.
 Use the GitHub release archive or build the tag from source. For the separate
-index server and chat bridge, see the [deployment guide](https://github.com/averyjohnkucan-arch/dsh-knowledge/blob/v3.0.0-rc.1/deploy/README.md).
+index server and chat bridge, see the [deployment guide](https://github.com/averyjohnkucan-arch/dsh-knowledge/blob/v3.0.0-rc.2/deploy/README.md).
 
 ## Resuming a long SharePoint scan
 
@@ -124,7 +124,7 @@ and symlinked profiles. Only omitting the profile argument selects
 `DSH_KB_PROFILE` or its default, `knowledge`.
 
 ```sh
-sh scripts/install-plugin.sh "${KB_PROFILE:?Choose a staging profile}" dsh-knowledge-3.0.0-rc.1.tgz &&
+sh scripts/install-plugin.sh "${KB_PROFILE:?Choose a staging profile}" dsh-knowledge-3.0.0-rc.2.tgz &&
 dsh --profile "$KB_PROFILE" --no-open --port 3095
 ```
 

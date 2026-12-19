@@ -1,5 +1,6 @@
 // Build a native server archive from the same allowlist and lockfile as Docker.
 // Keep the host's node_modules and any local data outside the release.
+import { normalizeReleaseTree, checkReleaseArchive } from '../scripts/release-modes.mjs'
 import { execFileSync } from 'node:child_process'
 import { cp, mkdir, mkdtemp, readFile, rename, rm } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
@@ -18,14 +19,17 @@ try {
   await rename(stage, root)
   await cp('deploy/SERVER.md', join(root, 'README.md'))
   for (const path of [
-    'demo.mjs', 'demo-pdfs.mjs', 'chat.mjs', 'kb.example.json', 'kb.shared.example.json',
+    'demo.mjs', 'demo-pdfs.mjs', 'chat.mjs', 'compose.yaml', 'chat.patch.yml', 'kb.example.json', 'kb.shared.example.json',
     'chat.example.json', 'web.example.json', 'directory.example.json', 'infrastructure.example.json',
     'inference/router.example.json', 'inference/manager.example.json', 'inference/foreground.example.json',
   ]) {
     await cp(join('deploy', path), join(root, 'deploy', path))
   }
+  await normalizeReleaseTree(root)
   const archive = name + '.tar.gz'
   execFileSync('tar', ['-czf', archive, name], { cwd: scratch })
+  await normalizeReleaseTree(join(scratch, archive))
+  checkReleaseArchive(join(scratch, archive))
   await rename(join(scratch, archive), join(dist, archive))
   console.log(join(dist, archive))
 } finally {

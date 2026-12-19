@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { checkReleaseArchive, normalizeReleaseTree } from './release-modes.mjs'
 import { npmInvocation } from './npm-cli.mjs'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -131,6 +132,10 @@ async function main() {
     if (packed.status !== 0) throw new Error(packed.stderr.trim() || `npm pack exited ${packed.status}`)
     const report = JSON.parse(packed.stdout)
     const entry = report[0]
+    const records = checkReleaseArchive(join(root, basename(entry.filename)))
+    if (records.some(line => line.includes('scripts/npu-driver/debs/') || line.endsWith('.deb'))) {
+      errors.push('Ubuntu drivers belong only in the source distribution')
+    }
     if (output) {
       archive = await readFile(join(root, basename(entry.filename)))
       if (entry.integrity !== 'sha512-' + createHash('sha512').update(archive).digest('base64')) {
@@ -211,6 +216,7 @@ async function main() {
   if (output) {
     // Never let a failed or repeated build select a pre-existing artifact.
     await writeFile(output, archive, { flag: 'wx' })
+    await normalizeReleaseTree(output)
     console.log(createHash('sha256').update(archive).digest('hex'))
     return
   }
