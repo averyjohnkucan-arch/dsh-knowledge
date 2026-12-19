@@ -416,6 +416,7 @@ Flat directory job (`importDirectory` via `POST /bases/:id/import-directory`):
 
 Interrupted import resume (`import-resume.ts`):
 
+- For OCR-heavy trees, send `{"path":"/data/reports","async":true}` to `POST /knowledge/bases/:id/import-directory-tree`. Admission performs the same access and quota checks as a synchronous import. With persistent storage, the server writes its recovery checkpoint before returning HTTP 202. Poll `GET /knowledge/import-directory/:jobId` until `value.done`. Check `partial`, `cancelled` and `errors` before reporting success. Tree progress counts both files and directory containers. Non-administrators receive redacted status. `POST /knowledge/import-directory/:jobId/cancel` stops the next item from starting. Completed status is retained in memory for a limited time. A restart resumes pending work from the checkpoint.
 - Both the flat job above and the directory-tree import (`importDirectoryTree`
   and the panel's Path/folder import through `importFromPath`) write one intent
   record per job at `<DSH_HOME>/storages/knowledge-resume/<jobId>.json` before
@@ -2100,7 +2101,7 @@ never as filesystem paths.
 | `POST /knowledge/bases/:id/restore` | `settings` + base access | `{name?, config?, operationId?}` | Requires access to every source document. Copies files, folder structure and citation artifacts. The new base retains ownership, sharing and SMB/Graph policy. Incomplete restores fail. |
 | `POST /knowledge/bases/:id/reindex` | `settings` + base access (404 if inaccessible) | `{damagedOnly?: boolean}` | `{jobId, total, documentTotal}`. Omit the flag or send `false` for a full rebuild. Invalid values return HTTP 400. An AD administrator also needs `sync` when the job reads live paths. |
 | `POST /knowledge/bases/:id/import-directory` | `sync` + base access (404 if inaccessible) | `{path}` | `{jobId, total}` flat scan job. |
-| `POST /knowledge/bases/:id/import-directory-tree` | `sync` + base access (404 if inaccessible) | `{path}` | `DirectoryImportResult`: `imported`, `directories`, `errors`, `sourceId`, `mode`, `sync`. |
+| `POST /knowledge/bases/:id/import-directory-tree` | `sync` + base access (404 if inaccessible) | `{path, async?: boolean}` | The default returns `DirectoryImportResult`. With `async: true` the response is HTTP 202 with `value.jobId` and `value.sourceId`. |
 | `POST /knowledge/bases/:id/import-path` | `sync` + base access (404 if inaccessible) | `{path, operationId?}` | `PathImportResult`: `kind`, `imported`, `errors`, optional directory fields. |
 | `GET /knowledge/operations/:operationId` | Same signed-in account and grants | none | Result of a tracked upload, default import, path import, drive sync, rename, deletion, export, bulk reindex or restore. Export cancellation returns state `cancelled`. See [operation receipts](it-runbook.md#operation-receipts). |
 | `GET /knowledge/maintenance/:operationId` | `settings` | Initiating account only | `running`, `completed` with `result`, `failed` with `message`, or `unknown`. See [move receipts](it-runbook.md#move-receipts). |

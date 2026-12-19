@@ -8,7 +8,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { ChatView } from './ChatView.js'
-import { installReaderLayout } from './reader-layout.js'
+import { clientMode, installReaderLayout } from './reader-layout.js'
 import { ResearchConfirmation, selectCredit } from './ResearchConfirmation.js'
 import { ResearchRow } from './ResearchRow.js'
 import { KnowledgeApi } from './api.js'
@@ -37,14 +37,16 @@ interface LocaleService {
 export const inject = ['slots', 'locale']
 
 /** Register the knowledge sidebar action and its overlay panel. */
-export function apply(ctx: Context): void {
+export async function apply(ctx: Context): Promise<void> {
   const slots = ctx.get('slots') as SlotsService | undefined
   const locale = ctx.get('locale') as LocaleService | undefined
   if (locale) ctx.effect(() => locale.register(NS, { zh, en }), 'ui-knowledge: dictionaries')
   const t = locale?.bind(NS)
-  installKnowledgeSource(ctx, t)
-  installWorkingCollapse(ctx, t)
-  if (typeof document !== 'undefined') ctx.effect(installReaderLayout, 'knowledge: reader composer')
+  const { researchOnly, bridge, chatReaders } = typeof document === 'undefined' ? { researchOnly: false } : await clientMode()
+  const hasManagement = !bridge || (bridge.chatReaders && bridge.publicOrigin === window.location.origin)
+  installKnowledgeSource(ctx, t, bridge)
+  if (hasManagement) installWorkingCollapse(ctx, t)
+  if (researchOnly) ctx.effect(() => installReaderLayout(hasManagement), 'knowledge: reader composer')
   if (!slots || !t) return
   const store = createKnowledgePanelStore()
   const api = new KnowledgeApi()
@@ -54,11 +56,11 @@ export function apply(ctx: Context): void {
     id: 'knowledge',
     order: 10,
     label: () => t('nav'),
-    inject: () => ({ store, t, api }),
+    inject: () => hasManagement ? { store, t, api } : { store, t, publicOrigin: bridge!.publicOrigin },
   }, SidebarKnowledgeAction))
 
-  slots.inject('conversation.input.dock', () => slots.register({
-    name: 'conversation.input.dock', id: 'knowledge-chat-view', order: 90, inject: () => ({}),
+  if (hasManagement) slots.inject('conversation.input.dock', () => slots.register({
+    name: 'conversation.input.dock', id: 'knowledge-chat-view', order: 90, inject: () => ({ chatReaders: bridge?.chatReaders ?? chatReaders === true }),
   }, ChatView))
 
   slots.inject('conversation.composer', () => slots.register({
@@ -69,6 +71,7 @@ export function apply(ctx: Context): void {
     name: 'tool.call.toolview', key: 'knowledge_research', inject: () => ({ t }),
   }, ResearchRow))
 
+  if (!hasManagement) return
   slots.inject('shell.overlay', () => slots.register({
     name: 'shell.overlay',
     id: 'knowledge',

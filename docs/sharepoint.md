@@ -52,6 +52,27 @@ The same five values can be set at runtime from the panel by an administrator
 (`settings` permission). For readers without that permission, `GET /knowledge/config`
 omits all five Graph connection fields, including `sharepointClientSecret`.
 
+### Delegated OneDrive
+
+The [OneDrive folder connector](https://github.com/averyjohnkucan-arch/dsh-knowledge/blob/v3.0.0-rc.2/docs/proxmox/ONEDRIVE-DEMO.md) shares the two
+endpoint settings, with its own public client and a delegated
+`<Graph origin>/Files.Read` scope. Leave both fields blank for the
+public cloud. For example, a GCC High deployment can use
+`https://graph.microsoft.us/v1.0` and
+`https://login.microsoftonline.us/<tenant>/oauth2/v2.0/token`. For other
+clouds see [Microsoft Graph national cloud deployments](https://learn.microsoft.com/en-us/graph/deployments).
+
+Use trusted HTTPS endpoints without embedded credentials, queries or
+fragments. A delegated token URL must end in `/token`. The connector uses
+the adjacent `/authorize` endpoint for sign-in. With a blank token URL, the
+connector uses the selected Microsoft cloud's `/common` authority. A custom
+Graph gateway should configure both endpoints and serve file downloads on
+its own origin. Signed downloads never receive the Graph bearer token.
+
+The connector captures these settings when sign-in starts. Disconnect and
+reconnect after changing them. A different Graph root creates a separate
+folder binding even when drive and folder identifiers are identical.
+
 ## Creating a base
 
 Creating a connected library requires both `read` and `settings`. Edits to

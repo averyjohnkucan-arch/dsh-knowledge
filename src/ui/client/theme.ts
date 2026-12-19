@@ -115,6 +115,30 @@ body, .kb-panel-in {
 .kb-scroll::-webkit-scrollbar { width: 8px; height: 8px }
 .kb-scroll::-webkit-scrollbar-thumb { background: var(--dsw-alias-border-l2, #c7ccd4); border-radius: 999px }
 .kb-scroll::-webkit-scrollbar-track { background: transparent }
+/* Size columns against the document list, including after a sidebar resize.
+   A narrow list keeps the name, type, status and actions visible. */
+.kb-document-list { container: kb-docs / inline-size }
+.kb-document-grid > * { min-width: 0; overflow-wrap: anywhere }
+@container kb-docs (max-width: 610px) {
+  .kb-document-grid { --kb-doc-columns: 20px minmax(0,1fr) 54px 92px 28px }
+  .kb-document-grid > :nth-child(5) { display: none }
+}
+@container kb-docs (max-width: 370px) {
+  .kb-document-grid { --kb-doc-columns: 18px minmax(0,1fr) 48px 26px }
+  .kb-document-grid > :nth-child(4) { grid-column: 2 / 4; grid-row: 2 }
+  .kb-document-grid:first-child > :nth-child(4) { display: none }
+}
+@media (max-width: 880px) {
+  .kb-library > aside { max-width: 31%; box-sizing: border-box }
+  .kb-panel-header { flex-wrap: wrap; gap: 6px }
+  .kb-panel-header > * { max-width: 100%; flex-wrap: wrap }
+}
+@media (max-width: 720px) {
+  .kb-library { flex-direction: column }
+  .kb-library > aside { max-width: none; width: 100% !important; max-height: 30%; border-bottom: 1px solid var(--dsw-alias-border-l2, #c7ccd4) }
+  .kb-library > aside > * { flex-shrink: 0 }
+  .kb-library > .kb-sash { display: none }
+}
 .kb-rag-config { container-type: inline-size }
 .kb-rag-config-field { display: grid; grid-template-columns: minmax(0, 1fr) minmax(160px, 42%); align-items: center; gap: 12px 20px; margin-bottom: 18px }
 .kb-rag-config-control { min-width: 0 }
@@ -135,7 +159,7 @@ export const style = {
   } as CSSProperties,
   header: {
     display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-    height: 52, padding: '0 16px', borderBottom: `1px solid ${C.border}`, background: C.surface, flexShrink: 0,
+    minHeight: 52, padding: '0 16px', borderBottom: `1px solid ${C.border}`, background: C.surface, flexShrink: 0,
   } as CSSProperties,
   headerLeft: { display: 'flex', alignItems: 'center', gap: 10 } as CSSProperties,
   headerTitle: { fontSize: 15, fontWeight: 600 } as CSSProperties,
@@ -358,12 +382,12 @@ export const style = {
     border: 'none', borderRadius: 7, background: 'transparent', color: C.muted, cursor: 'pointer', fontSize: 14,
   } as CSSProperties,
   tableHeadRow: {
-    display: 'grid', gridTemplateColumns: '32px minmax(0,1fr) 92px 120px 96px 32px',
+    display: 'grid', gridTemplateColumns: 'var(--kb-doc-columns, 32px minmax(0,1fr) 92px 120px 96px 32px)',
     alignItems: 'center', gap: 8, padding: '0 10px 8px', borderBottom: `1px solid ${C.border}`,
     fontSize: 11, color: C.muted, fontWeight: 600,
   } as CSSProperties,
   tableRow: {
-    display: 'grid', gridTemplateColumns: '32px minmax(0,1fr) 92px 120px 96px 32px',
+    display: 'grid', gridTemplateColumns: 'var(--kb-doc-columns, 32px minmax(0,1fr) 92px 120px 96px 32px)',
     alignItems: 'center', gap: 8, padding: '7px 10px', borderRadius: 8, cursor: 'pointer',
   } as CSSProperties,
   checkbox: {

@@ -40,13 +40,13 @@ function clientEntry(globals: Record<string, unknown> = {}) {
   return load('index.tsx', {
     './api.js': { KnowledgeApi: class {} },
     './ChatView.js': { ChatView: () => null },
-    './reader-layout.js': { installReaderLayout: () => () => {} },
+    './reader-layout.js': { installReaderLayout: () => () => {}, clientMode: globals.clientMode },
     './ResearchRow.js': { ResearchRow: () => null },
     './ResearchConfirmation.js': load('ResearchConfirmation.tsx', { react: {}, 'react/jsx-runtime': {}, '@deepseek-ai/dsh-client-ui-primitives': {} }),
     './KnowledgeSection.js': { KnowledgePanel: () => null, SidebarKnowledgeAction: () => null },
     './LocalModelsSection.js': { LocalModelsSection: mineruPlaceholder },
     './source-viewer.js': { installKnowledgeSource: () => undefined, KnowledgeSource: () => null, SOURCE_CSS: '' },
-    './working-collapse.js': { installWorkingCollapse: () => undefined },
+    './working-collapse.js': { installWorkingCollapse: globals.installWorkingCollapse ?? (() => undefined) },
     './locales.js': { en: {}, zh: {} },
     './panel-store.js': { createKnowledgePanelStore: () => ({}) },
     './directory-actions.js': { createDirectoryActions },
@@ -402,6 +402,31 @@ describe('directory button callbacks (#42)', () => {
     change(input(panel.render(), element => element.props['aria-label'] === 'mineruDeployExisting'), 'D:\\manual-models')
     expect(input(panel.render(), element => String(element.props.id).endsWith('-root')).props.value).toBe('D:\\manual-install')
     expect(input(panel.render(), element => element.props['aria-label'] === 'mineruDeployExisting').props.value).toBe('D:\\manual-models')
+  })
+})
+
+describe('client role selection', () => {
+  it.each([
+    ['http://127.0.0.1:8123', false, false],
+    ['https://kb.example', true, false],
+    ['https://shared.example', true, true],
+  ] as const)('mounts only supported slots for %s', async (publicOrigin, chatReaders, managed) => {
+    const installWorkingCollapse = vi.fn()
+    const fixture = await cordisClientFixture({
+      installWorkingCollapse, document: {}, window: { location: { origin: 'https://shared.example' } },
+      clientMode: async () => ({ bridge: { publicOrigin, chatReaders }, researchOnly: true }),
+    })
+    expect(installWorkingCollapse).toHaveBeenCalledTimes(managed ? 1 : 0)
+    const slots = fixture.registrations.map(item => item.options.name)
+    expect(slots.includes('conversation.input.dock')).toBe(managed)
+    expect(slots.includes('shell.overlay')).toBe(managed)
+    expect(slots.includes('settings.section')).toBe(managed)
+    expect(slots).toContain('conversation.composer')
+    expect(slots).toContain('tool.call.toolview')
+    const sidebar = fixture.registrations.find(item => item.options.name === 'sidebar.footer.action')!
+    const props = (sidebar.options.inject as () => { api?: unknown; publicOrigin?: string })()
+    expect(!!props.api).toBe(managed)
+    expect(props.publicOrigin).toBe(managed ? undefined : publicOrigin)
   })
 })
 

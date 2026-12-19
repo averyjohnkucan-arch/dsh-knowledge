@@ -1,10 +1,12 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { resolveFixtureHost } from './helpers/fixture-dns.js'
 import { setAddressResolver } from '../src/knowledge/net.js'
 import { parseDocumentBuffer } from '../src/knowledge/parse.js'
 import { fetchUrlDocument } from '../src/knowledge/url-document.js'
 import { readResponseBytes } from '../src/knowledge/response-body.js'
 
 const signal = new AbortController().signal
+beforeEach(resolveFixtureHost)
 afterEach(() => vi.unstubAllGlobals())
 
 describe('URL document formats and body limits', () => {

@@ -12,7 +12,8 @@ import { Capacity, untilAbort } from '../knowledge/shared-work.js'
 import { serveIndex, type Channel } from './index-channel.js'
 import { researchRequest, runResearch, ResearchOutputLimit, type Decide } from './research.js'
 import { indexerRoute, modelDecisions } from './research-tool.js'
-import { clipRange, portableEvidence, searchNotices, sourceLabel, CITATION_GUIDANCE } from './render.js'
+import { estimateContextTokens } from '../knowledge/context-protocol.js'
+import { clipRange, portableEvidence, searchNotices, sourceLabel, CITATION_GUIDANCE, SEARCH_RENDER_MAX_TOKENS } from './render.js'
 import { requireDocumentEnabled, knowledgeUsage } from './tool-access.js'
 import { retrieveForTurn } from './auto-retrieve.js'
 import { IndexResearchJobs } from './index-research-jobs.js'
@@ -66,7 +67,9 @@ async function excerpts(service: KnowledgeService, req: Extract<Request, {kind: 
   const result = req.kind === 'search'
     ? await search({ query, baseIds: bases, topK: req.topK ?? 4 }, {
       focus: true,
-      ...(reader && { freshPermissions: true, rerank: 'skip' as const }),
+      // Reader passages can be reranked locally after authorization. Do
+      // not forward them to a remote reranker on behalf of a reader.
+      ...(reader && { freshPermissions: true, rerank: 'local-only' as const }),
       signal: AbortSignal.any([signal, AbortSignal.timeout(SEARCH_TIMEOUT_MS)]),
       deadlineAt: Date.now() + SEARCH_TIMEOUT_MS, accepts, omitted,
     })
@@ -78,14 +81,29 @@ async function excerpts(service: KnowledgeService, req: Extract<Request, {kind: 
   const allowed = reader ? await service.filterDocumentIds(reader, hits.map(hit => hit.docId), signal, true) : undefined
   signal.throwIfAborted()
   const visible = new Set(scopeOf(service, bases, reader).map(base => base.id))
-  const lines: string[] = []
-  for (const hit of hits) {
-    if (!guards.get(hit.docId)?.() || !visible.has(hit.baseId) || omitted.has(hit.chunkId) ||
-        !(allowed ? allowed.has(hit.docId) : service.documentVisibleToService(hit.docId))) continue
-    const budget = req.kind === 'read' ? 480 : lines.length < 2 ? 320 : 150
-    lines.push(portableEvidence(sourceLabel(hit), hit.text, clipRange(hit.text, query, budget), service.citationFor(hit)))
-  }
   const { warning, unavailable } = result ? searchNotices(result) : { warning: '', unavailable: false }
+  const lines: string[] = []
+  let remaining = SEARCH_RENDER_MAX_TOKENS - estimateContextTokens(warning + CITATION_GUIDANCE + '\n\n')
+  const admitted = hits.filter(hit => {
+    return guards.get(hit.docId)?.() && visible.has(hit.baseId) && !omitted.has(hit.chunkId) &&
+      (allowed ? allowed.has(hit.docId) : service.documentVisibleToService(hit.docId))
+  })
+  for (const [index, hit] of admitted.entries()) {
+    // Use the combined renderer's total budget and share it among anchors.
+    // The remote catalog needs exact chunk-relative spans, never neighbors.
+    const citation = service.citationFor(hit)
+    const label = sourceLabel(hit)
+    const frame = portableEvidence(label, '', { start: hit.text.length, end: hit.text.length }, citation)
+    const budget = Math.floor(remaining / (admitted.length - index)) - estimateContextTokens(frame + '\n\n')
+    // Automatic quote selection accepts at most 16,000 UTF-16 units.
+    const range = clipRange(hit.text, query, Math.min(4000, budget))
+    if (range.end <= range.start) continue
+    const line = portableEvidence(label, hit.text, range, citation)
+    const cost = estimateContextTokens(line + '\n\n')
+    if (cost > remaining) continue
+    lines.push(line)
+    remaining -= cost
+  }
   return warning + (lines.length ? CITATION_GUIDANCE + '\n\n' + lines.join('\n\n')
     : unavailable ? 'Search unavailable.' : 'No matching passages.')
 }

@@ -249,7 +249,8 @@ async function handleRequest(service: KnowledgeService, req: IncomingMessage, re
       await pipeline(Readable.from(checked()), res, { signal })
       return
     }
-    writeJson(res, 200, { ok: true, value })
+    const accepted = method === 'POST' && segments[0] === 'bases' && segments[2] === 'import-directory-tree' && body?.async === true
+    writeJson(res, accepted ? 202 : 200, { ok: true, value })
   } catch (error) {
     if (res.destroyed) return
     if (res.headersSent) { res.destroy(); return }
@@ -1497,7 +1498,11 @@ async function dispatchRoute(
           // an unowned base accumulate against the caller's quota instead of
           // disappearing into the owner/public row.
           if (segments[2] === 'import-directory') return service.importDirectory({ baseId, path, importedBy: user.id })
-          if (segments[2] === 'import-directory-tree') return service.importDirectoryTree(baseId, path, undefined, user.id)
+          if (segments[2] === 'import-directory-tree') {
+            if (body.async !== undefined && typeof body.async !== 'boolean') throw new InvalidRequestError('async must be a boolean')
+            return body.async ? service.startDirectoryTreeImport(baseId, path, user.id)
+              : service.importDirectoryTree(baseId, path, undefined, user.id)
+          }
           return service.importFromPath(baseId, path, user.id)
         }
         // Path imports read server files directly, so the upload-payload quota

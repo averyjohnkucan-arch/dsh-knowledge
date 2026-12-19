@@ -1,4 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
+import { splitChatReaderEnabled } from '../knowledge/auth/chat-reader.js'
 import { registerMath } from './research-math.js'
 
 // Profile opt-in. Do not turn on any web provider or alter its permission
@@ -26,7 +27,7 @@ export function registerResearchMode(ctx: Context, bridge?: { publicOrigin: stri
     // independent of anonymous reader access on the indexer.
     if (req.method === 'GET' && path === '/api/knowledge/research-mode') {
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
-      res.end(JSON.stringify({ researchOnly, bridge }))
+      res.end(JSON.stringify({ researchOnly, bridge, ...(!bridge && splitChatReaderEnabled() && { chatReaders: true }) }))
       return
     }
     if (!researchOnly || !path || !/^\/api\/session\/upload(?:File(?:Binary)?|Image(?:Stream)?)$/.test(path)) return next()

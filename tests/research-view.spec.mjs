@@ -39,6 +39,7 @@ it('renews the presence watch on session refresh and stays disconnected after lo
   const root = createRoot(document.createElement('div'))
   try {
     flushSync(() => root.render(createElement(ChatView, {
+      chatReaders: true,
       useSession: select => select({ sessionId: 'demo', pendingSubmissions: [], running: true }),
       useInput: select => select({ phase: 'idle' }),
     })))
@@ -101,6 +102,7 @@ it('keeps a visible tab delegated after a transient renewal failure and stops re
   const root = createRoot(document.createElement('div'))
   try {
     flushSync(() => root.render(createElement(ChatView, {
+      chatReaders: true,
       useSession: select => select({sessionId:'demo', pendingSubmissions:[], running:false}),
       useInput: select => select({phase:'idle'}),
     })))
@@ -124,4 +126,17 @@ it('replaces an open gateway workspace on account change without affecting local
     window.dispatchEvent(new window.StorageEvent('storage', {key:'dsh-knowledge-session',newValue:'refresh:workspace:other'}))
     expect(replace).toHaveBeenCalledTimes(2)
   } finally { stop() }
+})
+
+it('keeps presence tracking without requesting reader delegation on combined hosts', () => {
+  const root = createRoot(document.createElement('div'))
+  const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(() => new Promise(() => {}))
+  try {
+    flushSync(() => root.render(createElement(ChatView, {
+      chatReaders: false,
+      useSession: select => select({ sessionId: 'demo', pendingSubmissions: [], running: true }),
+      useInput: select => select({ phase: 'idle' }),
+    })))
+    expect(fetch.mock.calls.map(([path]) => path)).toEqual(['/knowledge/chat-view'])
+  } finally { root.unmount(); fetch.mockRestore() }
 })

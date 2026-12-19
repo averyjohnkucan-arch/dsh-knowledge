@@ -20,7 +20,9 @@ beforeAll(async () => {
           const Viewer = original ? views['dsh-knowledge-original'] ?? KnowledgeOriginal
             : views['dsh-knowledge-source'] ?? KnowledgeSource
           const params = { href, title: 'Plan' }
-          flushSync(() => root.render(<Viewer useTabInfo={() => ({ tab: { navigation: { params } } })} />))
+          flushSync(() => root.render(<Viewer useTabInfo={() => ({ tab: {
+            id: 'tab', visible: true, actions: { close: () => { window.dismissed = true } }, navigation: { params },
+          } })} />))
         }
         window.references = evidence => {
           const props = { documentId: 'doc', revision: 'rev', t: key => key, onPage: page => { window.preview = page } }
@@ -32,11 +34,11 @@ beforeAll(async () => {
             : <SourceReferences {...props} spans={[{ revision: 'rev', blockId: 'b', pageIndex: 4 }]} />))
         }
         const cleanups = []
-        window.setup = lang => installKnowledgeSource({ inject: (_, install) => install({
-          sidebarRightTabs: { register: () => () => {} }, sidebarRight: { openTab: (kind, options) => { window.openedKind = kind; window.openedHref = options.params.href; window.openedChunk = options.params.chunkId } },
+        window.setup = (lang, bridge) => installKnowledgeSource({ inject: (_, install) => install({
+          sidebarRightTabs: { register: () => () => {} }, sidebarRight: { active: () => ({ id: window.active ?? 'tab' }), openTab: (kind, options) => { window.openedKind = kind; window.openedHref = options.params.href; window.openedChunk = options.params.chunkId } },
           slots: { inject: (_, run) => run(), register: ({key}, component) => { views[key] = component } },
           effect: work => cleanups.push(work()),
-        }) }, lang ? key => (lang === 'zh' ? zh : en)[key] : undefined)
+        }) }, lang ? key => (lang === 'zh' ? zh : en)[key] : undefined, bridge)
         window.cleanup = () => { cleanups.forEach(stop => stop()); root.unmount() }
       `,
     },
@@ -62,6 +64,64 @@ function browser(api, width = () => 524, origin = 'http://localhost/') {
 }
 
 describe('continuous source viewer', () => {
+  it('uses only the configured bridge origin and routes both highlighted tabs through the viewer', async () => {
+    const origin = 'http://127.0.0.1:8081'
+    const calls = []
+    const { window, doc, close } = browser(url => {
+      calls.push(url)
+      if (url.pathname.endsWith('/citation-view')) return {
+        kind: 'pdf', page: 1, pageCount: 2, width: 500, height: 500, revision: 'r1',
+        imageUrl: 'page-image', boxes: [{ x: .1, y: .42, w: .3, h: .03 }],
+      }
+      return { start: 0, end: 8, total: 8, line: 1, title: 'Plan.pdf', revision: 'r1',
+        text: 'a\nquote.', focus: { start: 2, end: 7 } }
+    })
+    try {
+      const path = '/knowledge/documents/doc/raw?chunk=c1&processingRevision=v1&quote=quote#page=2'
+      doc.body.insertAdjacentHTML('beforeend', `<p><a href="${origin}${path}">Plan</a></p>
+        <p><a href="https://unrelated.example${path}">Other</a></p>`)
+      window.setup('en', { publicOrigin: origin, chatReaders: false })
+      expect(calls).toEqual([])
+      expect(doc.querySelectorAll('.kb-original-link')).toHaveLength(1)
+      doc.querySelector('p a').click()
+      expect(window.openedKind).toBe('dsh-knowledge-source')
+      window.show(false, window.openedHref)
+      await vi.waitFor(() => expect(doc.querySelector('mark.kb-cited')?.textContent).toBe('quote'))
+      doc.querySelector('.kb-original-link').click()
+      expect(window.openedKind).toBe('dsh-knowledge-original')
+      expect(window.openedChunk).toBe('c1')
+      window.show(true, window.openedHref)
+      await vi.waitFor(() => expect(doc.querySelector('img')?.src).toContain('/api/knowledge/viewer/documents/doc/page-image'))
+      ;[...doc.querySelectorAll('button')].find(node => node.textContent === 'Extracted text').click()
+      await vi.waitFor(() => expect(doc.querySelector('header')?.textContent).toContain('L2'))
+      expect(doc.querySelector('header')?.textContent).toContain('Page 2')
+      expect(calls.every(url => url.pathname.startsWith('/api/knowledge/viewer/documents/doc/'))).toBe(true)
+      expect(calls.find(url => url.pathname.endsWith('/citation-view')).searchParams.get('quote')).toBe('quote')
+    } finally { close() }
+  })
+
+  it.each([true, false])('dismisses only the active visible citation on Escape (original=%s)', async original => {
+    const { window, doc, close } = browser(() => ({ kind: 'unsupported' }))
+    const esc = () => doc.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    try {
+      window.setup()
+      window.show(original)
+      const popup = doc.createElement('aside')
+      popup.setAttribute('role', 'menu')
+      doc.body.append(popup)
+      esc()
+      expect(window.dismissed).toBeUndefined()
+      popup.remove()
+      window.active = 'other'
+      esc()
+      expect(window.dismissed).toBeUndefined()
+      window.active = 'tab'
+      esc()
+      expect(window.dismissed).toBe(true)
+    } finally { close() }
+  })
+
+
   it('keeps the initial context visible but nests subsequent keys under their own tool', async () => {
     const { window, doc, close } = browser(() => ({}))
     try {

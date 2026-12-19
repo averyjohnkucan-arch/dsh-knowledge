@@ -4,7 +4,10 @@ const layers = '[aria-modal="true"]:is([role="dialog"], [role="alertdialog"]), [
 
 export function listenForEscape(layer: HTMLElement | null, dismiss: () => void): (() => void) | undefined {
   if (layer === null) return
-  const doc = layer.ownerDocument
+  return listenForDismiss(layer.ownerDocument, foreground => foreground === layer, dismiss)
+}
+
+export function listenForDismiss(doc: Document, canDismiss: (foreground?: HTMLElement) => boolean, dismiss: () => void): () => void {
   const onKey = (event: KeyboardEvent): void => {
     if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229
         || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return
@@ -13,7 +16,7 @@ export function listenForEscape(layer: HTMLElement | null, dismiss: () => void):
     const foreground = Array.from(doc.querySelectorAll<HTMLElement>(layers)).reverse().find(element =>
       !element.closest('[hidden], [inert], [aria-hidden="true"]')
       && element.checkVisibility?.({ visibilityProperty: true }) !== false)
-    if (foreground !== layer) return
+    if (!canDismiss(foreground)) return
     event.preventDefault()
     event.stopPropagation()
     if (!event.repeat) dismiss()

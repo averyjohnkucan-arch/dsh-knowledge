@@ -12,6 +12,8 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import type { Context } from '@deepseek-ai/cordis'
 import { markRenderedPassage, renderHtmlBlock } from './source-highlight.js'
 import { renderMarkdown } from './source-markdown.js'
+import type { ClientMode } from './reader-layout.js'
+import { listenForDismiss } from './panel-escape.js'
 import { sourceLists } from './source-list.js'
 import { quoteBefore, savedQuote } from './citation-quote.js'
 import { STRIP_EXTENT, stripOrigin, citationTop, pageAtOffset, pageStripLayout, pageWindow, restorePageMarker, visiblePages } from './source-window.js'
@@ -115,7 +117,19 @@ function viewerReason(reason: string, t: Translate): string {
   return key ? t(key) : reason
 }
 
-interface TabInfo { tab: { navigation: { params?: { href?: string; title?: string } } } }
+interface TabInfo {
+  tab: {
+    id?: string; visible?: boolean; actions?: { close(): void }
+    navigation: { params?: { href?: string; title?: string } }
+  }
+}
+
+const ViewerBridge = React.createContext<ClientMode['bridge']>(undefined)
+function useDocumentPath(docId: string): string {
+  const bridge = React.useContext(ViewerBridge)
+  const relay = bridge && bridge.publicOrigin !== window.location.origin && !bridge.chatReaders
+  return (relay ? '/api/knowledge/viewer' : '/knowledge') + '/documents/' + encodeURIComponent(docId)
+}
 interface SourceProps { useTabInfo: () => TabInfo }
 
 interface CitationTarget { docId: string; processingRevision?: string; chunkId?: string; page?: number; invalidPage?: boolean; quote?: string; quoteHint?: string; excerpt?: string; href: string }
@@ -136,9 +150,9 @@ function publishedOriginal(target: CitationTarget, publication: string, page?: n
   return url.href
 }
 
-function parseTarget(href: string): CitationTarget | undefined {
+function parseTarget(href: string, origin = window.location.origin): CitationTarget | undefined {
   try {
-    const { origin, hostname, protocol, port } = window.location
+    const { hostname, protocol, port } = new URL(origin)
     // Some earlier responses copied the loopback port separator as
     // a dot. This is an invalid IPv4 URL. Recover only an exact citation
     // for this listener, without accepting any alternate origin.
@@ -150,7 +164,7 @@ function parseTarget(href: string): CitationTarget | undefined {
     }
     const url = new URL(href, origin)
     const match = /^\/knowledge\/documents\/([A-Za-z0-9_-]+)\/raw$/.exec(url.pathname)
-    if (match === null || url.origin !== window.location.origin) return undefined
+    if (match === null || url.origin !== origin || url.username || url.password) return undefined
     // Copied Open file links lose the DOM opt-out. Let the raw endpoint
     // enforce their publication even after they have been pasted into chat.
     if (url.searchParams.has('publication')) return undefined
@@ -309,9 +323,12 @@ export function KnowledgeSource(props: SourceProps & { revision?: string; onRelo
   const params = props.useTabInfo().tab.navigation.params
   const href = params?.href ?? ''
   const [attempt, setAttempt] = useState(0)
-  const target = useMemo(() => parseTarget(href), [href])
+  const bridge = React.useContext(ViewerBridge)
+  const target = useMemo(() => parseTarget(href, bridge?.publicOrigin), [href, bridge])
   const session = useViewerSession()
-  if (!session) return <p><a href="/knowledge/" target="_blank" rel="noreferrer">{t('viewerLogin')}</a></p>
+  if (!session || (bridge?.chatReaders && bridge.publicOrigin !== window.location.origin)) {
+    return <p><a href={(bridge?.publicOrigin ?? '') + '/knowledge/'} target="_blank" rel="noreferrer">{t('viewerLogin')}</a></p>
+  }
   if (!target) return <p>{t('viewerNotDocument')}</p>
   return <TextDocument key={JSON.stringify([session, href, props.revision, attempt])}
     target={target} title={params?.title} revision={props.revision} onReturn={props.onReturn}
@@ -365,11 +382,19 @@ function TextDocument({ target, title, revision, reload, onReturn }: {
   const position = useRef({ width: 0, height: 0, top: 0 })
   const movedWhileLoading = useRef(false)
   const [edgeRetry, setEdgeRetry] = useState(0)
-  const path = `/knowledge/documents/${encodeURIComponent(target.docId)}/text-window`
+  const path = useDocumentPath(target.docId) + '/text-window'
   const first = parts[0]
   const last = parts.at(-1)
   const focus = initial.current?.focus
   const website = webLink(first?.webUrl)
+  const initialPart = initial.current
+  const line = useMemo(() => {
+    if (!initialPart) return
+    const offset = initialPart.focus?.start ?? initialPart.pageOffset
+    if (offset === undefined || offset < initialPart.start || offset >= initialPart.end) return
+    const before = initialPart.text.slice(0, offset - initialPart.start)
+    return initialPart.line + (before.match(lineBreaks)?.length ?? 0)
+  }, [initialPart])
 
   useEffect(() => {
     const request = new AbortController()
@@ -502,6 +527,8 @@ function TextDocument({ target, title, revision, reload, onReturn }: {
     <section style={{ display: 'flex', flexDirection: 'column', flex: 1, height: '100%', minHeight: 0 }}>
       <header className="kb-original-bar">
         <strong style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{first?.title ?? title ?? t('viewerSource')}</strong>
+        {target.page !== undefined && <span>{t('viewerPage').replace('{page}', String(target.page + 1))}</span>}
+        {line !== undefined && <span>{t('viewerLine').replace('{line}', String(line))}</span>}
         {first?.approximate && <span>{t('viewerApproximate')}</span>}
         {(onReturn || focus || initial.current?.pageOffset !== undefined) && <button type="button" onClick={onReturn ?? back}>{t('viewerReturn')}</button>}
         {loading && <span role="status">{t('viewerLoadingText')}</span>}
@@ -569,6 +596,7 @@ const NO_BOXES: CitationViewResponse['boxes'] = []
  */
 const OriginalPage = React.memo(function OriginalPage({ docId, page, revision, onReload, active, boxes, title, onRatio, onSelect, selected }: OriginalPageProps): React.ReactElement {
   const t = React.useContext(ViewerLocale)
+  const path = useDocumentPath(docId)
   const [status, setStatus] = useState<'waiting' | 'loading' | 'ready' | 'error'>('waiting')
   const [attempt, setAttempt] = useState(0)
   // A late match can move the citation to a loaded neighbor. Its image
@@ -594,7 +622,7 @@ const OriginalPage = React.memo(function OriginalPage({ docId, page, revision, o
     <>
       {(status === 'loading' || status === 'ready') && <img
         key={attempt}
-        src={`/knowledge/documents/${encodeURIComponent(docId)}/page-image?page=${String(page)}&revision=${revision}`}
+        src={`${path}/page-image?page=${String(page)}&revision=${revision}`}
         alt={t('viewerPageTitle').replace('{page}', String(page + 1)).replace('{title}', () => title)}
         onError={() => { release.current(); setStatus('error') }}
         onLoad={event => {
@@ -635,10 +663,13 @@ function highlightClip(tilt?: number) {
 
 export function KnowledgeOriginal({ useTabInfo }: SourceProps): React.ReactElement {
   const t = React.useContext(ViewerLocale)
+  const bridge = React.useContext(ViewerBridge)
   const info = useTabInfo()
   const params = (info.tab.navigation.params ?? {}) as OriginalParams
   const session = useViewerSession()
-  if (!session) return <p><a href="/knowledge/" target="_blank" rel="noreferrer">{t('viewerLogin')}</a></p>
+  if (!session || (bridge?.chatReaders && bridge.publicOrigin !== window.location.origin)) {
+    return <p><a href={(bridge?.publicOrigin ?? '') + '/knowledge/'} target="_blank" rel="noreferrer">{t('viewerLogin')}</a></p>
+  }
   return <CitationDocument key={JSON.stringify([session, params.href, params.page, params.chunkId])} params={params} />
 }
 
@@ -655,8 +686,10 @@ function webFrame(body: string): string {
 
 function CitationDocument({ params }: { params: OriginalParams }): React.ReactElement {
   const t = React.useContext(ViewerLocale)
-  const target = params.href === undefined ? undefined : parseTarget(params.href)
+  const bridge = React.useContext(ViewerBridge)
+  const target = params.href === undefined ? undefined : parseTarget(params.href, bridge?.publicOrigin)
   const docId = target?.docId
+  const path = useDocumentPath(docId ?? '')
   const requestedPage = params.page ?? target?.page
   const chunkId = params.chunkId ?? target?.chunkId
   const [view, setView] = useState<CitationViewResponse | undefined>()
@@ -675,7 +708,7 @@ function CitationDocument({ params }: { params: OriginalParams }): React.ReactEl
   const checkingSession = useRef<AbortController | undefined>(undefined)
   useLayoutEffect(() => () => checkingSession.current?.abort(), [])
   const verifySession = (): void => {
-    if (checkingSession.current) return
+    if (checkingSession.current || (bridge && !bridge.chatReaders)) return
     const owner = new AbortController()
     checkingSession.current = owner
     const signal = AbortSignal.any([owner.signal, AbortSignal.timeout(10_000)])
@@ -717,7 +750,7 @@ function CitationDocument({ params }: { params: OriginalParams }): React.ReactEl
       setPageWidth(0)
     }
     setError(undefined)
-    const endpoint = `/knowledge/documents/${encodeURIComponent(docId)}/citation-view?`
+    const endpoint = path + '/citation-view?'
     const preview = new AbortController()
     const show = (next: CitationViewResponse) => {
       setView(next)
@@ -777,7 +810,7 @@ function CitationDocument({ params }: { params: OriginalParams }): React.ReactEl
         if (!request.signal.aborted) setError(citationFailure(failure))
       })
     return () => { stopPreview(); request.abort() }
-  }, [docId, chunkId, requestedPage, target?.processingRevision, target?.quote, target?.quoteHint, target?.excerpt, target?.invalidPage, reload, t])
+  }, [path, docId, chunkId, requestedPage, target?.processingRevision, target?.quote, target?.quoteHint, target?.excerpt, target?.invalidPage, reload, t])
 
   const pageCount = Math.max(1, view?.pageCount ?? 0)
   const fallbackRatio = view !== undefined && view.width > 0 && view.height > 0 ? view.width / view.height : 1
@@ -934,7 +967,7 @@ function CitationDocument({ params }: { params: OriginalParams }): React.ReactEl
     )
   }
   if (view.kind === 'unsupported' || view.imageUrl === undefined || !view.revision || showText) {
-    const url = new URL(params.href!, window.location.origin)
+    const url = new URL(params.href!, bridge?.publicOrigin ?? window.location.origin)
     const readingAnotherPage = showText && view.kind !== 'unsupported' && view.kind !== 'original' && displayPage !== view.page
     if (readingAnotherPage) {
       // A chunk or quote takes precedence over the page in the transcript.
@@ -1031,15 +1064,27 @@ function CitationDocument({ params }: { params: OriginalParams }): React.ReactEl
   )
 }
 
-export function installKnowledgeSource(ctx: Context, t: Translate = english): void {
+export function installKnowledgeSource(ctx: Context, t: Translate = english, bridge?: ClientMode['bridge']): void {
+  const parseLink = (href: string) => parseTarget(href, bridge?.publicOrigin)
   ctx.inject(['sidebarRight', 'sidebarRightTabs'], scope => {
-    const sidebar = (scope as unknown as { sidebarRight: { mounted: { getSnapshot(): unknown }; openTab(kind: string, options: { params: { href: string; title: string } }): void } }).sidebarRight
+    const sidebar = (scope as unknown as { sidebarRight: { active?(): { id: string } | undefined; openTab(kind: string, options: { params: { href: string; title: string } }): void } }).sidebarRight
     const tabs = (scope as unknown as { sidebarRightTabs: { register(value: unknown): () => void } }).sidebarRightTabs
     const slots = (scope as unknown as { slots: { inject(name: string, callback: () => void): void; register(options: unknown, component: unknown): unknown } }).slots
     function registerViewer(key: string, title: () => string, Viewer: React.ComponentType<SourceProps>): void {
       scope.effect(() => tabs.register({ id: key, kind: key, title, guide: [] }))
       slots.inject('sidebar.right.pane.tab', () => slots.register({ name: 'sidebar.right.pane.tab', key },
-        (props: SourceProps) => <ViewerLocale.Provider value={t}><Viewer {...props} /></ViewerLocale.Provider>))
+        function CitationTab(props: SourceProps) {
+          const info = props.useTabInfo()
+          const tab = info.tab
+          useEffect(() => {
+            if (!tab.visible || !tab.actions) return
+            return listenForDismiss(document, foreground => !foreground && sidebar.active?.()?.id === tab.id,
+              () => tab.actions!.close())
+          }, [tab.visible, tab.id, tab.actions])
+          return <ViewerBridge.Provider value={bridge}>
+            <ViewerLocale.Provider value={t}><Viewer useTabInfo={() => info} /></ViewerLocale.Provider>
+          </ViewerBridge.Provider>
+        }))
     }
     registerViewer(TAB_ID, () => t('viewerSource'), KnowledgeSource)
     registerViewer(ORIGINAL_TAB_ID, () => t('viewerOriginal'), KnowledgeOriginal)
@@ -1052,7 +1097,7 @@ export function installKnowledgeSource(ctx: Context, t: Translate = english): vo
         const anchor = (event.target as Element)?.closest?.('a[href]')
         if (anchor === null || anchor === undefined || anchor.hasAttribute('data-knowledge-source-external')) return
         const destination = anchor.getAttribute('href') ?? ''
-        const target = parseTarget(destination)
+        const target = parseLink(destination)
         if (target === undefined) return
         if (target.chunkId === undefined) {
           // Plain original-file link: open the page image beside the chat and
@@ -1060,7 +1105,7 @@ export function installKnowledgeSource(ctx: Context, t: Translate = english): vo
           // cited passage can be highlighted on the original page.
           const previous = anchor.previousElementSibling
           const chunkAnchor = previous instanceof HTMLAnchorElement ? previous.closest('a[href*="chunk="]') : null
-          const adjacent = chunkAnchor === null ? undefined : parseTarget(chunkAnchor.getAttribute('href') ?? '')
+          const adjacent = chunkAnchor === null ? undefined : parseLink(chunkAnchor.getAttribute('href') ?? '')
           const chunkTarget = adjacent?.docId === target.docId && adjacent.processingRevision === target.processingRevision
             && adjacent.page === target.page && !adjacent.invalidPage && !target.invalidPage ? adjacent : undefined
           const href = new URL(target.href)
@@ -1110,14 +1155,14 @@ export function installKnowledgeSource(ctx: Context, t: Translate = english): vo
           entry.link.setAttribute('href', entry.supplied)
         }
       }
-      const lists = sourceLists(parseTarget)
+      const lists = sourceLists(parseLink)
       const ensureOriginalLinks = (): void => {
         if (disposed) return
         lists.refresh()
         const active = new Set<HTMLAnchorElement>()
         for (const anchor of document.querySelectorAll<HTMLAnchorElement>('a[href*="/knowledge/documents/"][href*="chunk="]')) {
           if (!(anchor instanceof HTMLAnchorElement) || anchor.hasAttribute('data-knowledge-source-external')) continue
-          const target = parseTarget(anchor.href)
+          const target = parseLink(anchor.href)
           if (!target?.chunkId) continue
           const url = new URL(target.href)
           url.searchParams.delete('chunk')
@@ -1137,7 +1182,7 @@ export function installKnowledgeSource(ctx: Context, t: Translate = english): vo
           const next = owned && owned.supplied === undefined ? owned.link.nextElementSibling : anchor.nextElementSibling
           // Updating searchParams canonicalizes escapes (including %20 to +).
           // Compare both sides in that form and keep the supplied href intact.
-          const adjacent = next instanceof HTMLAnchorElement ? parseTarget(next.href) : undefined
+          const adjacent = next instanceof HTMLAnchorElement ? parseLink(next.href) : undefined
           const candidate = adjacent && new URL(adjacent.href)
           candidate?.searchParams.sort()
           const currentHref = candidate?.href
@@ -1324,6 +1369,7 @@ export function installKnowledgeSource(ctx: Context, t: Translate = english): vo
         }
       }
       const startSetup = (): void => {
+        if (bridge) return
         if (timer === undefined) timer = setInterval(() => { void pollSetup() }, 3000)
         void pollSetup()
       }

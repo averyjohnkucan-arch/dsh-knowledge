@@ -18,7 +18,7 @@ import type { SearchHit, SearchResult } from '../src/knowledge/types.js'
 import type { Store } from '../src/knowledge/store.js'
 import { knowledgeRoute } from '../src/knowledge/http.js'
 import { KnowledgeApi } from '../src/ui/client/api.js'
-import { setAddressResolver } from '../src/knowledge/net.js'
+import { resolveFixtureHost } from './helpers/fixture-dns.js'
 import { buildAutoRetrieveMessage } from '../src/tool-knowledge/index.js'
 
 const DEFAULT_CONFIG: Config = {
@@ -2127,16 +2127,6 @@ describe('KnowledgeService', () => {
     await expect(service.addUrlDocument({ baseId: base.id, url: 'not a url' }))
       .rejects.toThrow(/invalid URL/)
   })
-
-  // These tests stub HTTP. Local DNS delays must not leave a refresh
-  // pending until the next test has installed its own fetch stub.
-  function resolveFixtureHost() {
-    setAddressResolver(async host => {
-      if (host !== 'example.com') throw new Error('Unexpected fixture host')
-      return [{ address: '93.184.216.34', family: 4 }]
-    })
-    onTestFinished(() => setAddressResolver(undefined))
-  }
 
   it('releases pending and new renames when a URL refresh pauses', async () => {
     resolveFixtureHost()

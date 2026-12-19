@@ -485,6 +485,7 @@ export type KnowledgeKey =
   | 'renameGroup'
   | 'ungrouped'
   | 'recallHistory'
+  | 'recallNoResults'
   | 'recallEmptyTitle'
   | 'recallEmptyDesc'
   | 'recallSearching'
@@ -1236,6 +1237,7 @@ export const zh: Record<KnowledgeKey, string> = {
   renameGroup: '重命名分组',
   ungrouped: '默认',
   recallHistory: '搜索历史',
+  recallNoResults: '没有匹配的片段。请尝试缩短查询或更换关键词。',
   recallEmptyTitle: '输入查询语句开始检索测试',
   recallEmptyDesc: '结果将展示匹配的文档片段和分数',
   recallSearching: '正在检索...',
@@ -1988,6 +1990,7 @@ export const en: Record<KnowledgeKey, string> = {
   renameGroup: 'Rename group',
   ungrouped: 'Default',
   recallHistory: 'Search History',
+  recallNoResults: 'No matching passages. Try a shorter query or different keywords.',
   recallEmptyTitle: 'Enter a query to start the recall test',
   recallEmptyDesc: 'Results will show matching document chunks and scores',
   recallSearching: 'Searching...',

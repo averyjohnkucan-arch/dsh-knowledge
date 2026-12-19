@@ -1226,7 +1226,7 @@ describe('desktop knowledge panel (#83)', () => {
     }
     await submit('unconfigured')
     await vi.waitFor(() => expect(doc.body.textContent).toContain('recallNotRun'))
-    expect(doc.body.textContent).not.toMatch(/recallScoreKind|recallTopScore|modeHybrid → modeLexical/)
+    expect(doc.body.textContent).not.toMatch(/recallNoResults|recallScoreKind|recallTopScore|modeHybrid → modeLexical/)
     input().focus()
     await vi.waitFor(() => expect(button('recallHistoryClear')).toBeTruthy())
     expect(historyToggle().getAttribute('aria-expanded')).toBe('true')
@@ -1240,6 +1240,7 @@ describe('desktop knowledge panel (#83)', () => {
     await submit('missing')
     await vi.waitFor(() => expect(button('recallHistoryClear')).toBeFalsy())
     await vi.waitFor(() => expect(doc.body.textContent).toContain('modeHybrid → modeLexical'))
+    expect(doc.body.textContent).toContain('recallNoResults')
     expect(doc.body.textContent).not.toMatch(/recallNotRun|recallTopScore/)
     await submit('first')
     await vi.waitFor(() => expect(doc.body.textContent).toContain('recallRerankSkipped rerank_busy'))

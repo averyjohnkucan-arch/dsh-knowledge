@@ -7,6 +7,7 @@ import { Context } from '@deepseek-ai/cordis'
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
 import { KnowledgeService } from '../src/knowledge/index.js'
+import { oneDriveEndpoints } from '../src/knowledge/onedrive-endpoints.js'
 import { knowledgeRoute } from '../src/knowledge/http.js'
 import { Config } from '../src/knowledge/config.js'
 import { knowledgeDomainSpec } from '../src/knowledge/domain.js'
@@ -74,8 +75,11 @@ async function fixture() {
   return { service, origin, owner, ownerToken, secondToken, readerToken, call, value }
 }
 
-function microsoft() {
-  const graph = 'https://graph.microsoft.com/v1.0'
+function microsoft(
+  graph = 'https://graph.microsoft.com/v1.0',
+  token = 'https://login.microsoftonline.com/common/oauth2/v2.0/token',
+  download = 'https://fixture.files.1drv.com',
+) {
   const drive = { id: 'drive', driveType: 'business', owner: { user: { displayName: 'Fixture' } } }
   const parent = (id: string) => ({ id, driveId: drive.id })
   const bound = { id: 'folder', name: 'Demo', folder: {}, parentReference: parent('root') }
@@ -83,7 +87,7 @@ function microsoft() {
   const state = {
     name: 'clearance.md', eTag: 'v1', text: 'Aster clearance is May 16, 2026.',
     visible: true, missing: false, expired: false, invalidPage: false, shortDownload: false,
-    retryPageOnce: false, accountChanged: false, grantedScope: 'Files.Read', kind: 'business',
+    retryPageOnce: false, accountChanged: false, grantedScope: 'Files.Read', kind: 'business', continuationRoot: graph,
     listingGate: undefined as (() => Promise<void>) | undefined,
     downloadGate: undefined as ((signal: AbortSignal) => Promise<void>) | undefined,
   }
@@ -98,22 +102,23 @@ function microsoft() {
       const { input } = JSON.parse(String(init?.body)) as { input: string[] }
       return Response.json({ data: input.map(() => ({ embedding: [1, 0] })) })
     }
-    if (url.origin === 'https://login.microsoftonline.com') {
+    if (url.href === token) {
+      expect(init?.redirect).toBe('manual')
       tokens.push(new URLSearchParams(String(init?.body)))
       return Response.json({ access_token: 'fixture-token', token_type: 'Bearer', expires_in: 3600, scope: state.grantedScope })
     }
-    if (url.origin === 'https://fixture.files.1drv.com') {
+    if (url.origin === download) {
       expect(new Headers(init?.headers).has('authorization')).toBe(false)
       downloads.push(url.pathname)
       if (state.downloadGate) await state.downloadGate(init!.signal!)
       return new Response(state.shortDownload ? 'x' : state.text)
     }
-    expect(url.origin).toBe('https://graph.microsoft.com')
+    expect(url.href.startsWith(graph + '/')).toBe(true)
     expect(new Headers(init?.headers).get('authorization')).toBe('Bearer fixture-token')
     expect(init?.method ?? 'GET').toBe('GET')
     requests.push(url.pathname + url.search)
     if (state.expired) return new Response(null, { status: 401 })
-    const path = decodeURIComponent(url.pathname.slice('/v1.0'.length))
+    const path = decodeURIComponent(url.pathname.slice(new URL(graph).pathname.length))
     if (path === '/me/drive') return Response.json({ ...drive, driveType: state.kind, ...(state.accountChanged && { id: 'other-drive' }) })
     if (path === '/drives/drive/root:/Demo' || path === '/drives/drive/items/folder') {
       return state.missing ? new Response(null, { status: 404 }) : Response.json(bound)
@@ -128,7 +133,7 @@ function microsoft() {
         return state.invalidPage ? new Response(null, { status: 502 }) : Response.json({ value: [sub] })
       }
       return Response.json({ value: [sub, { id: 'shortcut', name: 'Outside', remoteItem: { id: 'outside' } }],
-        '@odata.nextLink': `${graph}${children}?$skiptoken=page2` })
+        '@odata.nextLink': `${state.continuationRoot}${children}?$skiptoken=page2` })
     }
     const nested = '/drives/drive/items/folder:/Nested'
     if (path === nested) return Response.json(sub)
@@ -137,7 +142,7 @@ function microsoft() {
     const item = nested + '/' + state.name
     if (state.visible && path === item) return Response.json(file())
     if (state.visible && path === item + ':/content') {
-      return new Response(null, { status: 302, headers: { Location: 'https://fixture.files.1drv.com/download' } })
+      return new Response(null, { status: 302, headers: { Location: download + '/download' } })
     }
     return new Response(null, { status: 404 })
   })
@@ -320,4 +325,57 @@ it('backfills delegated vectors only through the authorized folder sync', async 
     expect(store.listChunks(baseId)[0]?.embedding).toEqual([1, 0])
     expect(m.downloads).toHaveLength(2)
   } finally { reindex.mockRestore() }
+})
+
+it('pins delegated authorization, paging and downloads to the configured cloud across a settings change', async () => {
+  const f = await fixture()
+  const graph = 'https://graph.microsoft.us/v1.0'
+  const token = 'https://login.microsoftonline.us/fixture/oauth2/v2.0/token'
+  const m = microsoft(graph, token, 'https://fixture.sharepoint.us')
+  m.state.grantedScope = 'https://graph.microsoft.us/Files.Read'
+  await f.service.setConfig({ sharepointBaseUrl: graph + '/', sharepointTokenUrl: token })
+  const start = new URL((await f.value('/onedrive/start', {})).url)
+  expect(start.origin + start.pathname).toBe('https://login.microsoftonline.us/fixture/oauth2/v2.0/authorize')
+  expect(start.searchParams.get('scope')).toBe(m.state.grantedScope)
+  await f.service.setConfig({ sharepointBaseUrl: '', sharepointTokenUrl: '' })
+  const callback = new URLSearchParams({ state: start.searchParams.get('state')!, code: 'fixture-code' }).toString()
+  await f.value('/onedrive/complete', { callback })
+  expect(m.tokens).toHaveLength(1)
+  await f.value('/onedrive/preview', { path: 'Demo' })
+  const { baseId } = await f.value('/onedrive/bind', {})
+  expect(await f.value('/onedrive/sync', {})).toMatchObject({ created: 1, failed: 0 })
+  expect(m.downloads).toEqual(['/download'])
+  m.state.continuationRoot = 'https://graph.microsoft.com/v1.0'
+  expect((await f.call('/onedrive/sync', {})).status).toBe(502)
+  await f.value('/onedrive/disconnect', {})
+  microsoft()
+  // Two clouds can issue the same pair of opaque IDs.
+  expect((await connect(f)).baseId).not.toBe(baseId)
+})
+
+it('rejects a Files.Read grant for another cloud before requesting Graph data', async () => {
+  const f = await fixture()
+  const m = microsoft()
+  m.state.grantedScope = 'https://graph.microsoft.us/Files.Read'
+  const { callback } = await authorize(f)
+  expect((await f.call('/onedrive/complete', { callback })).status).toBe(403)
+  expect(m.requests).toHaveLength(0)
+})
+
+it('derives login and download origins from the selected Graph root', () => {
+  const endpoints = (sharepointBaseUrl: string, sharepointTokenUrl = '') => oneDriveEndpoints({ sharepointBaseUrl, sharepointTokenUrl })
+  const dod = endpoints('https://dod-graph.microsoft.us/v1.0')
+  expect(dod?.server.token_endpoint).toBe('https://login.microsoftonline.us/common/oauth2/v2.0/token')
+  expect(dod?.acceptsDownload(new URL('https://fixture.sharepoint-mil.us/file'))).toBe(true)
+  expect(dod?.acceptsDownload(new URL('https://fixture.sharepoint.com/file'))).toBe(false)
+  const proxy = endpoints('https://fixture.invalid/gateway/graph/', 'https://identity.invalid/tenant/oauth2/v2.0/token')
+  expect(proxy?.graph).toBe('https://fixture.invalid/gateway/graph')
+  expect(proxy?.server.issuer).toBe('https://identity.invalid/tenant/v2.0')
+  expect(proxy?.scope).toBe('https://fixture.invalid/Files.Read')
+  expect(proxy?.acceptsDownload(new URL('https://fixture.invalid/file'))).toBe(true)
+  expect(proxy?.acceptsDownload(new URL('https://other.invalid/file'))).toBe(false)
+  expect(endpoints('https://graph.microsoft.us/v1.0', 'https://login.microsoftonline.com/common/oauth2/v2.0/token')).toBeUndefined()
+  expect(endpoints('http://fixture.invalid')).toBeUndefined()
+  expect(endpoints('https://fixture.invalid/v1.0?option=1')).toBeUndefined()
+  expect(endpoints('', 'https://identity.invalid/authorize')).toBeUndefined()
 })

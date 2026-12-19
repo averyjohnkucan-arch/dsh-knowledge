@@ -2,8 +2,8 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { supportsDocument } from './parse.js'
 import { readJsonResponse, readResponseBytes } from './response-body.js'
 import { SHAREPOINT_MAX_FILE_BYTES as MAX_FILE_BYTES } from './sharepoint.js'
+import { oneDriveEndpoints, type OneDriveEndpoints } from './onedrive-endpoints.js'
 
-const graph = 'https://graph.microsoft.com/v1.0'
 const itemFields = 'id,name,eTag,file,folder,deleted,root,remoteItem,package,size,parentReference'
 const maxItems = 250
 const maxPages = 100
@@ -71,9 +71,17 @@ const isLocal = (item: Item) => !item.deleted && !item.remoteItem && !item.packa
 
 /** One access token, one Graph host, one explicitly confirmed directory. */
 export class OneDriveGraph implements DelegatedOneDriveReader {
-  constructor(private readonly token: () => string, private readonly transport: typeof fetch = (...args) => fetch(...args)) {}
+  constructor(
+    private readonly token: () => string,
+    private readonly transport: typeof fetch = (...args) => fetch(...args),
+    private readonly endpoints: OneDriveEndpoints = oneDriveEndpoints()!,
+  ) {}
 
   private async request(url: string, signal: AbortSignal, redirect: RequestRedirect = 'error'): Promise<Response> {
+    const destination = new URL(url)
+    if (destination.origin !== this.endpoints.origin || destination.username || destination.password) {
+      throw new OneDriveError(502, 'Unexpected OneDrive request destination.')
+    }
     const token = this.token()
     const get = () => this.transport(url, { headers: { authorization: `Bearer ${token}` }, redirect, signal })
     let response = await get()
@@ -102,7 +110,7 @@ export class OneDriveGraph implements DelegatedOneDriveReader {
 
   async drive(signal: AbortSignal): Promise<{id:string; kind: 'personal' | 'business'; account?:string}> {
     const data = await this.json<{ id?: unknown; driveType?: unknown; owner?: { user?: { displayName?: unknown } } }>(
-      `${graph}/me/drive?$select=id,driveType,owner`, signal)
+      `${this.endpoints.graph}/me/drive?$select=id,driveType,owner`, signal)
     if (!validId(data.id) || (data.driveType !== 'personal' && data.driveType !== 'business')) {
       throw new OneDriveError(400, 'Microsoft did not return a personal or work/school OneDrive.')
     }
@@ -112,13 +120,13 @@ export class OneDriveGraph implements DelegatedOneDriveReader {
 
   async folder(driveId: string, path: unknown, signal: AbortSignal): Promise<OneDriveFolder> {
     const parts = segments(path)
-    const root = `${graph}/drives/${encodeURIComponent(driveId)}/root`
+    const root = `${this.endpoints.graph}/drives/${encodeURIComponent(driveId)}/root`
     const folderId = await this.checkPath(root, driveId, parts, undefined, signal)
     return { driveId, folderId, path: parts.join('/') }
   }
 
   private folderUrl(folder: OneDriveFolder): string {
-    return `${graph}/drives/${encodeURIComponent(folder.driveId)}/items/${encodeURIComponent(folder.folderId)}`
+    return `${this.endpoints.graph}/drives/${encodeURIComponent(folder.driveId)}/items/${encodeURIComponent(folder.folderId)}`
   }
 
   private async checkFolder(folder: OneDriveFolder, signal: AbortSignal) {
@@ -153,13 +161,13 @@ export class OneDriveGraph implements DelegatedOneDriveReader {
       // Resolve each child folder by a path anchored to the binding. The
       // canonical ID is accepted in Graph's continuation for that folder.
       const children = parts.length ? `${base}:/${encodePath(parts)}:/children` : `${base}/children`
-      const canonical = `${graph}/drives/${encodeURIComponent(folder.driveId)}/items/${encodeURIComponent(id)}/children`
+      const canonical = `${this.endpoints.graph}/drives/${encodeURIComponent(folder.driveId)}/items/${encodeURIComponent(id)}/children`
       const visited = new Set<string>()
       let next: string | undefined = `${children}?$select=${itemFields}&$top=100`
       while (next) {
         const url = new URL(next)
         const samePath = [children, canonical].some(candidate => decodeURIComponent(new URL(candidate).pathname) === decodeURIComponent(url.pathname))
-        if (url.origin !== new URL(graph).origin || !samePath || url.username || url.password || url.hash || visited.has(url.href)
+        if (url.origin !== this.endpoints.origin || !samePath || url.username || url.password || url.hash || visited.has(url.href)
           || [...url.searchParams.keys()].some(key => !['$select', '$top', '$skiptoken', '$skip'].includes(key))
           || !['$skiptoken', '$skip'].some(key => url.searchParams.has(key)) && visited.size > 0) {
           throw new OneDriveError(502, 'Microsoft returned an unexpected OneDrive continuation.')
@@ -232,8 +240,7 @@ export class OneDriveGraph implements DelegatedOneDriveReader {
       const location = response.headers.get('location')
       await response.body?.cancel().catch(() => {})
       const url = location ? URL.parse(location) : null
-      if (!url || url.protocol !== 'https:' || url.username || url.password || url.port || url.hash
-        || !/(?:^|\.)(?:1drv\.com|onedrive\.live\.com|sharepoint\.com)$/i.test(url.hostname)) {
+      if (!url || !this.endpoints.acceptsDownload(url)) {
         throw new OneDriveError(502, 'Microsoft returned an unexpected OneDrive download host.')
       }
       // Graph's signed redirect is itself the credential. Never forward the bearer token.

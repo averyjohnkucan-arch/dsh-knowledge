@@ -49,6 +49,20 @@ Use a private virtual bridge and stable private DNS for the service network. Onl
 
 Use `node deploy/infrastructure.mjs probe /path/to/infrastructure.json office` on the operator host to check TLS, KB service version and worker availability. `select FILE PROFILE` validates and writes the selection. `rollback FILE` revalidates the previous target. Distribute the same approved version to the service hosts, restart them together and recheck the original employee URL. The active settings take effect at startup. The fallback policy for actual chat choices is supplied in the foreground adapter and router allowlists. Keep both consistent with the selected profile. Research stays pinned. Do not remove a stale selection lock until no operator is changing the file.
 
+## Chat and source viewer contract
+
+Set `DSH_KNOWLEDGE_PUBLIC_ORIGIN` to the same origin on the indexer and bridge, including the port when it is nonstandard. Use an HTTPS origin or `http://127.0.0.1:PORT` for local testing. Omit the trailing slash. Keep the plugin and bridge on matching releases. The browser reads `GET /api/knowledge/research-mode` before mounting role-specific controls. Only a separate bridge returns a `bridge` object with `publicOrigin` and `chatReaders`.
+
+| Deployment | Browser behavior |
+| --- | --- |
+| Combined Harness | Library management, setup, chat activity and both source viewers use the local Knowledge service. |
+| Signed-in bridge | Open the shared gateway URL. `/knowledge/*` requests go to the indexer, including reader renewal, document access checks and viewer requests. A different browser origin cannot use the gateway's reader delegation. |
+| Private loopback bridge without reader delegation | Knowledge opens the configured KB page. The chat profile skips library management, setup and presence polling. Its loopback-only relay serves `GET` requests for `text-window`, `citation-view` and `page-image` from the configured KB. It sends no credentials, follows no redirects and cannot open a protected library. |
+
+Source and Original links target the configured public origin. An ordinary click opens a sidebar tab and retains the revision, page and quoted span. The explicit Open file action goes directly to that origin. Escape closes the active citation tab after any open menu or dialog has been dismissed.
+
+The combined reader and split reader use the same index handler. Explicit search checks visibility before ranking and again before returning evidence. A compatible local reranker may score authorized passages. Reader searches skip remote rerankers. Search and passage reads share the native renderer's 8,192-token estimate per response, shared across admitted hits with a 4,000-token ceiling per anchor. Each excerpt carries exact UTF-16 offsets into its chunk. Private storage metadata and neighboring chunks stay on the indexer. The full operator plugin also offers wider document context and configurable remote reranking. Automatic background retrieval and Deep Research use separate evidence budgets.
+
 ## Distribution
 
 ```sh

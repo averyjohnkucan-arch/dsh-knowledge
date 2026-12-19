@@ -953,6 +953,29 @@ describe('HTTP authentication and ACLs (AD mock)', () => {
     expect((adminDetail.body.value as { sourcePath?: string }).sourcePath).toBe('/srv/kb/pub.md')
   }, 30_000)
 
+  it('accepts recursive jobs before file processing and polls through the existing visibility rules', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'kb-async-tree-'))
+    const { service, root, engineeringBaseId } = await adFixture(dir)
+    cleanups.push(() => rm(dir, { recursive: true, force: true }))
+    await writeFile(join(dir, 'note.md'), '# Note\n\nasync tree evidence')
+    const cookie = await login(root, 'bob', 'bob-pw')
+    const path = `/bases/${engineeringBaseId}/import-directory-tree`
+    const send = (async: unknown) => call(root, 'POST', path, { cookie, body: { path: dir, async } })
+    expect((await send('true')).status).toBe(400)
+    const started = await send(true)
+    expect(started.status, JSON.stringify(started.body)).toBe(202)
+    const { jobId, sourceId } = started.body.value as { jobId: string; sourceId: string }
+    const poll = (token: string) => call(root, 'GET', `/import-directory/${jobId}`, { cookie: token })
+    expect((await poll(cookie)).body.value).toMatchObject({ recursiveTree: true, sourceId })
+    await service.waitForIdle()
+    // Tree jobs count directory containers as well as files.
+    expect((await poll(cookie)).body.value).toMatchObject({ done: true, cancelled: false, errors: [], imported: 2, total: 2 })
+    const reader = await poll(await login(root, 'alice', 'alice-pw'))
+    expect(reader.body.value).toMatchObject({ done: true, countsRedacted: true })
+    expect(JSON.stringify(reader.body)).not.toContain('note.md')
+    expect((await send(false)).status).toBe(200)
+  })
+
   it('hides the importing account from readers while administrators keep it', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'kb-attribution-redaction-'))
     const { service, root, engineeringBaseId } = await adFixture(dir)

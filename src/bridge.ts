@@ -18,6 +18,7 @@ import { untilAbort } from './knowledge/shared-work.js'
 import { knowledgeInstructions, lookupGuidance, researchOffer } from './tool-knowledge/tool-access.js'
 import { splitChatReaderEnabled, splitChatReaderRequired } from './knowledge/auth/chat-reader.js'
 import { observeChatReader } from './tool-knowledge/chat-reader-admission.js'
+import { registerPublicViewer } from './tool-knowledge/bridge-viewer.js'
 import { registerResearchMode } from './tool-knowledge/research-mode.js'
 
 const groundedInstructions = [
@@ -355,7 +356,12 @@ export function apply(ctx: Context) {
 }
 
 export function registerBridge(ctx: Context, socket: IndexEndpoint, origin: string) {
-  registerResearchMode(ctx)
+  const chatReaders = splitChatReaderEnabled()
+  // The combined reader also uses this tool surface, with an in-memory
+  // index handler and all management routes on the Harness origin.
+  const bridge = typeof socket === 'string' ? { publicOrigin: origin, chatReaders } : undefined
+  registerResearchMode(ctx, bridge)
+  if (bridge && !chatReaders) registerPublicViewer(ctx, origin)
   const client = new IndexClient(socket, origin)
   const grounded = process.env.DSH_KNOWLEDGE_GROUNDED === '1'
   const configured = process.env.DSH_KNOWLEDGE_CHAT_TEMPERATURE
@@ -363,7 +369,7 @@ export function registerBridge(ctx: Context, socket: IndexEndpoint, origin: stri
   if (grounded && (!Number.isFinite(temperature) || temperature < 0 || temperature > 2)) {
     throw new Error('Knowledge chat temperature must be between 0 and 2.')
   }
-  const readerFor = splitChatReaderEnabled() ? observeChatReader(ctx, origin, (id, ticket) => client.renew(id, ticket)) : undefined
+  const readerFor = chatReaders ? observeChatReader(ctx, origin, (id, ticket) => client.renew(id, ticket)) : undefined
   ctx.effect(() => () => client.dispose(), 'knowledge: disconnect from indexer')
   registerActivity(ctx)
   registerResearchTool(ctx, {

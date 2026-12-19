@@ -2,6 +2,7 @@ import { nativeOwner, withNativeOwner } from '../src/knowledge/native-scope.js'
 import { embeddingKey } from '../src/knowledge/embedding-runtime.js'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
+import { resolveFixtureHost } from './helpers/fixture-dns.js'
 import { FakeTable } from './helpers/memory-kv-table.js'
 import { Context } from '@deepseek-ai/cordis'
 import { existsSync } from 'node:fs'
@@ -1661,6 +1662,7 @@ describe('local-path import source tracking', () => {
     const service = await mount(dir)
     const store = storeOf(service)
     let markdown = '# Notes\n\n`<tag>` and $f(x)$ in the original.'
+    resolveFixtureHost()
     const fetchMock = vi.fn(async () => new Response(markdown, { headers: { 'content-type': 'text/plain; charset=utf-8' } }))
     vi.stubGlobal('fetch', fetchMock)
     try {

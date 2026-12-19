@@ -5,16 +5,10 @@ import { sourceBufferBudget } from './source-files.js'
 import { OneDriveError, OneDriveGraph, type DelegatedOneDriveReader, type OneDriveFile, type OneDriveFolder } from './onedrive-graph.js'
 import type { SessionUser } from './auth/session.js'
 import type { KnowledgeDocument } from './types.js'
-import type { SharePointSyncHost } from './sharepoint.js'
+import { DEFAULT_GRAPH_BASE_URL, type SharePointSyncHost } from './sharepoint.js'
+import { oneDriveEndpoints, type OneDriveEndpoints, type OneDriveSettings } from './onedrive-endpoints.js'
 
 export const ONE_DRIVE_CALLBACK = '/knowledge/onedrive/callback'
-const scope = 'https://graph.microsoft.com/Files.Read'
-const microsoft: oauth.AuthorizationServer = {
-  issuer: 'https://login.microsoftonline.com/common/v2.0',
-  authorization_endpoint: 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize',
-  token_endpoint: 'https://login.microsoftonline.com/common/oauth2/v2.0/token',
-}
-
 interface OAuthConfig { clientId: string; origin: string }
 
 export function oneDriveConfig(): OAuthConfig | undefined {
@@ -27,6 +21,7 @@ export function oneDriveConfig(): OAuthConfig | undefined {
 }
 
 interface SourceHost {
+  settings?(): OneDriveSettings
   bind(user: SessionUser, fingerprint: string, name: string, signal: AbortSignal): Promise<{ baseId: string; sourceId: string }>
   open(baseId: string, sourceId: string): {
     rows: readonly KnowledgeDocument[]
@@ -45,6 +40,7 @@ interface Pending {
 }
 
 interface Connection {
+  readonly endpoints: OneDriveEndpoints
   readonly user: SessionUser
   readonly controller: AbortController
   pending?: Pending
@@ -97,7 +93,8 @@ export class OneDriveConnector {
   constructor(
     private readonly host: SourceHost,
     private readonly shutdown: AbortSignal,
-    private readonly makeReader: (token: () => string) => DelegatedOneDriveReader = token => new OneDriveGraph(token),
+    private readonly makeReader: (token: () => string, endpoints: OneDriveEndpoints) => DelegatedOneDriveReader =
+      (token, endpoints) => new OneDriveGraph(token, undefined, endpoints),
   ) {
     shutdown.addEventListener('abort', () => { if (this.active) this.close(this.active) }, { once: true })
   }
@@ -122,13 +119,15 @@ export class OneDriveConnector {
 
   status(user: SessionUser): OneDriveStatus {
     const active = this.owned(user)
-    if (!active?.drive) return { enabled: !!oneDriveConfig(), phase: active ? 'authorizing' : 'idle' }
+    if (!active?.drive) return { enabled: !!oneDriveConfig() && !!oneDriveEndpoints(this.host.settings?.()), phase: active ? 'authorizing' : 'idle' }
     return { enabled: true, phase: active.binding ? 'bound' : 'connected', account: active.drive.account, kind: active.drive.kind,
       folder: active.binding?.folder.path ?? active.preview?.path, baseId: active.binding?.baseId, syncing: active.task !== undefined }
   }
 
   async start(user: SessionUser, session: AbortSignal, request: AbortSignal) {
     const config = oneDriveConfig()
+    const endpoints = oneDriveEndpoints(this.host.settings?.())
+    if (!endpoints) throw new OneDriveError(400, 'Check the OneDrive Graph and token endpoints in Knowledge settings.')
     if (!config || session.aborted) throw new OneDriveError(403, 'A signed-in Knowledge session and OneDrive configuration are required.')
     if (this.draining || this.active) throw new OneDriveError(409, 'Finish or disconnect the current OneDrive connection first.')
     request.throwIfAborted()
@@ -136,16 +135,16 @@ export class OneDriveConnector {
     const verifier = oauth.generateRandomCodeVerifier()
     const state = oauth.generateRandomState()
     const controller = new AbortController()
-    const connection: Connection = { user, controller, pending: { config, state, verifier, deadline: Date.now() + 5 * 60_000 } }
+    const connection: Connection = { user, controller, endpoints, pending: { config, state, verifier, deadline: Date.now() + 5 * 60_000 } }
     this.active = connection
     session.addEventListener('abort', () => this.close(connection), { once: true, signal: controller.signal })
     connection.expires = setTimeout(() => this.close(connection), 5 * 60_000)
     connection.expires.unref()
     try {
-      const url = new URL(microsoft.authorization_endpoint!)
+      const url = new URL(endpoints.server.authorization_endpoint!)
       url.search = new URLSearchParams({
         client_id: config.clientId, redirect_uri: config.origin + ONE_DRIVE_CALLBACK, response_type: 'code',
-        response_mode: 'fragment', scope, state, code_challenge_method: 'S256',
+        response_mode: 'fragment', scope: endpoints.scope, state, code_challenge_method: 'S256',
         code_challenge: await oauth.calculatePKCECodeChallenge(verifier), prompt: 'select_account',
       }).toString()
       AbortSignal.any([request, controller.signal]).throwIfAborted()
@@ -169,11 +168,12 @@ export class OneDriveConnector {
     connection.pending = undefined
     const signal = AbortSignal.any([connection.controller.signal, request, AbortSignal.timeout(30_000)])
     try {
+      const { server: microsoft, scope } = connection.endpoints
       const parameters = oauth.validateAuthResponse(microsoft, client, input, pending.state)
       const response = await oauth.authorizationCodeGrantRequest(microsoft, client, oauth.None(), parameters,
         pending.config.origin + ONE_DRIVE_CALLBACK, pending.verifier, { signal })
       const result = await oauth.processAuthorizationCodeResponse(microsoft, client, response)
-      if (!hasReadScope(result.scope) || result.token_type !== 'bearer' || !result.expires_in || result.expires_in <= 0) {
+      if (!hasReadScope(result.scope, scope) || result.token_type !== 'bearer' || !result.expires_in || result.expires_in <= 0) {
         throw new OneDriveError(403, 'Microsoft did not grant the expected Files.Read access.')
       }
       signal.throwIfAborted()
@@ -182,7 +182,7 @@ export class OneDriveConnector {
       connection.graph = this.makeReader(() => {
         if (!connection.token || connection.controller.signal.aborted) throw new OneDriveError(401, 'Reconnect OneDrive.')
         return connection.token
-      })
+      }, connection.endpoints)
       connection.drive = await connection.graph.drive(signal)
       signal.throwIfAborted()
       clearTimeout(connection.expires)
@@ -221,7 +221,11 @@ export class OneDriveConnector {
       const signal = AbortSignal.any([connection.controller.signal, request])
       const current = await connection.graph.folder(connection.drive.id, preview.path, signal)
       if (current.folderId !== preview.folderId) throw new OneDriveError(409, 'The OneDrive folder changed. Preview it again.')
-      const fingerprint = createHash('sha256').update(JSON.stringify([current.driveId, current.folderId])).digest('hex')
+      // Preserve existing public-cloud bindings. Independent Graph roots
+      // can reuse the same opaque drive and folder IDs.
+      const identity = [current.driveId, current.folderId]
+      if (connection.endpoints.graph !== DEFAULT_GRAPH_BASE_URL) identity.push(connection.endpoints.graph)
+      const fingerprint = createHash('sha256').update(JSON.stringify(identity)).digest('hex')
       const binding = await this.host.bind(user, fingerprint, `OneDrive · ${current.path.split('/').at(-1)}`, signal)
       signal.throwIfAborted()
       connection.binding = { ...binding, folder: current }
@@ -344,7 +348,7 @@ export class OneDriveConnector {
   }
 }
 
-function hasReadScope(value: string | undefined): boolean {
+function hasReadScope(value: string | undefined, scope: string): boolean {
   // OAuth servers may omit scope when the grant exactly matches the request.
   const granted = (value ?? scope).trim().toLowerCase().split(/\s+/)
   return granted.length === 1 && ['files.read', scope.toLowerCase()].includes(granted[0])

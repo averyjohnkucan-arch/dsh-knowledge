@@ -30,7 +30,7 @@ export interface SearchExecutionOptions {
   readonly timing?: boolean
   /** Agent-local omissions apply before reranking, context expansion and top-K. */
   readonly omitted?: ReadonlySet<string>
-  readonly rerank?: 'configured' | 'skip'
+  readonly rerank?: 'configured' | 'skip' | 'local-only'
   /** Pause keeps search available without starting an inference worker. */
   readonly lexicalOnly?: boolean
   /** Revalidate the exact publication authorized before asynchronous work. */
@@ -142,7 +142,9 @@ export class KnowledgeSearch {
     const settings = new Map(scope.map(id =>
       [id, scope.length === 1 ? defaults : this.getConfigFor(id)] as const))
     const config = sharedRerank(defaults, [...settings.values()])
-    const allowRerank = execution.rerank !== 'skip' && [...settings.values()].every(base => sameReranker(config, base))
+    const allowRerank = execution.rerank !== 'skip'
+      && (execution.rerank !== 'local-only' || config.rerankModel.trim().startsWith('local:'))
+      && [...settings.values()].every(base => sameReranker(config, base))
     const resultPolicy: SearchPolicy = {
       includesBase: id => settings.has(id),
       radius: hit => (settings.get(hit.baseId) ?? config).siblingChunks,

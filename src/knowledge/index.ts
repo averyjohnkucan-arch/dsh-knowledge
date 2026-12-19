@@ -642,6 +642,7 @@ export class KnowledgeService extends Service {
   private readonly storeReady: Promise<void>
   private resolveStore: () => void = () => {}
   private readonly jobs = new Map<string, BackgroundJob>()
+  private readonly treeProgress = new Map<string, DirectorySyncItem[]>()
   /** Bases whose delete has begun. A boot-resumed import must not start (or
    *  queue) after this is set; the eventual delete would otherwise wait behind
    *  hours of work it is about to discard. */
@@ -797,6 +798,7 @@ export class KnowledgeService extends Service {
       logger: ctx.logger,
     })
     this.oneDrive = new OneDriveConnector({
+      settings: () => this.getConfig(),
       bind: async (user, fingerprint, name, signal) => {
         const store = this.requireStore()
         const existing = store.listBases().find(base => base.config?.ownerId === user.id && base.config.sharepoint?.delegated === fingerprint)
@@ -5118,7 +5120,12 @@ export class KnowledgeService extends Service {
    *  reindex job id must not resolve here (the two routes share one job map). */
   directoryImportStatus(jobId: string): BackgroundJob | undefined {
     const job = this.waitingForSignIn.get(jobId)?.status ?? this.jobs.get(jobId)
-    return job?.kind === 'directory' ? job : undefined
+    if (job?.kind !== 'directory') return
+    const items = this.treeProgress.get(jobId)
+    if (!items || job.done) return job
+    const counts = directoryCounts(items)
+    return { ...job, total: items.length, current: items.at(-1)?.relativePath ?? '',
+      imported: counts.created + counts.updated, skipped: counts.unchanged + counts.deleted, failed: counts.failed }
   }
 
   /** A saved job may still be waiting behind startup recovery, a processing
@@ -5469,6 +5476,43 @@ export class KnowledgeService extends Service {
     return this.withDirectorySyncLock(baseId, () => this.importDirectoryTreeUnlocked(baseId, path, parentDirectoryId, undefined, importedBy))
   }
 
+  /** Resolve after the durable checkpoint, before parsing the first file.
+   * Reuse the ordinary directory lock, cancellation and recovery identity. */
+  startDirectoryTreeImport(baseId: string, path: string, importedBy: string): Promise<{ jobId: string; sourceId: string }> {
+    this.assertProcessingActive()
+    this.pruneJobs()
+    const job: BackgroundJob = { baseId, importedBy, kind: 'directory', recursiveTree: true,
+      startedAt: Date.now(), cancelled: false, done: false, current: '', total: 0, imported: 0, skipped: 0, errors: [] }
+    return new Promise((resolve, reject) => {
+      let admitted: string | undefined
+      const started = (jobId: string, sourceId: string, items: DirectorySyncItem[]) => {
+        admitted = jobId
+        Object.assign(job, { sourceId })
+        this.jobs.set(jobId, job)
+        this.treeProgress.set(jobId, items)
+        resolve({ jobId, sourceId })
+      }
+      void this.processingGate.withJob(job, () => this.withDirectorySyncLock(baseId, () =>
+        this.importDirectoryTreeUnlocked(baseId, path, undefined, undefined, importedBy, started)))
+        .then(result => {
+          Object.assign(job, treeJobCounts(result.sync))
+          job.errors = [...result.errors]
+          job.partial = result.sync.status === 'partial' || result.errors.length > 0
+        }, error => {
+          if (!admitted) return reject(error)
+          if (!job.cancelled) {
+            job.partial = true
+            job.errors.push({ file: '.', error: safeIndexingErrorMessage(error instanceof Error ? error.message : String(error)) })
+          }
+        }).finally(() => {
+          if (!admitted) return
+          this.treeProgress.delete(admitted)
+          job.done = true
+          this.notifyJobCompletion(this.waitingForSignIn.get(admitted)?.status ?? this.jobs.get(admitted) ?? job)
+        }).catch(error => this.ctx.logger.warn('knowledge: directory import completion failed', error))
+    })
+  }
+
   /** A manual retry may outlive the process that hit the quota. Only
    * supersede that source, importer and admission policy, never unrelated
    * interruptions or a scan of a replacement mount. */
@@ -5508,6 +5552,7 @@ export class KnowledgeService extends Service {
     parentDirectoryId?: string,
     resume?: { jobId: string; attempts: number; startedAt: number },
     importedBy?: string,
+    admitted?: (jobId: string, sourceId: string, items: DirectorySyncItem[]) => void,
   ): Promise<DirectoryImportResult> {
     // One shared reservation for the root row and every file/directory below
     // it. Seeking it before the root is created means a limit too small for
@@ -5539,6 +5584,7 @@ export class KnowledgeService extends Service {
       throw error
     }
     const items: DirectorySyncItem[] = []
+    admitted?.(jobId, prepared.root.id, items)
     try {
       if (this.jobs.get(jobId)?.explicitCancel) throw new DOMException('Processing cancelled.', 'AbortError')
       const recovery: { block?: ResumeRecord['quotaBlock'] } = {}

@@ -12,6 +12,7 @@ import { IndexClient } from '../src/bridge.js'
 import { exchange, serveIndex } from '../src/tool-knowledge/index-channel.js'
 import { chatReaderCookie, promptReaderCookie } from '../src/knowledge/auth/chat-reader.js'
 import type { SessionUser } from '../src/knowledge/auth/session.js'
+import { SearchReranker } from '../src/knowledge/search-rerank.js'
 import { indexHandler } from '../src/tool-knowledge/index-host.js'
 import { modelDecisions, render as renderResearch } from '../src/tool-knowledge/research-tool.js'
 import { runResearch, type ResearchReport, type ResearchTurn } from '../src/tool-knowledge/research.js'
@@ -379,6 +380,35 @@ describe('durable standalone research', () => {
       await rm(dir, { recursive: true, force: true })
     }
   }, 20000)
+
+  it('keeps later evidence within the search budget and admits only a local reader reranker', async () => {
+    enable()
+    const dir = await mkdtemp(join(tmpdir(), 'kb-reader-excerpts-'))
+    const { ctx, knowledge } = await profile(join(dir, 'db.sqlite'), fakeDomain(), async function* () {})
+    const client = new IndexClient(indexHandler(ctx), origin)
+    const rerank = vi.spyOn(SearchReranker.prototype, 'apply')
+      .mockImplementation(async (_db, _config, _query, hits) => ({ hits: [...hits], reranked: false }))
+    try {
+      const base = await knowledge.createBase({ name: 'Records', config: { chunkSize: 6000, smartChunk: false } })
+      const text = 'invoices ' + 'ordinary prose '.repeat(142) + 'end of record'
+      await knowledge.addTextDocument({ baseId: base.id, title: 'Ledger', content: text })
+      await knowledge.waitForIdle()
+      await client.watch('policy', 'message', undefined, vi.fn(), ticket(knowledge))
+      for (const model of ['remote-rerank', 'local:example']) {
+        await knowledge.setConfig({ rerankModel: model })
+        const value = await client.request('policy', AbortSignal.timeout(8000), { kind: 'search', query: 'invoices' })
+        expect(value).toContain(text)
+        expect(value).toContain('; span=0-' + text.length + ']')
+        expect(estimateContextTokens(String(value))).toBeLessThanOrEqual(ToolKnowledge.SEARCH_RENDER_MAX_TOKENS)
+        expect(rerank.mock.calls.at(-1)?.[5]).toBe(model.startsWith('local:'))
+      }
+    } finally {
+      rerank.mockRestore()
+      client.dispose()
+      await ctx.fiber.dispose()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
 
   it.runIf(process.platform !== 'win32')('delivers identical reader evidence over in-process and split channels', async () => {
     enable()

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -144,4 +144,11 @@ test('rejects a tampered or partial backup and leaves an existing target intact'
   await writeFile(keep, 'existing state')
   assert.throws(() => command('restore', backupPath, target), /EEXIST/)
   assert.equal(await readFile(keep, 'utf8'), 'existing state')
+})
+
+test('backup invoked through a symlink executes the command', { skip: process.platform === 'win32' }, async t => {
+  const root = await temporary(t)
+  const link = join(root, 'backup.mjs')
+  await symlink(cli, link)
+  assert.throws(() => execFileSync(process.execPath, [link], { stdio: 'pipe' }), /Usage: node deploy\/backup/)
 })

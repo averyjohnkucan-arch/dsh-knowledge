@@ -128,6 +128,7 @@ export function SidebarKnowledgeAction(props: {
   t: Translate
   wide: boolean
   api?: KnowledgeApi
+  publicOrigin?: string
 }): JSX.Element {
   const [reader, setReader] = useState('')
   useEffect(() => watchWorkspace(), [])
@@ -164,7 +165,7 @@ export function SidebarKnowledgeAction(props: {
           ...(props.wide ? {} : style.sidebarActionRail),
           ...(open ? style.sidebarActionActive : {}),
         }}
-        onClick={() => props.store.toggle()}
+        onClick={() => props.publicOrigin ? window.open(props.publicOrigin + '/knowledge/', '_blank', 'noopener,noreferrer') : props.store.toggle()}
         title={props.t('nav')}
         aria-label={props.t('nav')}
       >
@@ -1794,7 +1795,7 @@ function KnowledgeWorkspace(props: {
 
       <Toasts toasts={toasts} onDismiss={dismissToast} />
 
-      <div style={style.body}>
+      <div style={style.body} className="kb-library">
         <aside style={{ ...style.sidebar, width: navWidth }} className="kb-scroll">
           <input
             style={style.input}
@@ -1886,7 +1887,7 @@ function KnowledgeWorkspace(props: {
           ) : (
             <>
               {/* Detail header: name + 召回测试 / 设置 (Cherry Studio DetailHeader) */}
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                 <span style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
                   <span style={{ ...style.baseAvatar, background: avatarColor(selectedBase.name), width: 26, height: 26, fontSize: 12 }}>
                     {avatarInitial(selectedBase.name)}
@@ -2096,7 +2097,7 @@ function KnowledgeWorkspace(props: {
                       </div>
                     )}
                     {canManage && (someChecked || allChecked) ? (
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                         <span style={{ fontSize: 13, fontWeight: 600 }}>{t('selected')} {checkedDocs.length}
                           {overBulkLimit && <span role="alert" style={{ color: C.danger }}> {t('bulkLimit').replace('{count}', MAX_BULK_ROOTS.toLocaleString())}</span>}
                         </span>
@@ -2215,8 +2216,8 @@ function KnowledgeWorkspace(props: {
                           )
                         )
                       : (
-                          <div style={{ marginTop: 8 }}>
-                            <div style={style.tableHeadRow}>
+                          <div style={{ marginTop: 8 }} className="kb-document-list">
+                            <div className="kb-document-grid" style={style.tableHeadRow}>
                               {canManage ? <Checkbox checked={allChecked} indeterminate={someChecked} onChange={() => toggleAll()} ariaLabel={t('selectAll')} /> : <span />}
                               <span>{t('baseName')}</span>
                               <span>{t('type')}</span>
@@ -2227,7 +2228,7 @@ function KnowledgeWorkspace(props: {
                             {renderedDocuments.map(doc => (
                               <div
                                 key={doc.id}
-                                className="kb-row"
+                                className="kb-row kb-document-grid"
                                 style={style.tableRow}
                                 onClick={() => doc.sourceType === 'directory' ? drillIntoDirectory(doc.id) : void openDocument(doc.id, 'preview')}
                                 onContextMenu={(e) => { e.preventDefault(); setContextMenu({ x: e.clientX, y: e.clientY, doc }) }}
@@ -2867,6 +2868,9 @@ function RecallPanel(props: {
             {result.rerank?.status === 'applied' && <span>{t('reranked')} · {result.rerank.elapsedMs ?? 0}ms</span>}
             {topScore !== null && <span>{t('recallTopScore')}: {topScore.toFixed(3)}</span>}
           </div>
+          {!noSearch && result.hits.length === 0 && (
+            <div role="status" style={style.empty}>{t('recallNoResults')}</div>
+          )}
           {result.hits.map((hit, index) => (
             <RecallResultCard key={hit.chunkId} hit={hit} index={index} t={t} query={result.query} />
           ))}
@@ -2908,11 +2912,11 @@ function RecallResultCard(props: { hit: SearchHit; index: number; t: Translate; 
   }
   return (
     <div style={{ border: `1px solid ${C.border}`, borderRadius: 8, background: C.surface, marginBottom: 8 }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 10px' }}>
+      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, padding: '6px 10px' }}>
         <span style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 20, height: 20, borderRadius: 6, background: C.surface2, color: C.muted, fontSize: 12, flexShrink: 0 }}>{index + 1}</span>
-        <span style={{ display: 'flex', alignItems: 'center', gap: 4, flex: 1, minWidth: 0 }}>
+        <span style={{ display: 'flex', alignItems: 'center', gap: 4, flex: '1 1 160px', minWidth: 0 }}>
           <IconBook size={13} color={C.muted} />
-          <span style={{ fontSize: 12, color: C.muted, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          <span style={{ fontSize: 12, color: C.muted, overflowWrap: 'anywhere' }}>
             {href ? <a href={href} target="_blank" rel="noreferrer">{hit.documentTitle}</a> : hit.documentTitle}
           </span>
           <span style={{ fontSize: 12, color: C.muted, flexShrink: 0 }}>#{hit.index + 1}</span>
@@ -3245,16 +3249,16 @@ function DocumentDetailPanel(props: {
   })
   return (
     <div style={style.card}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10 }}>
+      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, marginBottom: 10 }}>
         <button className="kb-row" style={style.button} onClick={props.onBack}>← {t('back')}</button>
         <span style={docIconStyle(visual.color)}><DocIcon size={16} color={visual.color} /></span>
-        <span style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
-          <span style={{ ...style.docTitle, display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+        <span style={{ flex: '1 1 180px', minWidth: 0, display: 'flex', flexDirection: 'column' }}>
+          <span style={{ ...style.docTitle, overflowWrap: 'anywhere' }}>
             {doc.title}
           </span>
           <span style={style.docMeta}>{doc.chunkCount}{t('chunkCount')} · {doc.charCount?.toLocaleString() ?? '—'} {t('statsChars')}</span>
         </span>
-        <span style={{ display: 'flex', gap: 2, background: C.surface2, borderRadius: 8, padding: 2, flexShrink: 0 }}>
+        <span style={{ display: 'flex', flexWrap: 'wrap', gap: 2, background: C.surface2, borderRadius: 8, padding: 2 }}>
           <button className="kb-row" style={tabStyle(mode === 'preview')} onClick={() => setMode('preview')}>{t('preview')}</button>
           <button className="kb-row" style={tabStyle(mode === 'chunks')} onClick={() => setMode('chunks')}>{t('chunks')} ({doc.chunkCount})</button>
           {doc.processing ? <button className="kb-row" style={tabStyle(mode === 'evidence')} onClick={() => setMode('evidence')}>{t('evidence')}</button> : null}
@@ -3346,8 +3350,8 @@ function DocumentDetailPanel(props: {
                   <div key={chunk.id} style={{ border: `1px solid ${C.border}`, borderRadius: 8, marginBottom: 8, background: C.surface }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 10px', borderBottom: `1px solid ${C.border}` }}>
                       <span style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', minWidth: 20, height: 20, padding: '0 6px', borderRadius: 5, background: C.accent, color: 'var(--dsw-alias-label-primary-foreground, #fff)', fontSize: 11, fontWeight: 600 }}>{chunk.index + 1}</span>
-                      <span style={{ flex: 1, minWidth: 0, fontSize: 11, color: C.muted, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {chunk.heading !== undefined ? chunk.heading : ''}
+                      <span style={{ flex: 1, minWidth: 0, fontSize: 11, color: C.muted, overflowWrap: 'anywhere' }}>
+                        {chunk.heading}
                       </span>
                       <span style={{ fontSize: 11, color: C.muted, flexShrink: 0 }}>{estimateTokens(chunk.text)} tokens</span>
                       <button

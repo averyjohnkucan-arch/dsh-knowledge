@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 import { createHash } from 'node:crypto'
-import { constants, createWriteStream } from 'node:fs'
+import { constants, createWriteStream, existsSync, realpathSync } from 'node:fs'
 import { copyFile, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
 
 const ownerLock = 'server-owner.sqlite'
 const databaseName = 'knowledge-chunks.sqlite'
@@ -262,7 +262,10 @@ export async function restoreBackup(snapshot, destination) {
   }
 }
 
-if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+// Some installers expose the executable through a symlink. Older Node
+// versions can report the unresolved link in argv and its target in ESM.
+if (import.meta.main ?? (process.argv[1] && existsSync(process.argv[1]) &&
+  realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)))) {
   const [command, source, destination, ...rest] = process.argv.slice(2)
   try {
     if (rest.length || !source || (command === 'verify' ? destination : !destination)

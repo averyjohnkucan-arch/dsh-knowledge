@@ -8,6 +8,7 @@ interface Snapshot {
 }
 
 interface Props {
+  chatReaders?: boolean
   useSession<T>(select: (snapshot: Snapshot) => T): T
   useInput<T>(select: (input: { phase: string }) => T): T
 }
@@ -22,7 +23,7 @@ function send(session: string, page: string, sequence: number, action: 'submit' 
 }
 
 /** Track page closure separately from tab visibility and explicit Harness Stop. */
-export function ChatView({ useSession, useInput }: Props) {
+export function ChatView({ useSession, useInput, chatReaders }: Props) {
   const session = useSession(s => s.sessionId)
   const running = useSession(s => s.running)
   const submissions = useSession(s => s.pendingSubmissions)
@@ -33,6 +34,7 @@ export function ChatView({ useSession, useInput }: Props) {
   const visible = useRef<string | undefined>(undefined)
   visible.current = active ? session : undefined
   useEffect(() => {
+    if (!chatReaders) return
     let timer: number | undefined
     let pending: AbortController | undefined
     let unsupported = false
@@ -75,7 +77,7 @@ export function ChatView({ useSession, useInput }: Props) {
     document.addEventListener('visibilitychange', wake)
     void refresh()
     return () => { document.removeEventListener('visibilitychange', wake); stop(); clear() }
-  }, [])
+  }, [chatReaders])
   useEffect(() => {
     if (!active || !session || !globalThis.crypto?.randomUUID) return
     const key = page.current = crypto.randomUUID()
