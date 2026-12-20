@@ -438,12 +438,15 @@ describe('adversarial regressions (round 3)', () => {
       expect(ack2.run).not.toBe(ack1.run)
 
       // Closing first socket must NOT clear the active second watcher.
+      // Match exchange(): Node 22 does not destroy the peer of a duplexPair.
       c1.destroy()
+      s1.destroy()
       await p1.catch(() => {})
       client2.send({ kind: 'ping' })
       expect((await client2.read()).kind).toBe('pong')
 
       c2.destroy()
+      s2.destroy()
       await p2.catch(() => {})
     } finally {
       await ctx.fiber.dispose()

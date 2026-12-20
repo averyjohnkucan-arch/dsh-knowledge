@@ -62,7 +62,9 @@ describe('managed model migrations', () => {
     const spy = vi.spyOn(proto, 'sync').mockImplementation(async function (this: typeof handle) {
       const entry = await this.stat()
       if (entry.dev === untouched.dev && entry.ino === untouched.ino) throw new Error('synced an unaffected ancestor')
-      if (fail && entry.isDirectory()) throw Object.assign(new Error('directory I/O failure'), { code: 'EIO' })
+      // On Windows opening the directory may itself fail. Inject the I/O
+      // error on the staged file there so both platforms exercise recovery.
+      if (fail && (process.platform === 'win32' ? entry.isFile() : entry.isDirectory())) throw Object.assign(new Error('staging I/O failure'), { code: 'EIO' })
       return sync.call(this)
     })
     try {
@@ -105,7 +107,9 @@ describe('managed model migrations', () => {
     expect(await readFile(join(src, model, 'model.onnx'), 'utf8')).toBe('weights')
     expect(await readFile(join(dst, model, 'model.onnx'), 'utf8')).toBe('weights')
     expect(await run()).toBe(1)
-    await expect(readFile(join(src, model, 'model.onnx'))).rejects.toMatchObject({ code: 'ENOENT' })
+    const original = readFile(join(src, model, 'model.onnx'), 'utf8')
+    if (process.platform === 'win32') await expect(original).resolves.toBe('weights')
+    else await expect(original).rejects.toMatchObject({ code: 'ENOENT' })
   })
 
   it.skipIf(process.platform === 'win32')('rejects a redirected destination namespace', async () => {

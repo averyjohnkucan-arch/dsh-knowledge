@@ -47,7 +47,8 @@ async function digest(path: string) {
  * errors still stop the switch. The caller retains originals on a false result. */
 async function syncPath(path: string, directory: boolean): Promise<boolean> {
   try {
-    const handle = await open(path, 'r')
+    // Windows FlushFileBuffers needs write access to the staged file.
+    const handle = await open(path, process.platform === 'win32' && !directory ? 'r+' : 'r')
     try { await handle.sync() } finally { await handle.close() }
     return true
   } catch (error) {

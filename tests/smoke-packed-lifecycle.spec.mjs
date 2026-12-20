@@ -15,6 +15,8 @@ class FakeChild extends EventEmitter {
   kill = vi.fn()
 }
 
+const freshProfile = JSON.stringify({ ok: true, value: { mode: 'local', signedIn: false, bootstrap: true } })
+
 const removedManifest = {
   dependencies: {},
   dsh: { profile: { bundles: ['@deepseek-ai/dsh-base'] } },
@@ -22,7 +24,7 @@ const removedManifest = {
 
 describe('packed smoke process lifecycle', () => {
   it('refuses an already-ready server before launching a second host on the same port', async () => {
-    const other = createServer((_req, res) => res.end('{"ok":true,"value":[]}'))
+    const other = createServer((_req, res) => res.end(freshProfile))
     await new Promise((resolve, reject) => other.once('error', reject).listen(0, '127.0.0.1', resolve))
     const port = other.address().port
     try {
@@ -60,7 +62,7 @@ describe('packed smoke process lifecycle', () => {
     const child = new FakeChild()
     const fetchImpl = vi.fn(async () => {
       child.exitCode = 1
-      return { ok: true, text: async () => '{"ok":true,"value":[]}' }
+      return { ok: true, text: async () => freshProfile }
     })
     await expect(waitForKnowledge(31879, child, () => 'HMR failed', { fetchImpl }))
       .rejects.toThrow('DSH exited during startup (1)\n\nHMR failed')
@@ -72,7 +74,7 @@ describe('packed smoke process lifecycle', () => {
     vi.useFakeTimers()
     try {
       const child = new FakeChild()
-      const fetchImpl = vi.fn(async () => ({ ok: true, text: async () => '{"ok":true,"value":[]}' }))
+      const fetchImpl = vi.fn(async () => ({ ok: true, text: async () => freshProfile }))
       let settled = false
       const result = waitForKnowledge(31879, child, () => '', {
         fetchImpl, stableMs: 1_000, pollMs: 250,
@@ -82,6 +84,7 @@ describe('packed smoke process lifecycle', () => {
       await vi.advanceTimersByTimeAsync(250)
       await result
       expect(fetchImpl).toHaveBeenCalledTimes(5)
+      expect(fetchImpl).toHaveBeenCalledWith('http://127.0.0.1:31879/knowledge/auth/status', expect.anything())
       expect(child.listenerCount('error')).toBe(0)
     } finally {
       vi.useRealTimers()
@@ -92,9 +95,9 @@ describe('packed smoke process lifecycle', () => {
     vi.useFakeTimers()
     try {
       const child = new FakeChild()
-      const fetchImpl = vi.fn(async () => ({ ok: true, text: async () => '{"ok":true,"value":[]}' }))
+      const fetchImpl = vi.fn(async () => ({ ok: true, text: async () => freshProfile }))
       fetchImpl.mockRejectedValueOnce(new Error('not listening'))
-      fetchImpl.mockResolvedValueOnce({ ok: true, text: async () => '{"ok":true,"value":[]}' })
+      fetchImpl.mockResolvedValueOnce({ ok: true, text: async () => freshProfile })
       fetchImpl.mockResolvedValueOnce({ ok: false, status: 503, text: async () => 'starting' })
       let settled = false
       const result = waitForKnowledge(31879, child, () => '', {

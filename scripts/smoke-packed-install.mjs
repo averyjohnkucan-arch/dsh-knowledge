@@ -69,11 +69,12 @@ export async function waitForKnowledge(port, child, logs, options = {}) {
       assertRunning()
       let ready = false
       try {
-        const response = await fetchImpl(`http://127.0.0.1:${port}/knowledge/bases`, { signal: AbortSignal.timeout(2_000) })
+        const response = await fetchImpl(`http://127.0.0.1:${port}/knowledge/auth/status`, { signal: AbortSignal.timeout(2_000) })
         const body = await response.text()
         if (response.ok) {
           const parsed = JSON.parse(body)
-          ready = parsed?.ok === true && Array.isArray(parsed.value)
+          ready = parsed?.ok === true && parsed.value?.mode === 'local'
+            && parsed.value.signedIn === false && parsed.value.bootstrap === true
           if (!ready) lastError = `unexpected response: ${body.slice(0, 500)}`
         } else {
           lastError = `HTTP ${response.status}: ${body.slice(0, 500)}`
@@ -95,6 +96,10 @@ export async function waitForKnowledge(port, child, logs, options = {}) {
   } finally {
     child.removeListener('error', onError)
   }
+}
+
+function redactSetupToken(output) {
+  return output.replace(/(first-run admin setup token: )\S+/gi, '$1[redacted]')
 }
 
 async function main() {
@@ -168,7 +173,11 @@ async function main() {
       child.stdout?.on('data', chunk => { output += chunk.toString() })
       child.stderr?.on('data', chunk => { output += chunk.toString() })
       child.once('error', error => { output += `\nspawn error: ${error.message}` })
-      await waitForKnowledge(port, child, () => output)
+      await waitForKnowledge(port, child, () => redactSetupToken(output))
+      const bases = await fetch(`http://127.0.0.1:${port}/knowledge/bases`, { signal: AbortSignal.timeout(2_000) })
+      if (bases.status !== 401 || (await bases.json())?.error?.code !== 'unauthorized') {
+        throw new Error(`Expected the fresh profile to require sign-in for /knowledge/bases (HTTP ${bases.status})`)
+      }
     } finally {
       try {
         await terminateProcessTree(child, SHUTDOWN_TIMEOUT_MS)
@@ -203,7 +212,7 @@ async function main() {
     }
     console.log('official DSH remove round-trip passed')
   } catch (error) {
-    if (output !== '') console.error(`\n--- captured DSH output ---\n${output}`)
+    if (output !== '') console.error(`\n--- captured DSH output ---\n${redactSetupToken(output)}`)
     throw error
   } finally {
     if (cleanupPending) console.error(`Process cleanup unconfirmed. Preserved temporary profile at ${root}`)

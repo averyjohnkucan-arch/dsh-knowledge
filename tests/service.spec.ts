@@ -2711,6 +2711,10 @@ describe('KnowledgeService', () => {
     }
   })
 
+  // Windows cannot fsync directories through Node. The migration keeps its
+  // source on filesystems where directory durability cannot be confirmed.
+  const retainsOriginals = process.platform === 'win32'
+
   it('migrates local models to a new cache directory and switches the config', async () => {
 
     const tmp = await mkdtemp(join(tmpdir(), 'kb-migrate-'))
@@ -2726,7 +2730,7 @@ describe('KnowledgeService', () => {
       expect(result.moved).toBe(2)
       expect(existsSync(join(to, 'fake-model', 'model.onnx'))).toBe(true)
       expect(existsSync(join(to, 'ocr', 'ppocrv5_dict.txt'))).toBe(true)
-      expect(existsSync(join(from, 'fake-model'))).toBe(false)
+      expect(existsSync(join(from, 'fake-model'))).toBe(retainsOriginals)
       expect(service.getConfig().localModelCacheDir).toBe(resolve(to))
     } finally {
       await rm(tmp, { recursive: true, force: true })
@@ -2781,9 +2785,9 @@ describe('KnowledgeService', () => {
       expect(existsSync(join(to, 'onnx-community', 'Qwen3-Embedding-0.6B-ONNX', 'onnx', 'model_quantized.onnx'))).toBe(true)
       expect(existsSync(join(to, 'Xenova', 'bge-small-zh-v1.5', 'onnx', 'model_quantized.onnx'))).toBe(true)
       expect(existsSync(join(to, 'ocr', 'ppocrv5_det.onnx'))).toBe(true)
-      expect(existsSync(join(from, 'onnx-community'))).toBe(false)
-      expect(existsSync(join(from, 'Xenova'))).toBe(false)
-      expect(existsSync(join(from, 'ocr'))).toBe(false)
+      expect(existsSync(join(from, 'onnx-community'))).toBe(retainsOriginals)
+      expect(existsSync(join(from, 'Xenova'))).toBe(retainsOriginals)
+      expect(existsSync(join(from, 'ocr'))).toBe(retainsOriginals)
       expect(service.getConfig().localModelCacheDir).toBe(resolve(to))
     } finally {
       await rm(tmp, { recursive: true, force: true })
@@ -2829,21 +2833,25 @@ describe('KnowledgeService', () => {
     writeFileSync(join(sub, 'ocr', 'ppocrv5_det.onnx'), 'x')
     const service = await mountService(new Context(), { localModelCacheDir: sub })
     try {
-      // sub → parent (target dir empties, models land in the parent)
+      // sub → parent
       const up = await service.migrateLocalModels(parent)
       expect(up.moved).toBe(2)
       expect(existsSync(join(parent, 'fake-model', 'model.onnx'))).toBe(true)
       expect(existsSync(join(parent, 'ocr', 'ppocrv5_det.onnx'))).toBe(true)
-      expect(existsSync(join(sub, 'fake-model'))).toBe(false)
+      expect(existsSync(join(sub, 'fake-model'))).toBe(retainsOriginals)
       expect(service.getConfig().localModelCacheDir).toBe(resolve(parent))
-      // parent → sub (back): the now-empty target dir is dot-skipped, the
-      // models move home, nothing is duplicated or lost.
+      if (retainsOriginals) {
+        // A retained backup must never be overwritten by the reverse move.
+        await expect(service.migrateLocalModels(sub)).rejects.toThrow(/already exists/)
+        await rename(sub, join(tmp, 'backup'))
+      }
+      // Move back into the original location once it is clear.
       const down = await service.migrateLocalModels(sub)
       expect(down.moved).toBe(2)
       expect(existsSync(join(sub, 'fake-model', 'model.onnx'))).toBe(true)
       expect(existsSync(join(sub, 'ocr', 'ppocrv5_det.onnx'))).toBe(true)
-      expect(existsSync(join(parent, 'fake-model'))).toBe(false)
-      expect(existsSync(join(parent, 'ocr'))).toBe(false)
+      expect(existsSync(join(parent, 'fake-model'))).toBe(retainsOriginals)
+      expect(existsSync(join(parent, 'ocr'))).toBe(retainsOriginals)
       expect(service.getConfig().localModelCacheDir).toBe(resolve(sub))
     } finally {
       await rm(tmp, { recursive: true, force: true })
@@ -2874,7 +2882,7 @@ describe('KnowledgeService', () => {
         expect(existsSync(join(to, 'fake-model', 'model.onnx'))).toBe(true)
         expect(existsSync(join(to, 'models2'))).toBe(false)
         expect(existsSync(join(from, 'models2'))).toBe(true)
-        expect(existsSync(join(from, 'fake-model'))).toBe(false)
+        expect(existsSync(join(from, 'fake-model'))).toBe(retainsOriginals)
       } finally {
         await rm(tmp, { recursive: true, force: true })
 

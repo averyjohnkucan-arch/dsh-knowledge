@@ -93,6 +93,12 @@ jobs:
         run: node scripts/verify-build-policy.mjs
       - run: pnpm install --frozen-lockfile
       - run: npm run typecheck
+      # On a fresh macOS image the first call to Apple's Python shim can
+      # exceed the calculator's 2.5 s process limit. Check the exact isolated
+      # interpreter first, leaving the time limit in force for calculations.
+      - name: Check system Python for the isolated calculator
+        if: runner.os == 'macOS'
+        run: env -i PATH=/usr/bin:/bin:/usr/local/bin /usr/bin/python3 -I -S -c 'import ast, json, math, operator, statistics'
       - run: npm test
       - run: npm run build
       - name: Standalone KB, TLS gateway, offline restore and inference fixtures

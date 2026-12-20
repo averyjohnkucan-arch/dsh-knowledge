@@ -73,6 +73,8 @@ async function mountService(patch: Partial<Config>): Promise<KnowledgeService> {
   const dir = await mkdtemp(join(tmpdir(), 'kb-auth-http-store-'))
   cleanups.push(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }))
   const ctx = new Context()
+  // Close the SQLite handles before removing the temporary store on Windows.
+  cleanups.push(async () => { await ctx.fiber.dispose() })
   ctx.provide('webServer', fakeWebServer())
   ctx.provide('storageDomain', { open: async () => fakeDomain() })
   await ctx.plugin(KnowledgeService, config({ ...patch, chunkStorePath: join(dir, 'chunks.sqlite') }))

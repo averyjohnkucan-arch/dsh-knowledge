@@ -6,6 +6,7 @@
 // Vectors encode the first integer in the text, so tests can assert that
 // results come back in caller order.
 import { appendFileSync, writeFileSync } from 'node:fs'
+import { basename } from 'node:path'
 
 const device = process.argv[3] ?? 'cpu'
 const logFile = process.env.FAKE_EMBED_LOG
@@ -20,7 +21,7 @@ if (device === 'cpu' && process.env.FAKE_EMBED_FAIL_FIRST_CPU && pidFile) {
 }
 if (process.env.FAKE_EMBED_DISABLE_DEVICE === device) process.exit(2)
 if (device === 'main' && process.env.FAKE_EMBED_FAIL_MODEL_BASENAME !== undefined
-  && process.argv[2]?.split('/').at(-1) === process.env.FAKE_EMBED_FAIL_MODEL_BASENAME) process.exit(2)
+  && basename(process.argv[2]) === process.env.FAKE_EMBED_FAIL_MODEL_BASENAME) process.exit(2)
 
 function record(texts) {
   if (logFile === undefined) return

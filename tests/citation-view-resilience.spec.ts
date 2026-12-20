@@ -48,6 +48,7 @@ vi.mock('../src/knowledge/citation-ocr.js', async importOriginal => {
     ...actual,
     CitationOcrRuntime: class extends actual.CitationOcrRuntime {
       override async available() { return true }
+      override async installed() { return ['eng', 'chi_sim'] }
     },
     ocrPageWords: async (_png: Uint8Array, quotedText = '', _languages?: readonly string[], signal?: AbortSignal) => {
       if (ocrState.hold && signal) { ocrState.hold.start(signal); await ocrState.hold.wait }

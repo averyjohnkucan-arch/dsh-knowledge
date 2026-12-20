@@ -48,6 +48,12 @@ Additional checks passed on Linux. TypeScript and both builds passed, as did 56 
 
 The managed MinerU 4.0.6 installation and `pip check` passed in a temporary Linux CPython 3.12 environment. Dependency resolution also passed for Linux and Windows x86-64 targets on CPython 3.10 through 3.14. The OvisOCR3 wheel resolution covered 199 package versions, matching the upstream list. The Linux Python 3.14 embedding lock covered 20 packages. These resolution checks do not exercise GPU inference.
 
+## Cross-platform follow-up
+
+The [first hosted run](https://github.com/averyjohnkucan-arch/dsh-knowledge/actions/runs/50579665760) exposed differences from the Linux development machine. The OCR cache test now supplies its own language inventory. The watch test closes both ends of its in-memory transport. The suite uses canonical temporary paths and releases the HTTP fixture's SQLite handles before cleanup. Windows model copies use writable file handles for flushing and retain the originals if the directory flush is unavailable.
+
+The initial rerun of seven affected suites on Node 22.19 passed all 441 cases using an aliased temporary directory. The local packed install on DSH 0.2.2-rc.5 passed setup, unauthenticated library denial, and removal. Check the [latest main workflow](https://github.com/averyjohnkucan-arch/dsh-knowledge/actions/workflows/ci.yml?query=branch%3Amain) for the exact revision under review. The real model and managed MinerU jobs require a manual dispatch.
+
 ## Deployment decisions and limits
 
 - Check [authentication and upgrades](docs/authentication.md#upgrades-and-reverse-proxies). Existing explicit `none` settings survive. Require `local` or `ad` behind every proxy. A plain NAT that supplies no separate client addresses still shares a login bucket.

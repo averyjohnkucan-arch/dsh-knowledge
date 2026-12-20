@@ -1,4 +1,10 @@
+import { realpathSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { configDefaults, defineConfig } from 'vitest/config'
+
+// Source identities use real paths. Create fixtures under the same root even
+// when the runner supplies a Windows short name or the macOS /var alias.
+const temp = realpathSync.native(tmpdir())
 
 export default defineConfig({
   test: {
@@ -20,6 +26,6 @@ export default defineConfig({
     // The in-memory store is an explicit opt-in, never a production fallback.
     // Test services mount without a storageDomain facility; this is their
     // documented switch. Tests that assert the 503 path stub it to '0'.
-    env: { DSH_KNOWLEDGE_ALLOW_MEMORY: '1' },
+    env: { DSH_KNOWLEDGE_ALLOW_MEMORY: '1', TMPDIR: temp, TMP: temp, TEMP: temp },
   },
 })
