@@ -5,6 +5,7 @@
  * change the resulting chunks, must isolate per-file failures, and must stop
  * scheduling new files once the job is cancelled.
  */
+import './helpers/provider-dns.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'

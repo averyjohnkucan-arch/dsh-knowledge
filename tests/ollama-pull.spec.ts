@@ -2,6 +2,7 @@
  * A pull that receives headers and then stalls must be abandoned by the
  * inactivity watchdog, not left waiting for the six-hour hard timeout.
  */
+import './helpers/provider-dns.js'
 import { activeOllamaPulls, cancelOllamaPull, getOllamaPullStatus, startOllamaPull, pullOllamaModel } from '../src/knowledge/ollama.js'
 import { createServer } from 'node:http'
 import { afterAll as vitestAfterAll, beforeAll, expect, it, vi } from 'vitest'
@@ -86,7 +87,7 @@ it('isolates two active pulls of one model by endpoint and cancels only the sele
     expect(restored.map(job => job.endpoint)).toEqual([first.endpoint, other.endpoint])
     expect(new Set(restored.map(job => job.endpoint)).size).toBe(2)
     expect(JSON.stringify(restored)).not.toMatch(/\/first|\/second/)
-    expect(send).toHaveBeenCalledTimes(2)
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2))
     cancelOllamaPull(model, first.jobId)
     await Promise.all([first.task, same.task])
     expect(getOllamaPullStatus(model, other.jobId).status).toBe('pulling')
@@ -107,6 +108,7 @@ it('serializes an immediate retry and ignores a delayed cancel of the previous a
   try {
     const model = 'retry-job', endpoint = 'https://fixture.test'
     const first = startOllamaPull(model, endpoint)
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1))
     cancelOllamaPull(model, first.jobId)
     const next = startOllamaPull(model, endpoint)
     expect(next.jobId).not.toBe(first.jobId)

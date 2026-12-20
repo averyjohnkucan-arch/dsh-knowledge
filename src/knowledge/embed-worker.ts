@@ -18,7 +18,8 @@
 import { hasOnnxArtifacts } from './onnx-cache.js'
 import { parentPort } from 'node:worker_threads'
 import { join } from 'node:path'
-import { applyModelHost } from './local-model-runtime.js'
+import { downloadPinnedLocalModelFiles } from './local-model-download.js'
+import { applyModelHost, localModelPin, verifyPinnedLocalModelFiles } from './local-model-runtime.js'
 import { localSessionOptions } from './local-session-options.js'
 import { applyGlobalProxy, NETWORK_HINT } from './net.js'
 import {
@@ -27,12 +28,12 @@ import {
   type LocalEmbedOperation,
 } from './embed-protocol.js'
 
-// The child has its own global dispatcher, so route model downloads through
-// the system proxy here.
+// Custom models use Transformers' global dispatcher. Pinned Hub transfers
+// supply their own dispatcher for each validated destination.
 applyGlobalProxy()
 
 interface TransformersModule {
-  env: { allowLocalModels: boolean; cacheDir?: string; remoteHost?: string }
+  env: { allowLocalModels: boolean; allowRemoteModels: boolean; useFSCache: boolean; cacheDir?: string; remoteHost?: string }
   pipeline(
     task: string,
     modelId: string,
@@ -111,7 +112,9 @@ async function createRunner(
 ): Promise<Runner> {
   let loadStartedAt = Date.now()
   post({ type: 'progress', id, modelId, status: 'idle', progress: 0, message: '', runtimeState: 'loading', loadStartedAt })
-  if (!forceDownload && !await hasOnnxArtifacts(join(cacheDir, modelId))) {
+  const root = join(cacheDir, modelId)
+  const pinned = localModelPin(modelId) !== undefined
+  if (!forceDownload && !await hasOnnxArtifacts(root)) {
     throw new Error('Local model cache is incomplete. Download the model from settings.')
   }
   // trust_remote_code stays explicit (not the library default) so a
@@ -120,14 +123,18 @@ async function createRunner(
   const tf = await loadTransformers()
   applyModelHost(tf.env, hfEndpoint, modelId)
   tf.env.cacheDir = cacheDir
+  tf.env.allowLocalModels = true
+  tf.env.allowRemoteModels = forceDownload && !pinned
+  // Transformers checks its own cache before opening even an absolute path.
+  // Only the directory we verify below may supply files for pinned models.
+  tf.env.useFSCache = !pinned
 
   // Throttle progress messages: transformers.js can fire per-chunk callbacks
   // for large model files; flooding the main process with postMessage during
   // a 585MB download would starve its HTTP/UI work.
   let lastProgressAt = 0
 
-  // 1. Download through the repo id (progress reported); discard the pipeline
-  //    so it does not pin ~600MB — inference reloads from disk below.
+  // 1. Only operator-supplied models may use the native downloader.
   if (forceDownload) {
     post({ type: 'progress', id, modelId, status: 'downloading', progress: 0, message: '' })
     const progressCallback = (info: { status?: string; progress?: number }): void => {
@@ -142,12 +149,11 @@ async function createRunner(
         }
       }
     }
-    // Built-in models download only from their pinned immutable revision; a
-    // moved branch or hostile mirror cannot substitute different weights.
-    // (Hash verification of the staged download happens in embed.ts before
-    // promotion — see verifyPinnedLocalModelFiles.)
     try {
-      if (task === 'reranking') {
+      if (pinned) {
+        await downloadPinnedLocalModelFiles(root, modelId, tf.env.remoteHost,
+          progress => progressCallback({ status: 'progress', progress }))
+      } else if (task === 'reranking') {
         // transformers.js < v4 has no `reranking` pipeline (3.7.0 throws
         // "Unsupported pipeline"). Download through the primitive loaders
         // instead — AutoModel/AutoTokenizer exist in every version — then
@@ -170,7 +176,7 @@ async function createRunner(
         modelId,
         status: cancelled ? 'idle' : 'error',
         progress: 0,
-        message: cancelled ? '' : `${raw} · ${NETWORK_HINT}`,
+        message: cancelled ? '' : pinned ? raw : `${raw} · ${NETWORK_HINT}`,
       })
       // Acknowledge a cancellation only once the download has actually
       // aborted (file handles released), so the main process can remove the
@@ -179,6 +185,10 @@ async function createRunner(
       if (cancelled) post({ type: 'cancelled', modelId })
       throw error
     }
+  } else {
+    // Direct embed and query IPC can bypass the parent's staging check.
+    // Verify on each runner creation. Warm inference never reopens the files.
+    await verifyPinnedLocalModelFiles(root, modelId)
   }
 
   // 2. Load from the absolute cache directory: an absolute path is not a valid
@@ -187,8 +197,8 @@ async function createRunner(
   loadStartedAt = Date.now()
   post({ type: 'progress', id, modelId, status: 'idle', progress: 0, message: '', runtimeState: 'loading', loadStartedAt })
   if (task === 'reranking') {
-    const model = await tf.AutoModel.from_pretrained(join(cacheDir, modelId), { ...options, local_files_only: true })
-    const tokenizer = await tf.AutoTokenizer.from_pretrained(join(cacheDir, modelId), { local_files_only: true })
+    const model = await tf.AutoModel.from_pretrained(root, { ...options, local_files_only: true })
+    const tokenizer = await tf.AutoTokenizer.from_pretrained(root, { local_files_only: true })
     post({ type: 'progress', id, modelId, status: 'ready', progress: 100, message: '', runtimeState: 'loaded', loadStartedAt, loadDurationMs: Date.now() - loadStartedAt })
     return {
       // Cross-encoder relevance scoring, hand-rolled for transformers.js
@@ -227,7 +237,7 @@ async function createRunner(
       dispose: async (): Promise<void> => { await model.dispose?.() },
     }
   }
-  const pipeline = await tf.pipeline(task, join(cacheDir, modelId), { ...options, local_files_only: true }) as
+  const pipeline = await tf.pipeline(task, root, { ...options, local_files_only: true }) as
     | (((text: string | string[], options?: Record<string, unknown>) => Promise<{ tolist(): unknown }>) & { dispose?(): Promise<void> })
     | (((query: string, texts: string[], options?: Record<string, unknown>) => Promise<Array<{ score: number }>>) & { dispose?(): Promise<void> })
   const embed = pipeline as (text: string | string[], options?: Record<string, unknown>) => Promise<{ tolist(): unknown }>
@@ -311,9 +321,7 @@ function handleMessage(message: unknown): void {
       await disposeRunnersFor(modelId)
       return { protocolVersion: LOCAL_EMBED_PROTOCOL_VERSION, id, operation, ok: true as const }
     }
-    // `download` intentionally follows the same load path: transformers.js
-    // downloads missing artifacts and then verifies that the local pipeline
-    // can actually be opened before the manager marks it ready.
+    // A download also opens the local pipeline before the manager marks it ready.
     const runner = await getRunner(id, 'feature-extraction', modelId, cacheDir, hfEndpoint, operation === 'download', message.revision, message.cpuThreads)
     if (operation === 'download' || operation === 'load') {
       return { protocolVersion: LOCAL_EMBED_PROTOCOL_VERSION, id, operation, ok: true as const }

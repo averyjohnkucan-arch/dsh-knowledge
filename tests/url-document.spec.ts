@@ -28,6 +28,13 @@ describe('URL address policy', () => {
 })
 
 describe('URL document formats and body limits', () => {
+  it('refuses a downgrade before fetching the next URL', async () => {
+    const send = vi.fn(async () => Response.redirect('http://example.com/download', 302))
+    vi.stubGlobal('fetch', send)
+    await expect(fetchUrlDocument('https://example.com/start', signal)).rejects.toThrow(/insecure HTTPS redirect/)
+    expect(send).toHaveBeenCalledOnce()
+  })
+
   it('releases the indexing slot on abort while name resolution is pending', async () => {
     const controller = new AbortController()
     const fetch = vi.fn()

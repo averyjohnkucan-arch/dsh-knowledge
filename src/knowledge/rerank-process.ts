@@ -4,7 +4,8 @@ import { readdir, rm, stat } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { isEmbeddingOutOfMemory } from './embedding-batch.js'
 import { rerankArtifactKey } from './model-fingerprint.js'
-import { applyModelHost, verifyPinnedLocalModelFiles } from './local-model-runtime.js'
+import { downloadPinnedLocalModelFiles } from './local-model-download.js'
+import { applyModelHost, localModelPin, verifyPinnedLocalModelFiles } from './local-model-runtime.js'
 import { localSessionOptions } from './local-session-options.js'
 import { applyGlobalProxy, NETWORK_HINT } from './net.js'
 import { CrossEncoderResponseError, scoreCrossEncoder } from './rerank-adapter.js'
@@ -19,7 +20,7 @@ import {
 applyGlobalProxy()
 
 interface TransformersModule {
-  env: { allowLocalModels: boolean; allowRemoteModels?: boolean; cacheDir?: string; remoteHost?: string }
+  env: { allowLocalModels: boolean; allowRemoteModels?: boolean; useFSCache: boolean; cacheDir?: string; remoteHost?: string }
   AutoModel: {
     from_pretrained(modelId: string, options?: Record<string, unknown>): Promise<{
       (inputs: Record<string, unknown>): Promise<{ logits?: { data?: ArrayLike<number>; dims?: number[] } }>
@@ -128,8 +129,12 @@ async function createRunner(request: LocalRerankRequest): Promise<Runner> {
   // file be told apart from a complete one.
   const expectedSizes = new Map<string, number>()
   const cached = await weightsAreComplete(request.modelId, request.cacheDir, expectedSizes)
-  tf.env.allowRemoteModels = !cached
-  const source = cached ? join(request.cacheDir, request.modelId) : request.modelId
+  const pinned = localModelPin(request.modelId) !== undefined
+  const localOnly = cached || pinned
+  tf.env.allowRemoteModels = !localOnly
+  // A secondary Transformers cache lookup could shadow the verified files.
+  tf.env.useFSCache = !pinned
+  const source = localOnly ? join(request.cacheDir, request.modelId) : request.modelId
   if (!cached) progress(request.modelId, 'downloading', 0)
   let lastProgressAt = 0
   const progressCallback = (info: { status?: string; progress?: number; file?: string; total?: number }): void => {
@@ -143,24 +148,23 @@ async function createRunner(request: LocalRerankRequest): Promise<Runner> {
     progress(request.modelId, 'downloading', info.progress)
   }
 
-  // A successful download has already initialized both runtime objects.
-  // Validate the saved weights and reuse that session for the self-test.
-  const options = cached
+  const options = localOnly
     ? { local_files_only: true, trust_remote_code: false }
     : { progress_callback: progressCallback, trust_remote_code: false }
   let loaded: Awaited<ReturnType<TransformersModule['AutoModel']['from_pretrained']>> | undefined
   let tokenizer: Awaited<ReturnType<TransformersModule['AutoTokenizer']['from_pretrained']>>
   try {
+    // Verify each cold load. The runner fingerprint only identifies a warm
+    // session, and cannot authenticate a cached model or a mirror response.
+    if (cached) await verifyPinnedLocalModelFiles(source, request.modelId)
+    else if (pinned) {
+      await downloadPinnedLocalModelFiles(source, request.modelId, tf.env.remoteHost,
+        progress => progressCallback({ status: 'progress', progress }))
+    }
     loaded = await tf.AutoModel.from_pretrained(source, { ...options, dtype: 'q8', session_options })
     tokenizer = await tf.AutoTokenizer.from_pretrained(source, options)
-    if (!cached && !(await weightsAreComplete(request.modelId, request.cacheDir, expectedSizes))) {
+    if (!localOnly && !(await weightsAreComplete(request.modelId, request.cacheDir, expectedSizes))) {
       throw new Error('local rerank weights are incomplete after download (the transfer was truncated)')
-    }
-    if (!cached) {
-      // A moved branch or hostile mirror must not substitute weights: verify
-      // the just-downloaded artifacts against the built-in pin. On mismatch
-      // the catch below quarantines the directory and fails the load.
-      await verifyPinnedLocalModelFiles(join(request.cacheDir, request.modelId), request.modelId)
     }
   } catch (error) {
     // Tokenizer loading may fail after ONNX has opened the weights. Release
@@ -174,7 +178,7 @@ async function createRunner(request: LocalRerankRequest): Promise<Runner> {
     await quarantineModel(request.modelId, request.cacheDir)
     const message = cached
       ? `local rerank model could not be loaded from the cache (${detail}); the cache was removed, retry to download it again`
-      : `${detail} · ${NETWORK_HINT}`
+      : pinned ? detail : `${detail} · ${NETWORK_HINT}`
     progress(request.modelId, 'error', 0, message)
     throw new Error(message)
   } finally {

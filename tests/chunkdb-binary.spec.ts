@@ -67,13 +67,37 @@ describe('ChunkDatabase vector pages', () => {
       expect((await db.vector([1, 0], ['b'], 1)).hits[0]?.id).toBe('new')
       expect(await db.vector([1, 0], ['b'], 1, { docIds: ['old'] })).toMatchObject({ total: 1, hits: [{ id: 'a' }] })
       const doc = { id: 'added', title: 'new', baseId: 'b', sourceType: 'text' as const, charCount: 10, chunkCount: 1, createdAt: 1 }
-      db.publishDocumentGeneration(doc, [row('replacement', 'added', [1, 0, 0])], 1, doc)
+      db.publishDocumentGeneration(doc, [{ ...row('replacement', 'added', [1, 0, 0]), embeddingModel: 'current' }], 1, doc)
       expect((await db.vector([1, 0, 0], ['b'], 1)).hits[0]?.id).toBe('replacement')
       expect((await db.vector([1, 0], ['b'], 3)).hits.map(hit => hit.id)).toEqual(['b', 'a'])
       await db.deleteChunks('added', 'b')
       expect(await db.vector([1, 0, 0], ['b'], 3)).toMatchObject({ total: 2, hits: [] })
       await db.deleteChunksByBase('b')
       expect(await db.vector([1, 0], ['b'], 3)).toEqual({ total: 0, hits: [] })
+    } finally { db.close() }
+  })
+
+  it.each(['1', '500'])('removes orphan passages and warmed vector results at cache limit %s', async limit => {
+    process.env.KB_VECTOR_CACHE_LIMIT = limit
+    vi.resetModules()
+    const { ChunkDatabase } = await import('../src/knowledge/chunkdb.js')
+    const db = new ChunkDatabase(':memory:')
+    try {
+      const row = { id: 'orphan', docId: 'gone', baseId: 'b', index: 0, text: 'classified', embedding: [1, 0], embeddingModel: 'm' }
+      const doc = { id: 'gone', title: 'old', baseId: 'b', sourceType: 'text' as const, charCount: 10, chunkCount: 1, createdAt: 1 }
+      db.publishDocumentGeneration(doc, [row], 1, doc)
+      db.stageDocumentGeneration(doc, [row])
+      db.putChunkBatch([{ ...row, id: 'stray', baseId: 'other' },
+        { ...row, id: 'keep', docId: 'live', text: 'retained', embedding: [0, 1] }])
+      expect(db.deleteDocumentRow(doc.id)).toBe(true)
+      const bases = ['b', 'other']
+      expect(await db.vector([1, 0], bases, 1)).toMatchObject({ total: 3 })
+      expect((await db.lexical('classified', bases, 3)).hits).toHaveLength(2)
+      expect(db.deleteDocumentRow(doc.id, true)).toBe(false)
+      expect(db.hasGenerationJournal()).toBe(false)
+      expect(db.hasChunks(doc.id)).toBe(false)
+      expect(await db.lexical('classified', bases, 3)).toMatchObject({ total: 1, hits: [] })
+      expect(await db.vector([1, 0], bases, 1)).toMatchObject({ total: 1, hits: [{ id: 'keep' }] })
     } finally { db.close() }
   })
 

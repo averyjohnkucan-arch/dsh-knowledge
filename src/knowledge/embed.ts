@@ -22,7 +22,7 @@ import { dirname, join } from 'node:path'
 import { fork, type ChildProcess, type ForkOptions } from 'node:child_process'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { applyGlobalProxy, errorBodyText, httpFetchPinnedNoRedirect, providerEndpoint } from './net.js'
+import { applyGlobalProxy, errorBodyText, fetchConfiguredProvider, providerEndpoint } from './net.js'
 import { MAX_PROVIDER_JSON_BYTES, readJsonResponse } from './response-body.js'
 import {
   LOCAL_EMBED_PROTOCOL_VERSION,
@@ -751,7 +751,11 @@ async function prepareLocalEmbedding(modelId: string, cacheDir: string, signal: 
   const finalPath = join(cacheDir, modelId)
   const downloaded = await hasOnnxArtifacts(finalPath)
   signal.throwIfAborted()
-  if (!downloaded) {
+  if (downloaded) {
+    // An explicit validation can reuse a warm runner. Authenticate the
+    // current disk contents before renewing the readiness record as well.
+    await verifyPinnedLocalModelFiles(finalPath, modelId)
+  } else {
     const staging = join(cacheDir, '.staging')
     const stagingPath = join(staging, modelId)
     ownerState.localModelStatus.set(modelId, { model: modelId, status: 'downloading', progress: 0, message: '' })
@@ -980,7 +984,7 @@ async function embedOpenAI(
   beforeSend?: () => void | Promise<void>,
 ): Promise<number[][]> {
   const url = providerEndpoint(baseUrl, 'embeddings')
-  const response = await httpFetchPinnedNoRedirect(url, {
+  const response = await fetchConfiguredProvider(url, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
@@ -1021,7 +1025,7 @@ async function embedOllama(
 ): Promise<number[][]> {
   const base = baseUrl.trim() || 'http://127.0.0.1:11434'
   // Modern Ollama: POST /api/embed { model, input: [..] } -> { embeddings: [[..]] }
-  const response = await httpFetchPinnedNoRedirect(providerEndpoint(base, 'api/embed'), {
+  const response = await fetchConfiguredProvider(providerEndpoint(base, 'api/embed'), {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ model, input: texts }),
@@ -1045,7 +1049,7 @@ async function embedOllama(
   // Legacy Ollama: one prompt at a time -> { embedding: [..] }
   const vectors: number[][] = []
   for (const text of texts) {
-    const legacy = await httpFetchPinnedNoRedirect(providerEndpoint(base, 'api/embeddings'), {
+    const legacy = await fetchConfiguredProvider(providerEndpoint(base, 'api/embeddings'), {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model, prompt: text }),

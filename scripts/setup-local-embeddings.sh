@@ -80,11 +80,16 @@ if { [ -n "$artifact_dir" ] && ! "$venv/bin/python" "$root/scripts/restore-embed
   "$venv/bin/python" "$root/scripts/restore-embedding-model.py" restore "$stage/model" "${inputs[@]}"
   validate_model "$stage/model"
   "$venv/bin/python" - "$stage" "$model" <<'PUBLISH_MODEL'
-import fcntl, os, pathlib, sys, tempfile
+import fcntl, os, pathlib, stat, sys, tempfile
 stage, target = map(pathlib.Path, sys.argv[1:])
 # Reject a destination containing unrelated files. Never move the profile,
 # a symlink, a home directory, or another application out of the way.
-with (stage.parent / '.kb-model-install.lock').open('a') as lock:
+lockfile = stage.parent / '.kb-model-install.lock'
+fd = os.open(lockfile, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+with os.fdopen(fd, 'r+b') as lock:
+    info = os.fstat(lock.fileno())
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
+        sys.exit('Unsafe model install lock.')
     fcntl.flock(lock, fcntl.LOCK_EX)
     backup = None
     if target.exists() or target.is_symlink():

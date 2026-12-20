@@ -180,6 +180,8 @@ export async function startGateway(input) {
       }
       res.writeHead(code, { 'cache-control': 'no-store' }).end()
     }
+    if (!upgrade) res.setHeader('Strict-Transport-Security', 'max-age=31536000')
+    if (req.headers.host !== origin.host || (req.headers.origin && req.headers.origin !== origin.origin)) return reject(403)
     if (req.method === 'GET' && req.url === '/healthz' && !upgrade) {
       const check = await jsonRequest(new URL('/healthz', kb), {
         ca,
@@ -193,13 +195,7 @@ export async function startGateway(input) {
         .end(JSON.stringify({ ready: check?.ready === true && check.version === 1 }))
     }
     const target = destination(req)
-    if (
-      !target ||
-      hasDuplicateSecurityCookies(req) ||
-      req.headers.host !== origin.host ||
-      (req.headers.origin && req.headers.origin !== origin.origin)
-    )
-      return reject(403)
+    if (!target || hasDuplicateSecurityCookies(req)) return reject(403)
     if (upgrade && (target !== 'chat' || req.headers.origin !== origin.origin)) return reject(403)
     const pathname = req.url?.split('?')[0] ?? ''
     if (
@@ -232,20 +228,18 @@ export async function startGateway(input) {
       return res.end(JSON.stringify({ id: user.id, name: user.name }))
     }
     const url = target === 'kb' ? kb : chats.get(user.id)
-    const headers = {
-      ...req.headers,
-      host: origin.host,
-      'x-forwarded-proto': 'https',
-      'x-forwarded-for': clientIp,
+    const headers = { ...req.headers, host: origin.host }
+    for (const key of Object.keys(headers)) {
+      if (key.startsWith('x-forwarded-')) delete headers[key]
     }
+    headers['x-forwarded-proto'] = 'https'
+    headers['x-forwarded-for'] = clientIp
     for (const key of [
       'forwarded',
       'x-kb-check-reader',
       'x-real-ip',
-      'x-forwarded-host',
       'x-inference-user',
       'x-remote-user',
-      'x-forwarded-user',
       'proxy-authorization',
     ])
       delete headers[key]

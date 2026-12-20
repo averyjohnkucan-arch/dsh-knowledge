@@ -1,3 +1,4 @@
+import './helpers/provider-dns.js'
 import { nativeOwner, withNativeOwner } from '../src/knowledge/native-scope.js'
 import { embeddingKey } from '../src/knowledge/embedding-runtime.js'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'

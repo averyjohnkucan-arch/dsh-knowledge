@@ -12,7 +12,7 @@ import { pipeline } from 'node:stream/promises'
 
 import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { isIP } from 'node:net'
+import { isIP, SocketAddress } from 'node:net'
 import { lookup } from 'node:dns/promises'
 import { assertSearchScope } from './search-scope.js'
 import { failedItems } from './import-resume.js'
@@ -634,9 +634,9 @@ async function assertDelegatedDocumentAccess(service: KnowledgeService, user: Se
   }
 }
 
-async function canAccessDocument(service: KnowledgeService, user: SessionUser, documentId: string, signal?: AbortSignal): Promise<boolean> {
+async function canAccessDocument(service: KnowledgeService, user: SessionUser, documentId: string, signal?: AbortSignal, fresh = false): Promise<boolean> {
   if (typeof service.canAccessDocument !== 'function') throw new AuthError(401, 'unauthorized', 'Document access unavailable')
-  return service.canAccessDocument(user, documentId, signal)
+  return service.canAccessDocument(user, documentId, signal, fresh)
 }
 
 async function canAccessBase(service: KnowledgeService, user: SessionUser, baseId: string, signal?: AbortSignal): Promise<boolean> {
@@ -898,7 +898,10 @@ async function dispatchRoute(
 
   if (segments[0] === 'processors' && segments[1] === 'check' && segments.length === 2 && method === 'POST') {
     if (body.baseId !== undefined && typeof body.baseId !== 'string') throw new InvalidRequestError('baseId must be a string')
-    return service.checkProcessor(body.baseId as string | undefined)
+    if (body.baseId !== undefined && !await canAccessBase(service, user, body.baseId, disconnect)) {
+      throw new NotFoundError('knowledge base not found')
+    }
+    return service.checkProcessor(body.baseId)
   }
 
   // /knowledge-toggle (invocation on/off + pinned base scope)
@@ -1323,7 +1326,8 @@ async function dispatchRoute(
   if (segments[0] === 'bases') {
     if (segments.length === 1) {
       if (method === 'GET') {
-        const bases = typeof service.listBasesFor === 'function' ? await service.listBasesFor(user, disconnect) : service.listBases()
+        if (typeof service.listBasesFor !== 'function') throw new AuthError(401, 'unauthorized', 'Base access unavailable')
+        const bases = await service.listBasesFor(user, disconnect)
         // `sourceInfo` may carry an absolute server path; readers get only the
         // display basename (redactBaseSummary also drops sourcePath).
         return bases.map(base => redactBaseSummary(base, user))
@@ -1552,6 +1556,9 @@ async function dispatchRoute(
           return start()
         }))
       }
+      if (method === 'POST' && (segments[2] === 'source-path' || segments[2] === 'directories')) {
+        if (!await canAccessBase(service, user, baseId, disconnect)) throw new NotFoundError('knowledge base not found')
+      }
       if (segments[2] === 'source-path' && method === 'POST') {
         return service.withSourceAccess(user, () => service.setBaseSourcePath(
           baseId,
@@ -1654,7 +1661,7 @@ async function dispatchRoute(
     // Citations, chunk previews, evidence and the original file all flow
     // through here: a document the user may not read does not exist for them.
     if (method === 'DELETE') await assertDelegatedDocumentAccess(service, user, [documentId], disconnect)
-    if (method !== 'DELETE' && !(await canAccessDocument(service, user, documentId, disconnect))) {
+    if (method !== 'DELETE' && !(await canAccessDocument(service, user, documentId, disconnect, segments[2] === 'raw'))) {
       throw new NotFoundError('document not found')
     }
     if (segments.length === 4 && segments[2] === 'artifacts' && method === 'GET') {
@@ -1830,9 +1837,8 @@ async function dispatchRoute(
     const timeout = SEARCH_TIMEOUT_MS
     const execution = { signal: AbortSignal.any([disconnect, AbortSignal.timeout(timeout)]), deadlineAt: Date.now() + timeout }
     execution.signal.throwIfAborted()
-    const result = await (typeof service.searchAuthorized === 'function'
-      ? service.searchAuthorized(user, body as unknown as SearchRequest, execution)
-      : service.search(body as unknown as SearchRequest, execution))
+    if (typeof service.searchAuthorized !== 'function') throw new AuthError(401, 'unauthorized', 'Search access unavailable')
+    const result = await service.searchAuthorized(user, body as unknown as SearchRequest, execution)
     execution.signal.throwIfAborted()
     if (Date.now() >= execution.deadlineAt) throw new DOMException('Search timed out', 'TimeoutError')
     return { ...result, hits: result.hits.map(hit => {
@@ -1909,14 +1915,11 @@ function bodyLimitFor(segments: string[]): number {
   return JSON_BODY_BYTES
 }
 
-/**
- * Whether the session cookie must carry `Secure`. Direct TLS is always secure;
- * a loopback peer may be a TLS-terminating reverse proxy, so its
- * `X-Forwarded-Proto` is trusted (a remote peer's is not).
- */
 function normalizeIpAddress(address: string | undefined): string {
   const trimmed = (address ?? '').trim()
-  return trimmed.startsWith('::ffff:') ? trimmed.slice('::ffff:'.length) : trimmed
+  if (isIP(trimmed) === 4) return trimmed
+  if (trimmed.includes('%') || isIP(trimmed) !== 6) return ''
+  return new SocketAddress({ address: trimmed, family: 'ipv6' }).address.replace(/^::ffff:(?=\d+\.)/, '')
 }
 
 function isTrustedLoginProxy(remoteAddress: string | undefined): boolean {
@@ -1931,13 +1934,17 @@ function isTrustedLoginProxy(remoteAddress: string | undefined): boolean {
 }
 
 function loginPeerAddress(req: IncomingMessage): string {
-  const remote = req.socket?.remoteAddress ?? ''
+  const remote = normalizeIpAddress(req.socket?.remoteAddress)
   if (!isTrustedLoginProxy(remote)) return remote
   const header = req.headers['x-forwarded-for']
   const raw = Array.isArray(header) ? header.join(',') : header ?? ''
-  const parts = raw.split(',').map(part => normalizeIpAddress(part)).filter(Boolean)
-  const forwarded = parts.at(-1)
-  return forwarded && isIP(forwarded) !== 0 ? forwarded : remote
+  // Walk only the trusted suffix. Earlier hops can include client input.
+  for (const part of raw.split(',').reverse()) {
+    const hop = normalizeIpAddress(part)
+    if (!hop) return remote
+    if (!isTrustedLoginProxy(hop)) return hop
+  }
+  return remote
 }
 
 function isLoopbackAddress(address: string | undefined): boolean {

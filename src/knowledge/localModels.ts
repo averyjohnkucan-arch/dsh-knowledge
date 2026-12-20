@@ -3,7 +3,8 @@
 import { nativeState } from './native-scope.js'
 import { modelArtifactFingerprint, RERANK_READY_FILE as READY_FILE } from './model-fingerprint.js'
 import { LOCAL_MODEL_RUNTIME } from './local-model-runtime.js'
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { mkdir, open, readFile, rename, rm } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import {
   cancelLocalModel,
@@ -154,10 +155,16 @@ async function readRegistry(): Promise<CustomRegistry> {
 }
 
 async function writeJsonAtomic(path: string, value: unknown): Promise<void> {
-  await mkdir(dirname(path), { recursive: true })
-  const temporary = `${path}.tmp-${process.pid}-${Date.now()}`
-  await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
-  await rename(temporary, path)
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 })
+  const temporary = `${path}.tmp-${randomUUID()}`
+  const handle = await open(temporary, 'wx', 0o600)
+  try {
+    try {
+      await handle.writeFile(`${JSON.stringify(value, null, 2)}\n`)
+      await handle.sync()
+    } finally { await handle.close() }
+    await rename(temporary, path)
+  } finally { await rm(temporary, { force: true }) }
 }
 
 function writeRegistry(update: (registry: CustomRegistry) => void): Promise<void> {

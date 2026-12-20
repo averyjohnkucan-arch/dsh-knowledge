@@ -158,7 +158,7 @@ export async function configure(cfg, role) {
 
 export async function infrastructureView(service, config, req, res) {
   const send = (code, body) => {
-    res.writeHead(code, { 'Content-Type': 'application/json' })
+    res.writeHead(code, { 'Content-Type': 'application/json', 'X-Content-Type-Options': 'nosniff' })
     res.end(JSON.stringify(body))
   }
   if (req.method !== 'GET' || service.authMode === 'none') return send(403, {})

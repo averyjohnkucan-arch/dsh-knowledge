@@ -318,6 +318,51 @@ describe('HTTP authentication (local mode)', () => {
     expect((await call(root, 'GET', path)).status).toBe(401)
   })
 
+  it('requests fresh document access before opening the original', async () => {
+    const canAccessDocument = vi.fn(async () => false)
+    const root = await startServer({ ...loopbackAdmin, whenReady: async () => {}, canAccessDocument } as unknown as KnowledgeService)
+    expect((await call(root, 'GET', '/documents/d/raw')).status).toBe(404)
+    expect(canAccessDocument).toHaveBeenCalledWith(expect.anything(), 'd', expect.anything(), true)
+  })
+
+  it('requires principal-aware methods for catalog and search even with a service fallback', async () => {
+    const listBases = vi.fn(() => [])
+    const search = vi.fn(() => ({ hits: [] }))
+    const root = await startServer({
+      ...loopbackAdmin, whenReady: async () => {}, listBases, search,
+    } as unknown as KnowledgeService)
+    expect((await call(root, 'GET', '/bases')).status).toBe(401)
+    expect((await call(root, 'POST', '/search', { body: { query: 'needle' } })).status).toBe(401)
+    expect(listBases).not.toHaveBeenCalled()
+    expect(search).not.toHaveBeenCalled()
+  })
+
+  it('requires visibility before changing sources, creating folders or probing a base processor', async () => {
+    const { root, service, engineeringBaseId } = await adFixture()
+    const cookie = await login(root, 'bob', 'bob-pw')
+    const hidden = await service.createBase({ name: 'Private', config: { ownerId: 'alice', shared: false } })
+    const move = vi.spyOn(service, 'setBaseSourcePath')
+    const create = vi.spyOn(service, 'createDirectory')
+    const check = vi.spyOn(service, 'checkProcessor').mockRejectedValue(new Error('unexpected probe'))
+    for (const baseId of [hidden.id, 'unknown']) {
+      for (const [path, body] of [
+        [`/bases/${baseId}/source-path`, { sourceId: 'source', path: '/srv/kb' }],
+        [`/bases/${baseId}/directories`, { title: 'directory' }],
+        ['/processors/check', { baseId }],
+      ] as const) {
+        const response = await call(root, 'POST', path, { cookie, body })
+        expect(response.status, path).toBe(404)
+        expect(response.body.error?.code).toBe('not_found')
+      }
+    }
+    expect(move).not.toHaveBeenCalled()
+    expect(create).not.toHaveBeenCalled()
+    expect(check).not.toHaveBeenCalled()
+    check.mockResolvedValue({} as never)
+    expect((await call(root, 'POST', '/processors/check', { cookie, body: { baseId: engineeringBaseId } })).status).toBe(200)
+    expect(check).toHaveBeenCalledWith(engineeringBaseId)
+  })
+
   it('keeps a non-shared SMB library out of delegated chat without a directory identity', async () => {
     const service = await mountService({ authMode: 'local' })
     const publicBase = await service.createBase({ name: 'Public' })

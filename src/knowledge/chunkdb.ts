@@ -98,6 +98,13 @@ const DELETE_YIELD_BUDGET_MS = 50
 const VACUUM_MIN_FREELIST_RATIO = 0.2
 const VACUUM_MIN_FREED_BYTES = 8 * 1024 * 1024
 
+const integerPragmas = {
+  data_version: 'PRAGMA data_version',
+  page_size: 'PRAGMA page_size',
+  page_count: 'PRAGMA page_count',
+  freelist_count: 'PRAGMA freelist_count',
+}
+
 // ── the store ────────────────────────────────────────────────────────────────
 
 export type StagedHeader = Pick<KnowledgeDocument, 'id' | 'baseId' | 'createdAt' | 'rawFilePath'> & { revision?: string }
@@ -131,6 +138,7 @@ export function validateDocumentGeneration(doc: KnowledgeDocument, chunks: reado
       || !(chunk.sourceSpans ?? []).every(span => validSourceSpan(span) && span.chunkEnd <= chunk.text.length
         && span.revision === chunk.processingRevision)) throw new Error('invalid document generation')
     if (complete && chunk.embedding?.length) {
+      if (!chunk.embeddingModel?.trim()) throw new Error('missing document generation encoder')
       const key = JSON.stringify([chunk.embeddingModel, chunk.embedding.length])
       if (encoder !== undefined && encoder !== key) throw new Error('inconsistent document generation encoder')
       encoder = key
@@ -138,6 +146,17 @@ export function validateDocumentGeneration(doc: KnowledgeDocument, chunks: reado
     ids.add(chunk.id)
     indices.add(chunk.index)
   }
+}
+
+/** Legacy bulk writes replace every distinct (base, document) pair in the batch. */
+export function chunkScopes(chunks: readonly KnowledgeChunk[]): Map<string, Set<string>> {
+  const scopes = new Map<string, Set<string>>()
+  for (const { baseId, docId } of chunks) {
+    let ids = scopes.get(baseId)
+    if (!ids) scopes.set(baseId, ids = new Set())
+    ids.add(docId)
+  }
+  return scopes
 }
 
 /** One UTC day of metered search usage (admin timeseries). */
@@ -945,19 +964,22 @@ export class ChunkDatabase implements RetrievalLane {
       const base = doc?.baseId
       if (doc) {
         const staged = this.stagedDocumentHeaders(id).find(row => row.baseId === base && row.createdAt === doc.createdAt)
-        const paths = [...new Set([doc.rawFilePath, staged?.rawFilePath].filter(path => path !== undefined))]
+        const pending = this.pendingDocumentHeader(id)
+        const committed = pending?.previousCreatedAt === doc.createdAt && pending.document.baseId === base ? pending.document : undefined
+        const paths = [...new Set([doc.rawFilePath, staged?.rawFilePath, committed?.rawFilePath].filter(path => path !== undefined))]
         this.writeMeta('remove-document:' + id, JSON.stringify({ baseId: base, paths }))
       }
       deleted = Number(this.db.prepare('DELETE FROM document WHERE id = ?').run(id).changes) > 0
       if (includeIndex) {
-        if (typeof base === 'string') {
-          this.db.prepare('DELETE FROM chunk INDEXED BY chunk_doc_scope_idx WHERE doc_id = ? AND base_id = ?').run(id, base)
-        }
+        // A retry may find orphaned passages after an earlier metadata-only delete.
+        const removed = typeof base === 'string'
+          ? this.db.prepare('DELETE FROM chunk INDEXED BY chunk_doc_scope_idx WHERE doc_id = ? AND base_id = ?').run(id, base)
+          : this.db.prepare('DELETE FROM chunk INDEXED BY chunk_doc_scope_idx WHERE doc_id = ?').run(id)
         for (const table of ['document_generation_commit', 'document_generation_stage', 'document_generation_chunk']) {
           this.db.prepare(`DELETE FROM ${table} WHERE doc_id = ?`).run(id)
         }
         this.db.exec('COMMIT')
-        if (typeof base === 'string') this.replaceCachedVectors(base, id, [])
+        if (removed.changes) this.removeCachedDocumentVectors(id, base)
       }
     } catch (error) {
       if (includeIndex && this.db.isTransaction) this.db.exec('ROLLBACK')
@@ -1107,8 +1129,7 @@ export class ChunkDatabase implements RetrievalLane {
 
   putChunks(chunks: KnowledgeChunk[]): void {
     if (chunks.length === 0) return
-    const docId = chunks[0].docId
-    const baseId = chunks[0].baseId
+    const scopes = chunkScopes(chunks)
     // Scoped to the doc's own base: doc ids are UUIDs (globally unique in
     // practice), but an un-scoped delete would silently wipe another base's
     // rows if that invariant ever broke.
@@ -1116,16 +1137,16 @@ export class ChunkDatabase implements RetrievalLane {
     const insert = this.db.prepare(INSERT_CHUNK)
     this.db.exec('BEGIN IMMEDIATE')
     try {
-      deleteOld.run(docId, baseId)
+      for (const [baseId, ids] of scopes) for (const docId of ids) deleteOld.run(docId, baseId)
       for (const chunk of chunks) writeChunk(insert, chunk)
       this.db.exec('COMMIT')
     } catch (error) {
       if (this.db.isTransaction) this.db.exec('ROLLBACK')
       throw error
     }
-    // Keep the vector cache in sync: the document's rows were replaced.
-    if (chunks.some(chunk => chunk.baseId !== baseId || chunk.docId !== docId)) this.forgetVectors()
-    else this.replaceCachedVectors(baseId, docId, chunks)
+    const { baseId, docId } = chunks[0]
+    if (scopes.size === 1 && scopes.get(baseId)!.size === 1) this.replaceCachedVectors(baseId, docId, chunks)
+    else for (const id of scopes.keys()) this.forgetVectors(id)
   }
 
   /**
@@ -1368,17 +1389,17 @@ export class ChunkDatabase implements RetrievalLane {
   /**
    * Keep the snapshot in SQLite. A live MAX(rowid) bound alone is unsafe:
    * a replacement can reuse the highest rowids while this sweep yields.
-   * Open a WAL reader only when we need to yield, and match both rowid and
-   * chunk identity on the writer. Memory databases have no second connection.
+   * Open a WAL reader only when we need to yield, and match rowid, chunk ID
+   * and revision on the writer. Memory databases have no second connection.
    */
-  private async sweepChunks(where: string, keys: string[], invalidate: () => void): Promise<void> {
+  private async sweepChunks(where: string, keys: string[], invalidate: (partial: boolean) => void): Promise<void> {
     // Until the first yield no other publication can interleave on the writer.
     const initial = this.db.prepare(`DELETE FROM chunk WHERE rowid IN
       (SELECT rowid FROM chunk WHERE ${where} LIMIT ?)`)
     let started = Date.now()
     for (;;) {
       const { changes } = initial.run(...keys, DELETE_BATCH_SIZE)
-      if (changes) invalidate()
+      if (changes) invalidate(changes === DELETE_BATCH_SIZE)
       if (changes < DELETE_BATCH_SIZE) return
       if (this.path && this.path !== ':memory:' && Date.now() - started >= DELETE_YIELD_BUDGET_MS) break
     }
@@ -1388,10 +1409,11 @@ export class ChunkDatabase implements RetrievalLane {
       // The cursor steps through the scope index in (base_id, rowid) order.
       // NOT INDEXED makes SQLite probe the writer by rowid even for a doc
       // spanning multiple bases, without re-scanning the scope for each page.
-      const cursor = snapshot.prepare(`SELECT rowid AS position, chunk_id AS id FROM chunk
+      const cursor = snapshot.prepare(`SELECT rowid AS position, chunk_id AS id, processing_revision AS revision FROM chunk
         WHERE ${where} ORDER BY base_id, rowid`).iterate(...keys)
-      const remove = this.db.prepare(`DELETE FROM chunk NOT INDEXED WHERE ${where} AND (rowid, chunk_id) IN
-        (SELECT json_extract(value, '$.position'), json_extract(value, '$.id') FROM json_each(?))`)
+      // json_quote gives legacy NULL revisions a comparable value distinct from any string.
+      const remove = this.db.prepare(`DELETE FROM chunk NOT INDEXED WHERE ${where} AND (rowid, chunk_id, json_quote(processing_revision)) IN
+        (SELECT json_extract(value, '$.position'), json_extract(value, '$.id'), json_quote(json_extract(value, '$.revision')) FROM json_each(?))`)
       const batch: unknown[] = []
       for (const row of cursor) {
         // The first step opens the snapshot before other work can run.
@@ -1401,11 +1423,11 @@ export class ChunkDatabase implements RetrievalLane {
         }
         batch.push(row)
         if (batch.length === DELETE_BATCH_SIZE) {
-          if (remove.run(...keys, JSON.stringify(batch)).changes) invalidate()
+          if (remove.run(...keys, JSON.stringify(batch)).changes) invalidate(true)
           batch.length = 0
         }
       }
-      if (batch.length && remove.run(...keys, JSON.stringify(batch)).changes) invalidate()
+      if (batch.length && remove.run(...keys, JSON.stringify(batch)).changes) invalidate(true)
     } finally {
       snapshot.close()
     }
@@ -1414,12 +1436,10 @@ export class ChunkDatabase implements RetrievalLane {
   async deleteChunks(docId: string, baseId?: string): Promise<void> {
     const where = baseId !== undefined ? 'doc_id = ? AND base_id = ?' : 'doc_id = ?'
     const keys = baseId !== undefined ? [docId, baseId] : [docId]
-    await this.sweepChunks(where, keys, () => {
-      if (baseId !== undefined) this.replaceCachedVectors(baseId, docId, [])
-      else {
-        this.changedVectors()
-        for (const cachedId of this.vectorCache.keys()) this.replaceCachedVectors(cachedId, docId, [])
-      }
+    await this.sweepChunks(where, keys, partial => {
+      // During a yield a reader can cache both old rows and a surviving revision.
+      if (partial) this.forgetVectors(baseId)
+      else this.removeCachedDocumentVectors(docId, baseId)
     })
   }
 
@@ -1476,10 +1496,8 @@ export class ChunkDatabase implements RetrievalLane {
     return { vacuumed: true, reclaimedBytes: Math.max(0, pageCount - pageCountAfter) * pageSize }
   }
 
-  private readPragmaInt(pragma: string): number {
-    const row = this.db.prepare(`PRAGMA ${pragma}`).get() as Record<string, unknown> | undefined
-    if (row === undefined) return 0
-    const value = Object.values(row)[0]
+  private readPragmaInt(pragma: keyof typeof integerPragmas): number {
+    const value = this.db.prepare(integerPragmas[pragma]).get()?.[pragma]
     return typeof value === 'number' ? value : Number(value ?? 0)
   }
 
@@ -1869,6 +1887,12 @@ export class ChunkDatabase implements RetrievalLane {
       }
       await yieldTurn()
     }
+  }
+
+  private removeCachedDocumentVectors(docId: string, baseId?: string): void {
+    if (baseId !== undefined) return this.replaceCachedVectors(baseId, docId, [])
+    this.changedVectors()
+    for (const cachedId of this.vectorCache.keys()) this.replaceCachedVectors(cachedId, docId, [])
   }
 
   /** Every committed publication supplies the entire new document. Updating

@@ -94,6 +94,7 @@ describe('source markdown rendering', () => {
 
   it('escapes html and only links http(s) urls', () => {
     expect(escapeHtml('<script>alert(1)</script>')).toBe('&lt;script&gt;alert(1)&lt;/script&gt;')
+    expect(escapeHtml(`"reader's"`)).toBe('&quot;reader&#39;s&quot;')
     expect(inlineMarkdown('[ok](https://example.com/a)')).toContain('href="https://example.com/a"')
     expect(inlineMarkdown('[bad](javascript:alert(1))')).not.toContain('href="javascript')
   })

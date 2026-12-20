@@ -3,42 +3,9 @@ import { dirname, join } from 'node:path'
 import type { MineruDeploymentPlan, MineruModelFile } from './mineru-deployment-types.js'
 import { availableBytes, checkDeploymentPath, DeploymentError, verifyModelFile } from './mineru-deployment-plan.js'
 import { MINERU_MODEL_DIRECTORY } from './mineru-manifest.js'
-import { httpFetchPinned, normalizeHostname, resolveAllAddresses, withValidatedHost } from './net.js'
-import { isBlockedUrlHost } from './url-document.js'
-import { untilAbort } from './shared-work.js'
+import { fetchHubModelFile, UnsupportedModelRedirect } from './model-hub-download.js'
 
 export interface ModelDownloadProgress { completedBytes: number; totalBytes: number; file: string }
-
-// The Hub hands large files to its signed CDN. Never follow redirects
-// automatically. Mirrors must serve the bytes themselves, and each official
-// hop gets a fresh public-address check and its own pinned connection.
-async function downloadResponse(url: string, offset: number, signal: AbortSignal, fetcher?: typeof fetch): Promise<Response> {
-  let target = new URL(url)
-  const hub = target.origin === 'https://huggingface.co'
-  const headers: Record<string, string> = offset ? { Range: `bytes=${offset}-` } : {}
-  for (let hop = 0; hop <= 4; hop++) {
-    const host = normalizeHostname(target.hostname)
-    const local = !hub && ['localhost', '127.0.0.1', '::1'].includes(host)
-    const addresses = await untilAbort(resolveAllAddresses(host, local
-      ? ip => ip !== '127.0.0.1' && ip !== '::1'
-      : isBlockedUrlHost), signal)
-    signal.throwIfAborted()
-    const options = { signal, headers, redirect: 'manual' as const }
-    const response = await withValidatedHost(target.href, addresses, () => fetcher
-      ? fetcher(target.href, options)
-      : httpFetchPinned(target.href, { ...options, retries: 0, timeoutMs: 30 * 60_000 }))
-    if (response.status < 300 || response.status >= 400) return response
-    await response.body?.cancel().catch(() => {})
-    const location = response.headers.get('location')
-    if (!hub || !location) break
-    const next = new URL(location, target)
-    if (next.protocol !== 'https:' || next.username || next.password || next.port ||
-        !(next.hostname === 'huggingface.co' || next.hostname === 'cdn-lfs.huggingface.co' ||
-          next.hostname === 'cas-bridge.xethub.hf.co' || /^cdn-lfs(?:-[a-z0-9-]+)?\.hf\.co$/.test(next.hostname))) break
-    target = next
-  }
-  throw new DeploymentError('invalid_download', 'The model source returned an unsupported redirect.')
-}
 
 /** Fixed revision, no credentials, no untrusted browser URLs. Partial files are
  * retained, but never exposed to inference before full content verification. */
@@ -70,7 +37,10 @@ export async function downloadMineruModels(plan: MineruDeploymentPlan, signal: A
       if (offset < file.bytes) {
         const url = `${plan.modelEndpoint}/${plan.modelRepo.split('/').map(encodeURIComponent).join('/')}/resolve/${plan.modelRevision}/${file.path.split('/').map(encodeURIComponent).join('/')}`
         const budget = AbortSignal.any([signal, AbortSignal.timeout(30 * 60_000)])
-        const response = await downloadResponse(url, offset, budget, fetcher)
+        const response = await fetchHubModelFile(url, { offset, signal: budget, fetcher }).catch(error => {
+          if (error instanceof UnsupportedModelRedirect) throw new DeploymentError('invalid_download', error.message)
+          throw error
+        })
         try {
           if (!response.ok || !response.body) throw new DeploymentError('download_failed', `Model download returned HTTP ${response.status}. Retry preserves partial files.`)
           if (response.status === 206) {

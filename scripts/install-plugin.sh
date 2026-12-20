@@ -3,6 +3,8 @@
 # approvals already in place. One command, no interactive prompts.
 set -eu
 
+ALLOW_UNVERIFIED=no
+if [ "${1-}" = --allow-unverified ]; then ALLOW_UNVERIFIED=yes; shift; fi
 PROFILE=${1-${DSH_KB_PROFILE:-knowledge}}
 case "$PROFILE" in
   ''|.*|-*|*[!A-Za-z0-9._-]*) echo "Invalid DSH profile name" >&2; exit 1 ;;
@@ -14,12 +16,18 @@ else
   TARBALL=$(ls -t dsh-knowledge-*.tgz 2>/dev/null | head -1 || true)
 fi
 if [ -z "${TARBALL:-}" ] || [ ! -f "$TARBALL" ]; then
-  echo "usage: $0 [profile] [/absolute/path/dsh-knowledge-<version>.tgz]" >&2
+  echo "usage: KB_ARCHIVE_SHA256=<trusted digest> $0 [--allow-unverified] [profile] [/absolute/path/dsh-knowledge-<version>.tgz]" >&2
   echo "Archive missing: ${TARBALL:-no archive selected}" >&2
   exit 1
 fi
 case $TARBALL in /*) ;; *) TARBALL=./$TARBALL ;; esac
 TARBALL=$(cd "$(dirname "$TARBALL")" && pwd)/$(basename "$TARBALL")
+
+DSH_HOME_DIR=${DSH_HOME:-$HOME/.dsh}
+PROFILE_DIR=$DSH_HOME_DIR/profiles/$PROFILE
+for item in "$DSH_HOME_DIR/profiles" "$PROFILE_DIR" "$PROFILE_DIR/package.json" "$PROFILE_DIR/pnpm-workspace.yaml"; do
+  if [ -L "$item" ]; then echo "Refusing a symlinked profile or configuration" >&2; exit 1; fi
+done
 
 # Check the selected build before changing the profile. Keep the exact file
 # inventory for the post-install comparison, even on same-version upgrades.
@@ -29,31 +37,71 @@ cleanup_review() {
   node -e 'require("node:fs").rmSync(process.argv[1], {recursive:true,force:true})' "$REVIEW"
 }
 trap cleanup_review EXIT
-node - "$TARBALL" "$REVIEW" <<'JS'
+REVIEWED=$(node - "$TARBALL" "$REVIEW" "$ALLOW_UNVERIFIED" "$PROFILE_DIR" <<'JS'
 const fs = require('node:fs')
+const path = require('node:path')
+const trusted = process.env.KB_ARCHIVE_SHA256
+if (trusted === undefined && process.argv[4] !== 'yes') {
+  throw new Error('Set KB_ARCHIVE_SHA256 from a trusted release record or explicitly pass --allow-unverified.')
+}
 const bytes = fs.readFileSync(process.argv[2])
 const digest = require('node:crypto').createHash('sha256').update(bytes).digest('hex')
-if (process.env.KB_ARCHIVE_SHA256 !== undefined && digest !== process.env.KB_ARCHIVE_SHA256) {
+if (trusted !== undefined && digest !== trusted) {
   throw new Error('Archive differs from the verified SHA-256')
 }
-if (process.env.KB_ARCHIVE_SHA256 === undefined) {
-  console.error('No trusted checksum supplied. Set KB_ARCHIVE_SHA256 to verify the release before installation.')
+if (trusted === undefined) {
+  console.error('Warning: installing without a trusted KB_ARCHIVE_SHA256.')
   console.error('Computed SHA-256: ' + digest + '  ' + process.argv[2])
 }
 const dir = process.argv[3]
-require('node:child_process').execFileSync('tar', ['-xzf', '-', '-C', dir], { input: bytes })
+const tar = (...args) => require('node:child_process').execFileSync('tar', args, {
+  input: bytes, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024,
+  env: { ...process.env, LC_ALL: 'C', TAR_OPTIONS: '' },
+})
+// Preserve absolute paths in the listings only. Check the type separately
+// so filenames containing spaces cannot be confused with listing columns.
+function list(flags) {
+  const listing = tar(flags, '-')
+  if (!listing.endsWith('\n')) throw new Error('Incomplete archive listing')
+  return listing.slice(0, -1).split('\n')
+}
+const names = list('-tPzf')
+const entries = list('-tvPzf')
+const seen = new Set()
+if (!names.length || names.length !== entries.length) throw new Error('Invalid archive listing')
+for (const [index, name] of names.entries()) {
+  const type = entries[index][0]
+  const member = type === 'd' ? name.replace(/\/$/, '') : name
+  const parts = member.split('/')
+  if ((type !== '-' && type !== 'd') || parts[0] !== 'package' || /[\\\x00-\x1f\x7f]/.test(member) ||
+      parts.some(part => !part || part === '.' || part === '..') || seen.has(member)) {
+    throw new Error('Unsafe archive member or link')
+  }
+  seen.add(member)
+}
+tar('-xzf', '-', '-C', dir)
 if (JSON.parse(fs.readFileSync(dir + '/package/package.json', 'utf8')).name !== 'dsh-knowledge') {
   throw new Error('Expected a dsh-knowledge package archive')
 }
-JS
 
-DSH_HOME_DIR=${DSH_HOME:-$HOME/.dsh}
-PROFILE_DIR=$DSH_HOME_DIR/profiles/$PROFILE
-# Check both path components before creating anything beneath them.
-for item in "$DSH_HOME_DIR/profiles" "$PROFILE_DIR" "$PROFILE_DIR/package.json" "$PROFILE_DIR/pnpm-workspace.yaml"; do
-  if [ -L "$item" ]; then echo "Refusing a symlinked profile or configuration" >&2; exit 1; fi
-done
-mkdir -p "$PROFILE_DIR"
+// pnpm can retain a file: dependency. Keep exactly the reviewed bytes in a
+// private profile directory even after the temporary inventory is removed.
+const cache = path.resolve(process.argv[5], '.dsh-knowledge-archives')
+fs.mkdirSync(cache, { recursive: true, mode: 0o700 })
+const info = fs.lstatSync(cache)
+if (!info.isDirectory() || info.uid !== process.getuid() || (info.mode & 0o077)) {
+  throw new Error('Expected a private archive directory owned by the profile user')
+}
+const archive = path.join(cache, digest + '.tgz')
+const stage = path.join(cache, require('node:crypto').randomUUID() + '.tmp')
+const fd = fs.openSync(stage, 'wx', 0o400)
+try {
+  try { fs.writeFileSync(fd, bytes); fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
+  fs.renameSync(stage, archive)
+} finally { fs.rmSync(stage, { force: true }) }
+console.log(archive)
+JS
+)
 
 # Preserve an existing profile's packages, settings, comments and other
 # plugins' decisions. Fail before installation on a conflicting explicit choice.
@@ -101,7 +149,7 @@ if (policy.size) {
 }
 JS
 
-dsh plugin --profile "$PROFILE" add "$TARBALL"
+dsh plugin --profile "$PROFILE" add "$REVIEWED"
 
 # The plugin needs the web bundle to render its sidebar panel.
 node - "$PROFILE_DIR/package.json" "$REVIEW/package" <<'JS'

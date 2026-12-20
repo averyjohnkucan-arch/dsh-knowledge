@@ -96,11 +96,12 @@ test('B1/B2/B4: startGateway rejects duplicate security cookies, non-canonical a
   t.after(() => rm(dir, { recursive: true, force: true }))
   const tls = await certificate(dir, 'gw')
   let loginHits = 0
-  let forwarded
+  let forwarded, receivedHeaders
   const kbServer = createServer((req, res) => {
     if (req.url === '/knowledge/auth/login') {
       loginHits += 1
       forwarded = req.headers['x-forwarded-for']
+      receivedHeaders = req.headers
       res.writeHead(401, { 'content-type': 'application/json' }).end('{"ok":false}')
       return
     }
@@ -144,6 +145,12 @@ test('B1/B2/B4: startGateway rejects duplicate security cookies, non-canonical a
       req.end()
     })
 
+  assert.equal((await send('GET', '/healthz', { host: 'other.example' })).status, 403)
+  assert.equal((await send('GET', '/healthz', { origin: 'https://other.example' })).status, 403)
+  const health = await send('GET', '/healthz')
+  assert.equal(health.status, 503) // The fixture has no ready index version.
+  assert.match(health.headers['strict-transport-security'], /max-age=/)
+
   // B2: Percent-encoded, trailing-slash, and fragment auth routes are rejected at the gateway (403).
   assert.equal((await send('POST', '/knowledge/%61uth/login', { origin: 'https://kb.example' })).status, 403)
   assert.equal((await send('POST', '/knowledge/auth/login/', { origin: 'https://kb.example' })).status, 403)
@@ -166,12 +173,17 @@ test('B1/B2/B4: startGateway rejects duplicate security cookies, non-canonical a
   // reach the downstream limiter. Two clients share the same proxies.
   const login = (client, prefix) => send('POST', '/knowledge/auth/login', {
     origin: 'https://kb.example',
+    'x-forwarded-port': '80',
+    'x-forwarded-extra': 'ignored',
     'x-forwarded-for': '198.51.100.' + prefix + ', ' + client + ', 192.0.2.10',
   })
   for (let i = 0; i < 30; i += 1) {
     assert.equal((await login('203.0.113.1', i)).status, 401)
   }
   assert.equal(forwarded, '203.0.113.1')
+  assert.equal(receivedHeaders['x-forwarded-proto'], 'https')
+  assert.equal(receivedHeaders['x-forwarded-port'], undefined)
+  assert.equal(receivedHeaders['x-forwarded-extra'], undefined)
   assert.equal(loginHits, 30)
   const limited = await login('203.0.113.1', 30)
   assert.equal(limited.status, 429)

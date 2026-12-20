@@ -9,7 +9,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { ollamaBase } from '../ollama-endpoint.js'
 import { nativeState } from './native-scope.js'
-import { errorBodyText, httpFetchPinnedNoRedirect } from './net.js'
+import { errorBodyText, fetchConfiguredProvider } from './net.js'
 import { readJsonResponse } from './response-body.js'
 
 export interface OllamaPullStatus {
@@ -70,7 +70,7 @@ export interface OllamaModelInfo {
 export async function listOllamaModels(baseUrl: string, caller?: AbortSignal): Promise<OllamaModelInfo[]> {
   const timeout = AbortSignal.timeout(30_000)
   const signal = caller ? AbortSignal.any([caller, timeout]) : timeout
-  const response = await httpFetchPinnedNoRedirect(ollamaBase(baseUrl) + '/api/tags', { timeoutMs: 30_000, signal })
+  const response = await fetchConfiguredProvider(ollamaBase(baseUrl) + '/api/tags', { timeoutMs: 30_000, signal })
   if (!response.ok) { await response.body?.cancel(); throw new Error('Ollama tags failed (HTTP ' + response.status + ')') }
   const json = await readJsonResponse<{ models?: Array<{ name?: string; size?: number }> }>(response, undefined, signal)
   return (json.models ?? [])
@@ -83,7 +83,7 @@ export async function listOllamaModels(baseUrl: string, caller?: AbortSignal): P
 
 /** Delete an installed model (Ollama refuses models that are currently running). */
 export async function deleteOllamaModel(model: string, baseUrl: string): Promise<void> {
-  const response = await httpFetchPinnedNoRedirect(`${ollamaBase(baseUrl)}/api/delete`, {
+  const response = await fetchConfiguredProvider(`${ollamaBase(baseUrl)}/api/delete`, {
     method: 'DELETE',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ model }),
@@ -117,7 +117,7 @@ export function startOllamaPull(model: string, baseUrl: string): { jobId: string
   const watchdog = setTimeout(expire, PULL_TIMEOUT_MS)
   const run = async () => {
     controller.signal.throwIfAborted()
-    const response = await httpFetchPinnedNoRedirect(job.endpoint + '/api/pull', {
+    const response = await fetchConfiguredProvider(job.endpoint + '/api/pull', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model, stream: true }),
       timeoutMs: PULL_TIMEOUT_MS, signal: controller.signal,
     })

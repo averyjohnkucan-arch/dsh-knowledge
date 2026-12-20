@@ -1,3 +1,4 @@
+import './helpers/provider-dns.js'
 import { createHash } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { createServer } from 'node:http'

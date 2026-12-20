@@ -120,6 +120,7 @@ export class ProcessorTransport {
           approved = await resolveAllAddresses(url.hostname, isBlockedUrlHost)
         }
         const send = () => httpFetchPinned(url.toString(), {
+          allowPrivateProvider: url.origin === this.base.origin,
           redirect: 'manual',
           method: options.method ?? 'GET',
           headers: Object.fromEntries(headers.entries()),

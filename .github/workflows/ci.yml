@@ -175,7 +175,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             python: '3.12'
           - os: windows-latest
             python: '3.13'
@@ -186,7 +186,15 @@ jobs:
         with:
           node-version: 24.x
           cache: pnpm
+      # Use the distribution's protected interpreter on Linux. Hosted
+      # tool-cache ancestors may grant write access to other accounts.
+      - name: Provision the system Python virtual environment module
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y python3.12-venv
       - uses: actions/setup-python@v7.1.0
+        if: runner.os == 'Windows'
         id: setup-python
         with:
           python-version: ${{ matrix.python }}
@@ -209,7 +217,8 @@ jobs:
           node --input-type=module -e "await import('./node_modules/dsh-knowledge/lib/knowledge/mineru-deployment.mjs')"
       - name: Run real managed MinerU install and parse smoke
         env:
-          MINERU_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+          MINERU_PYTHON: ${{ steps.setup-python.outputs.python-path || '/usr/bin/python3.12' }}
+          DSH_KNOWLEDGE_MINERU_PYTHON: ${{ steps.setup-python.outputs.python-path || '/usr/bin/python3.12' }}
           MINERU_PACKAGE_ROOT: ${{ runner.temp }}/managed-package/node_modules/dsh-knowledge
           MINERU_SMOKE_REPORT_PATH: ${{ runner.temp }}/managed-mineru-smoke-report.json
         run: npm run smoke:mineru-managed

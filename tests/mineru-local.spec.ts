@@ -1,3 +1,4 @@
+import './helpers/provider-dns.js'
 import { latch } from './helpers/latch.js'
 import { setAddressResolver } from '../src/knowledge/net.js'
 import { ProcessingGate } from '../src/knowledge/processing-gate.js'

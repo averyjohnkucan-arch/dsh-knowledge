@@ -110,7 +110,13 @@ export DSH_HOME="$HOME/.dsh-kb-staging"
 export KB_PROFILE=web
 ```
 
-The shell installer needs `tar` and `mktemp`. It compares the installed files with the selected archive before enabling bundles, including when two builds have the same version.
+The shell installer needs `tar` and `mktemp`. Set `KB_ARCHIVE_SHA256` to the
+64 lowercase hexadecimal characters from a trusted release record. The
+installer checks the digest and archive members before changing the profile.
+It keeps the reviewed archive in the profile's private
+`.dsh-knowledge-archives/` directory so pnpm can resolve local dependencies
+on later installs. It compares the installed files with that archive before
+enabling bundles, including when two builds have the same version.
 
 For a fresh profile the installer sets the required build approvals and adds the
 profile bundles. It preserves existing workspace settings and unrelated build
@@ -124,7 +130,8 @@ and symlinked profiles. Only omitting the profile argument selects
 `DSH_KB_PROFILE` or its default, `knowledge`.
 
 ```sh
-sh scripts/install-plugin.sh "${KB_PROFILE:?Choose a staging profile}" dsh-knowledge-3.0.0-rc.2.tgz &&
+KB_ARCHIVE_SHA256="${KB_ARCHIVE_SHA256:?Set the trusted archive digest}" \
+  sh scripts/install-plugin.sh "${KB_PROFILE:?Choose a staging profile}" dsh-knowledge-3.0.0-rc.2.tgz &&
 dsh --profile "$KB_PROFILE" --no-open --port 3095
 ```
 
@@ -181,10 +188,10 @@ Use Node.js 24.9.0 or later in the 24.x series and pnpm 11.7.0 from the
 
 Export `DSH_HOME` and `KB_PROFILE` as in section 1.1. From the clean plugin checkout,
 build and install one checked archive. The verifier refuses to replace an
-existing file. Keep the printed SHA-256 with your deployment record. When
-`KB_ARCHIVE_SHA256` is set, the installer compares it with the archive before
-changing the profile. Without it, the installer accepts a prebuilt archive
-without checking a digest.
+existing file. Keep the printed SHA-256 with your deployment record. For an
+explicitly unverified development install, omit `KB_ARCHIVE_SHA256` and put
+`--allow-unverified` before the profile name. The installer prints a warning
+and the computed digest. A supplied digest must always match.
 
 ```sh
 set -eu

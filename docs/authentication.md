@@ -41,7 +41,7 @@ look identical to a direct local administrator's requests.
 For HTTPS termination, set `DSH_KNOWLEDGE_PUBLIC_ORIGIN` to the external
 HTTPS origin. It marks both session and reader cookies Secure. Configure
 `DSH_KNOWLEDGE_TRUSTED_PROXIES` with the gateway peer IPs to accept the
-gateway's client address for login limits. The standalone service reads these
+gateway's client address for login limits. Each trusted proxy must append the address of its peer. The resolver walks from the right and stops at the first untrusted address. Never include end-user subnets in this list. The standalone service reads these
 from `publicOrigin` and `trustedProxies` in its own config. Keep the indexer
 accessible only from the gateway and administration network.
 
@@ -185,7 +185,8 @@ the choice of check depends on `verifyFiles`.
   each file when its cached decision expires.
 
 The checks use the signed-in user's ticket over signed, encrypted SMB3.
-Decisions are cached for about 60 seconds. Missing tickets, SMB errors,
+Search decisions are cached for about 60 seconds. Downloading an original
+requests a fresh permission check. Missing tickets, SMB errors,
 unmappable paths or missing required digests hide the affected content.
 
 - Retrieval always filters before ranking: the requested scope is resolved,

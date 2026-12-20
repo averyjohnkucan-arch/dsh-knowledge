@@ -318,6 +318,7 @@ describe('adversarial regressions (round 3)', () => {
   it('B2 & B4: canonical auth paths reject trailing/encoded variants and trusted proxy isolates login peer rate limit', async () => {
     vi.stubEnv('DSH_KNOWLEDGE_ALLOW_MEMORY', '1')
     vi.stubEnv('DSH_KNOWLEDGE_PUBLIC_ORIGIN', 'https://kb.example')
+    vi.stubEnv('DSH_KNOWLEDGE_TRUSTED_PROXIES', '127.0.0.1,2001:db8:0:0:0:0:0:1')
     const dir = await tempDir('dsh-ad-rate-')
     const { writeFile } = await import('node:fs/promises')
     const adMockFile = join(dir, 'ad.json')
@@ -396,15 +397,15 @@ describe('adversarial regressions (round 3)', () => {
       expect(await postRaw('/knowledge/x/../auth/login', { username: 'alice', password: 'StrongPass!123' })).toBe(404)
       expect(await postRaw('/knowledge/auth/login#x', { username: 'alice', password: 'StrongPass!123' })).toBe(404)
 
-      // B4: Exhaust 30 failed attempts from client IP A via trusted loopback gateway.
+      // Two trusted hops. Client-supplied prefixes must not change the bucket.
       for (let i = 0; i < 30; i += 1) {
-        const res = await post('/knowledge/auth/login', { username: `u${i}`, password: 'wrong' }, { 'x-forwarded-for': '203.0.113.10' })
+        const res = await post('/knowledge/auth/login', { username: `u${i}`, password: 'wrong' }, { 'x-forwarded-for': `198.51.100.${i}, 203.0.113.10, 2001:db8::1` })
         expect([401, 429]).toContain(res.status)
       }
       // IP A is now rate limited (429).
       expect((await post('/knowledge/auth/login', { username: 'alice', password: 'StrongPass!123' }, { 'x-forwarded-for': '203.0.113.10' })).status).toBe(429)
       // Legitimate user from IP B MUST still succeed (200), not be locked out by IP A.
-      expect((await post('/knowledge/auth/login', { username: 'alice', password: 'StrongPass!123' }, { 'x-forwarded-for': '198.51.100.20' })).status).toBe(200)
+      expect((await post('/knowledge/auth/login', { username: 'alice', password: 'StrongPass!123' }, { 'x-forwarded-for': '198.51.100.20, 2001:db8::1' })).status).toBe(200)
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()))
       await ctx.fiber.dispose()

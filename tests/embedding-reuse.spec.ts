@@ -252,12 +252,14 @@ describe('embedding hash reuse (Cherry decision A4)', () => {
     const doc = await service.addTextDocument({ baseId: base.id, title: 'rules', content })
     expect(doc).toMatchObject({ rawText: content, chunkCount: 0 })
 
-    // Reproduce a generation stored by 0.5.3, including its obsolete vector.
+    // Reproduce a generation stored by 0.5.3 via the legacy untagged write path.
     const store = (service as unknown as { store: Store }).store
     expect(await store.recoverInterruptedImports(Date.now() + 1)).toEqual({ removed: 0, resume: [] })
-    await store.commitDocumentGeneration({ ...doc, chunkCount: 1 }, [
+    await store.putDocument({ ...doc, chunkCount: 1 })
+    await store.putChunks([
       { id: 'old-rule', docId: doc.id, baseId: base.id, index: 0, text: '---', embedding: [1, 0] },
     ])
+    expect(store.getChunk('old-rule')?.embedding).toEqual([1, 0])
     expect(service.stats(base.id)).toMatchObject({ staleEmbeddings: true, staleChunkCount: 1 })
     const rebuilt = await service.reindexDocument(doc.id)
     expect(rebuilt).toMatchObject({ rawText: content, chunkCount: 0 })

@@ -4,6 +4,12 @@ The installer runs with Node 24 and Docker Compose v2 on a host with access to t
 
 Set `workerStartupSeconds` to cover weight staging and model warm-up. The default is 3,700 seconds. The installer applies it to the worker health grace period and gives Compose another 120 seconds to report readiness. Other roles retain a 120-second activation deadline when installed independently. The optional manifest field `reserveBytes` sets minimum free bytes on the project filesystem. Check the Docker image store and distinct data mounts separately. Before installation, provision the Compose project directory, the external mounts and credentials expected by the role configuration, and enough disk for the images and persistent data. Review the actual Compose mounts and service health checks. `PROJECT_DIR` is the base for relative mounts, environment files and application configuration. Keep its path and the Compose project name stable for upgrades. Store installer state in a durable service-owned directory. Installation snapshots the supplied Compose file, image overrides, inventory and the project license. It leaves persistent volumes and bind mounts in place.
 
+The installer resolves Docker once from standard system installation paths.
+For a nonstandard installation, set `DSH_DOCKER_CLI` to the absolute path of
+a trusted Docker executable. The offline `verify` command needs only Node.
+Keep the `releases/` directory, release snapshots, and `deployment.json` in
+the service-owned state directory. The installer rejects symlinks there.
+
 ## Pin an approved release
 
 Copy `release.example.json` and update its paths relative to the manifest. For each role, record the platform-specific registry reference with an immutable manifest digest and the image ID returned by `docker image inspect` for that exact image. These hashes identify different objects. A multi-platform registry index may be used as the reference only when the selected image ID and platform are recorded and verified. Complete the inventory for the actual images, including the approved license and notices for the resolved dependencies. Preserve the repository license and corresponding source obligations, and complete engine and model terms review independently. The bundled example inventory is a template. It does not approve third-party redistribution or commercial use.

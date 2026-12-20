@@ -70,7 +70,7 @@ export async function completionBytes(body, signal, limitCode = 'worker_response
 
 export function send(res, status, data, headers = {}) {
   if (!res.destroyed && !res.writableEnded) {
-    res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store', ...headers });
+    res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store', ...headers, 'x-content-type-options': 'nosniff' });
     res.end(JSON.stringify(data));
   }
 }

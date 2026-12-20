@@ -20,6 +20,17 @@ const openSeeded = (): ChunkDatabase => {
 afterEach(() => {})
 
 describe('ChunkDatabase lexical lane', () => {
+  it('counts and searches scopes larger than the SQLite parameter limit with exclusions', async () => {
+    const db = openSeeded()
+    try {
+      const bases = [...Array.from({ length: 33000 }, (_, i) => 'missing-' + i), 'b1']
+      const filter = { docIds: ['d1', 'd2', 'd3'], excludeChunkIds: ['c2'] }
+      for (const query of ['"hello" world', '中文']) {
+        expect(await db.lexical(query, bases, 5, filter)).toMatchObject({ total: 1, hits: [{ id: 'c1' }] })
+      }
+    } finally { db.close() }
+  })
+
   it('keeps a specific record in a question about many almost identical records', async () => {
     const db = open()
     try {

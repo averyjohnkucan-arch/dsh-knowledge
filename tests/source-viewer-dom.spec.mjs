@@ -357,7 +357,7 @@ describe('continuous source viewer', () => {
   })
 
   it('renders complete embedded HTML tables while leaving fenced samples literal', async () => {
-    const html = '<table><tr><td colspan="2">Total</td><td><strong>81</strong></td></tr></table>'
+    const html = '<table><tr><td colspan="2">Total</td><td data-untrusted="value"><strong>81</strong></td></tr></table>'
     const text = '# Ledger\n\n' + html + '\n\n```html\n<p>Sample</p>\n```'
     const { window, doc, close } = browser(() => ({
       start: 0, end: text.length, text, total: text.length, line: 1, revision: 'r', title: 'Sheet.md',
@@ -367,6 +367,7 @@ describe('continuous source viewer', () => {
       window.show(false)
       await vi.waitFor(() => expect(doc.querySelector('.kb-html-block td strong mark')?.textContent).toBe('81'))
       expect(doc.querySelector('td').colSpan).toBe(2)
+      expect(doc.querySelector('td[data-untrusted]')).toBeNull()
       expect(doc.querySelector('pre code').textContent).toBe('<p>Sample</p>')
     } finally { close() }
   })

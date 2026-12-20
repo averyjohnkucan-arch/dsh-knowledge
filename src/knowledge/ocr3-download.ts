@@ -9,25 +9,61 @@
  */
 
 import { createHash } from 'node:crypto'
-import { createReadStream, createWriteStream } from 'node:fs'
-import { mkdir, rename, rm, stat } from 'node:fs/promises'
+import { constants, createReadStream } from 'node:fs'
+import { type FileHandle, lstat, mkdir, open, rename, rm, stat } from 'node:fs/promises'
 import { basename, dirname } from 'node:path'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { setTimeout as delay } from 'node:timers/promises'
-import { applyGlobalProxy } from './net.js'
+import { httpFetchPinned, resolveAllAddresses, withValidatedHost } from './net.js'
 import type { Ocr3PinnedAsset } from './ocr3-release.js'
+import { untilAbort } from './shared-work.js'
+import { isBlockedUrlHost } from './url-host.js'
 
 export type DownloadProgress = (receivedBytes: number) => void
 
 class DownloadFailure extends Error {
-  /** A 4xx (except timeout/range) is not worth retrying. */
-  permanent = false
+  constructor(message: string, readonly permanent = false) { super(message) }
 }
 
-async function fileSize(path: string): Promise<number> {
+const DOWNLOAD_TIMEOUT = 45 * 60_000
+const sources = new Set(['github.com', 'raw.githubusercontent.com', 'files.pythonhosted.org'])
+const releaseAssets = new Set(['release-assets.githubusercontent.com', 'objects.githubusercontent.com'])
+
+// Only GitHub release downloads need a cross-origin redirect. A fresh DNS
+// check and direct pinned connection are required even for same-origin hops.
+async function downloadResponse(url: string, headers: Record<string, string>, signal: AbortSignal): Promise<Response> {
+  const source = URL.parse(url)
+  if (!source || !sources.has(source.hostname)) throw new DownloadFailure('Unsupported OCR3 download source', true)
+  let target = source
+  for (let hop = 0; hop <= 4; hop++) {
+    signal.throwIfAborted()
+    if (target.protocol !== 'https:' || target.username || target.password || target.port ||
+        (target.hostname !== source.hostname && !(source.hostname === 'github.com' && releaseAssets.has(target.hostname)))) break
+    const addresses = await untilAbort(resolveAllAddresses(target.hostname, address => {
+      if (isBlockedUrlHost(address)) throw new DownloadFailure('OCR3 download source resolves to a private address', true)
+      return false
+    }), signal)
+    signal.throwIfAborted()
+    const response = await withValidatedHost(target.href, addresses, () => httpFetchPinned(target.href, {
+      headers, signal, redirect: 'manual', retries: 0, timeoutMs: DOWNLOAD_TIMEOUT,
+    }))
+    if (response.status < 300 || response.status >= 400) return response
+    await response.body?.cancel().catch(() => {})
+    const location = response.headers.get('location')
+    if (!location || ![301, 302, 303, 307, 308].includes(response.status)) break
+    const next = URL.parse(location, target)
+    if (!next) break
+    target = next
+  }
+  throw new DownloadFailure('Unsupported OCR3 download source or redirect', true)
+}
+
+async function fileSize(path: string, partial = false): Promise<number> {
   try {
-    return (await stat(path)).size
+    const file = partial ? await lstat(path) : await stat(path)
+    if (partial && (!file.isFile() || file.nlink !== 1)) throw new DownloadFailure('Unsafe OCR3 partial download', true)
+    return file.size
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0
     throw error
@@ -70,7 +106,6 @@ export async function downloadPinnedAsset(
   report: DownloadProgress,
   signal: AbortSignal,
 ): Promise<void> {
-  applyGlobalProxy()
   await mkdir(dirname(path), { recursive: true, mode: 0o700 })
   if (await verifyPinnedAsset(path, asset, signal)) {
     report(asset.bytes)
@@ -80,16 +115,16 @@ export async function downloadPinnedAsset(
   const label = basename(path)
   for (let attempt = 0; ; attempt += 1) {
     signal.throwIfAborted()
-    let offset = await fileSize(partial)
+    let offset = await fileSize(partial, true)
     if (offset > asset.bytes) {
       await rm(partial, { force: true })
       offset = 0
     }
-    const timeout = AbortSignal.any([signal, AbortSignal.timeout(45 * 60_000)])
+    const timeout = AbortSignal.any([signal, AbortSignal.timeout(DOWNLOAD_TIMEOUT)])
     const headers: Record<string, string> = { 'accept-encoding': 'identity' }
     if (offset > 0) headers.Range = `bytes=${offset}-`
     try {
-      const response = await fetch(url, { headers, signal: timeout })
+      const response = await downloadResponse(url, headers, timeout)
       if (!response.ok || response.body === null) {
         await response.body?.cancel()
         if (response.status === 416) {
@@ -97,9 +132,8 @@ export async function downloadPinnedAsset(
           await rm(partial, { force: true })
           throw new DownloadFailure(`Download range rejected for ${label} (HTTP 416)`)
         }
-        const failure = new DownloadFailure(`Download failed for ${label} (HTTP ${response.status})`)
-        failure.permanent = response.status >= 400 && response.status < 500 && ![408, 416, 429].includes(response.status)
-        throw failure
+        const permanent = response.status >= 400 && response.status < 500 && ![408, 429].includes(response.status)
+        throw new DownloadFailure(`Download failed for ${label} (HTTP ${response.status})`, permanent)
       }
       if (response.status === 206) {
         if (!rangeHeader(response.headers.get('content-range'), offset, asset.bytes)) {
@@ -130,19 +164,31 @@ export async function downloadPinnedAsset(
           done(null, chunk)
         },
       })
-      await pipeline(
-        Readable.fromWeb(response.body as import('node:stream/web').ReadableStream<Uint8Array>),
-        meter,
-        createWriteStream(partial, { flags: offset > 0 ? 'a' : 'w', mode: 0o600 }),
-        { signal: timeout },
-      )
-      const complete = await fileSize(partial)
+      // A path checked before the network request may have changed. Verify
+      // the open handle before truncating or appending to any existing file.
+      const flags = constants.O_CREAT | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0) |
+        (constants.O_NONBLOCK ?? 0) | (offset > 0 ? constants.O_APPEND : 0)
+      let handle: FileHandle | undefined
+      try {
+        handle = await open(partial, flags, 0o600)
+        const file = await handle.stat()
+        if (!file.isFile() || file.nlink !== 1 || (offset > 0 && file.size !== offset)) {
+          throw new DownloadFailure('Unsafe or changed OCR3 partial download', true)
+        }
+        if (offset === 0) await handle.truncate()
+        await pipeline(
+          Readable.fromWeb(response.body as import('node:stream/web').ReadableStream<Uint8Array>),
+          meter, handle.createWriteStream(), { signal: timeout },
+        )
+      } finally {
+        await handle?.close()
+        if (!response.body.locked) await response.body.cancel().catch(() => {})
+      }
+      const complete = await fileSize(partial, true)
       if (complete !== asset.bytes) throw new DownloadFailure(`Incomplete download for ${label}`)
       if (!(await verifyPinnedAsset(partial, asset, signal))) {
         await rm(partial, { force: true })
-        const failure = new DownloadFailure(`Checksum mismatch for ${label}; the download was discarded.`)
-        failure.permanent = true
-        throw failure
+        throw new DownloadFailure(`Checksum mismatch for ${label}; the download was discarded.`, true)
       }
       await rename(partial, path)
       report(asset.bytes)

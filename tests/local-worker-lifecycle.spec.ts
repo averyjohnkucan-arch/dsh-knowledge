@@ -1,5 +1,5 @@
 import { withNativeOwner } from '../src/knowledge/native-scope.js'
-import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, sep } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -390,6 +390,14 @@ describe('local embedding process lifecycle', () => {
     expect(processState.instances[0]!.messages.map(item => (item as { operation: string }).operation)).toEqual(['load'])
     processState.mode = 'success'
     await expect(embedQueryTexts('test/model', ['live'])).resolves.toEqual([[1, 0]])
+  })
+
+  it('refuses to renew readiness for a substituted built-in cache before asking a worker to probe it', async () => {
+    const id = 'Xenova/gte-small'
+    await cp(join(root, 'test/model'), join(root, id), { recursive: true })
+    await expect(loadLocalModel(id)).rejects.toThrow(/integrity verification/)
+    expect(processState.instances).toHaveLength(0)
+    expect(getLocalModelStatus(id)).toMatchObject({ status: 'error', runtimeState: 'error' })
   })
 
   it('protects cached weights until the active validation finishes', async () => {

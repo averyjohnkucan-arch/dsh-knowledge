@@ -4,6 +4,7 @@
  * at 20–25. The import must shrink the batch and retry the same slice instead
  * of failing the whole document.
  */
+import './helpers/provider-dns.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
 import { FakeTable } from './helpers/memory-kv-table.js'

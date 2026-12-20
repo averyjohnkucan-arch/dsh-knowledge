@@ -9,7 +9,7 @@ an issue on the latest release before reporting it when practical.
 
 Use GitHub's private vulnerability report flow:
 
-<https://github.com/Soren-ABT/dsh-knowledge/security/advisories/new>
+<https://github.com/averyjohnkucan-arch/dsh-knowledge/security/advisories/new>
 
 Do not publish exploit details, credentials, private document content, or
 unredacted logs in a public issue. Include the affected version, DSH version or

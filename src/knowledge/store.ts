@@ -26,7 +26,7 @@ import { knowledgeDomainSpec, TABLES } from './domain.js'
 import type { ConfigOverrides } from './domain.js'
 import { documentWriteFailure, isMetadataWriteFailure, MetadataWriteError, MetadataWriter } from './metadata-write.js'
 import type { ResearchJournal } from './research-journal.js'
-import { ChunkDatabase, validateRebuildTarget, hashEmbeddingText, legacyChunkFilePath, migrateLegacyChunkFile, resolveChunkStorePath, searchTextOf, validateDocumentGeneration } from './chunkdb.js'
+import { ChunkDatabase, chunkScopes, validateRebuildTarget, hashEmbeddingText, legacyChunkFilePath, migrateLegacyChunkFile, resolveChunkStorePath, searchTextOf, validateDocumentGeneration } from './chunkdb.js'
 import type { RetrievalDocumentFilter, RetrievalLane, StagedDocumentGeneration, UsageTimeseriesPoint } from './chunkdb.js'
 import type {
   KnowledgeBase,
@@ -1010,7 +1010,8 @@ class DomainStore implements Store {
       if (options?.expectedUpdatedAt !== undefined && current.updatedAt !== options.expectedUpdatedAt) {
         throw new Error('document_changed_during_generation')
       }
-      if (doc.chunkCount !== chunks.length) throw new Error('document generation chunk count mismatch')
+      // A rejected publication must preserve the previous recovery checkpoint.
+      validateDocumentGeneration(doc, chunks, true)
       if (!options?.replace) this.chunkDb.stageDocumentGeneration(doc, chunks)
       // Chunks, the recovery journal and the document row publish in one
       // SQLite transaction: a document can never be marked ready without its
@@ -1559,6 +1560,7 @@ class MemoryStore implements Store {
   async deleteBase(id: string): Promise<void> {
     this.bases.delete(id)
     await this.deleteDocumentsByBase(id)
+    await this.deleteChunksByBase(id)
     if (this.defaultBaseId === id) this.defaultBaseId = undefined
   }
 
@@ -1769,10 +1771,11 @@ class MemoryStore implements Store {
   }
 
   async putChunks(chunks: KnowledgeChunk[]): Promise<void> {
-    // Mirror the SQLite store's replace semantics: drop the document's old
-    // rows, then insert the new bundle (a reindex must not leave stale chunks).
-    const docId = chunks.length > 0 ? chunks[0].docId : undefined
-    if (docId !== undefined) await this.deleteChunks(docId)
+    if (!chunks.length) return
+    const scopes = chunkScopes(chunks)
+    for (const [id, row] of this.chunks) {
+      if (scopes.get(row.baseId)?.has(row.docId)) this.chunks.delete(id)
+    }
     for (const chunk of chunks) this.chunks.set(chunk.id, chunk)
   }
 

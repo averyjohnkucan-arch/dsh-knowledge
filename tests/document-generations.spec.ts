@@ -53,6 +53,58 @@ async function storage(fixture = domainFixture()) {
 }
 
 describe('generation staging and atomic publication', () => {
+  it.each(['disk', 'memory'])('requires an encoder before replacing a checkpoint or publishing vectors on %s', async kind => {
+    const store = kind === 'disk' ? (await storage()).store : await openStore(undefined, { allowMemory: true })
+    if (kind === 'memory') {
+      stores.push(store)
+      await store.putBase(base)
+      await store.putDocument(document)
+      await store.putChunks([oldChunk])
+    }
+    await store.stageDocumentGeneration(nextDocument, [newChunk])
+    for (const embeddingModel of [undefined, '', '  ']) {
+      const invalid = { ...newChunk, embeddingModel }
+      await expect(store.commitDocumentGeneration(nextDocument, [invalid])).rejects.toThrow(/encoder/)
+      if (kind === 'disk') {
+        expect(() => chunkDbOf(store).publishDocumentGeneration(nextDocument, [invalid], 1)).toThrow(/encoder/)
+      }
+    }
+    expect(store.listChunksByDoc(document.id)).toEqual([oldChunk])
+    expect(store.getStagedDocumentGeneration(document.id)?.chunks).toEqual([newChunk])
+    const lexical = { ...newChunk, embedding: undefined, embeddingModel: undefined }
+    await store.commitDocumentGeneration(nextDocument, [lexical])
+    expect(store.getChunk(newChunk.id)?.text).toBe(newChunk.text)
+  })
+
+  it.each(['disk', 'memory'])('replaces every supplied base and document pair in a mixed batch on %s', async kind => {
+    const store = kind === 'disk' ? (await storage()).store : await openStore(undefined, { allowMemory: true })
+    if (kind === 'memory') stores.push(store)
+    const second = { ...oldChunk, id: 'old-second', baseId: 'other', docId: 'second' }
+    const retained = { ...oldChunk, id: 'retained', baseId: 'other' }
+    await store.putChunkBatch([oldChunk, second, retained])
+    await store.putChunks([newChunk, { ...second, id: 'new-second' }])
+    expect(store.listChunks(base.id).map(row => row.id)).toEqual(['new'])
+    expect(store.listChunks('other').map(row => row.id).sort()).toEqual(['new-second', 'retained'])
+  })
+
+  it('records committed raw paths only for the deleted document incarnation', async () => {
+    const { store } = await storage()
+    const db = chunkDbOf(store)
+    const live = { ...document, rawFilePath: 'base/live' }
+    const pending = { ...nextDocument, rawFilePath: 'base/committed' }
+    const staged = { ...nextDocument, rawFilePath: 'base/staged' }
+    for (const previous of [document.createdAt, document.createdAt + 1]) {
+      db.putDocumentRow(live)
+      db.publishDocumentGeneration(pending, [newChunk], previous)
+      db.stageDocumentGeneration(staged, [newChunk])
+      expect(db.deleteDocumentRow(live.id, true)).toBe(true)
+      const expected = [live.rawFilePath, staged.rawFilePath]
+      if (previous === document.createdAt) expected.push(pending.rawFilePath)
+      expect(db.documentRemovals(live.id)).toEqual([{ id: live.id, baseId: base.id, paths: expected }])
+      db.forgetDocumentRemoval(live.id)
+    }
+  })
+
   it.each(['disk', 'memory'])('isolates retries from prior batches with the same revision on %s', async kind => {
     const store = kind === 'disk' ? (await storage()).store : await openStore(undefined, { allowMemory: true })
     if (kind === 'memory') {
@@ -101,6 +153,26 @@ describe('generation staging and atomic publication', () => {
       db.putChunks([{ ...oldChunk, id: 'survivor' }])
       await deleting
       expect(db.listChunksByDoc(document.id).map(row => row.id)).toEqual(['survivor'])
+    } finally { time.mockRestore() }
+  })
+
+  it.each(['base', 'document'])('keeps a new revision with the same rowid and chunk ID during a paged %s sweep', async scope => {
+    const { store } = await storage()
+    const db = chunkDbOf(store)
+    db.putChunks(Array.from({ length: 2100 }, (_, index) => ({
+      ...oldChunk, id: 'old-' + index, index, processingRevision: index % 2 ? 'rev-1' : undefined,
+    })))
+    let clock = Date.now()
+    const time = vi.spyOn(Date, 'now').mockImplementation(() => clock += 100)
+    try {
+      const deleting = scope === 'base' ? db.deleteChunksByBase(base.id) : db.deleteChunks(document.id, base.id)
+      expect(db.listChunksByDoc(document.id)).toHaveLength(100)
+      // ON CONFLICT updates in place so the revision is the only changed identity field.
+      db.putChunkBatch([{ ...newChunk, id: 'old-2099' }])
+      expect((await db.vector([1, 0], [base.id], 1)).total).toBe(100)
+      await deleting
+      expect(db.listChunksByDoc(document.id)).toEqual([{ ...newChunk, id: 'old-2099' }])
+      expect(await db.vector([1, 0], [base.id], 1)).toMatchObject({ total: 1, hits: [{ id: 'old-2099' }] })
     } finally { time.mockRestore() }
   })
 

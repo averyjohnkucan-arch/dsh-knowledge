@@ -175,6 +175,17 @@ export function parseRetryAfterMs(header: string | null, fallbackMs = 1000): num
   return Number.isFinite(ms) ? Math.max(0, ms) : undefined
 }
 
+// App credentials and bearer tokens must use TLS. Preserve local emulators.
+function graphEndpoint(value: string, label: string): URL {
+  let url: URL
+  try { url = new URL(value) } catch { throw new Error('Invalid ' + label) }
+  const local = url.protocol === 'http:' && ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname)
+  if ((url.protocol !== 'https:' && !local) || url.username || url.password || url.hash || url.search) {
+    throw new Error(label + ' requires a credential-free HTTPS URL or loopback HTTP')
+  }
+  return url
+}
+
 /** Microsoft Graph HTTP client with an injectable transport. */
 export class GraphClient {
   private readonly sidLookups = new Map<string, Promise<string | undefined>>()
@@ -187,7 +198,7 @@ export class GraphClient {
   ) {}
 
   private graphRoot(): string {
-    return (this.config.baseUrl?.trim() || DEFAULT_GRAPH_BASE_URL).replace(/\/+$/, '')
+    return graphEndpoint(this.config.baseUrl?.trim() || DEFAULT_GRAPH_BASE_URL, 'SharePoint/Microsoft Graph base URL').href.replace(/\/+$/, '')
   }
 
   /** Graph scope for the configured cloud (public or sovereign). */
@@ -212,9 +223,8 @@ export class GraphClient {
     const cloudOrigin = graphCloudOrigin(this.graphRoot())
     const expectedLogin = cloudOrigin ? GRAPH_CLOUDS.get(cloudOrigin)?.login : undefined
     if (explicitTokenUrl) {
+      const tokenOrigin = graphEndpoint(explicitTokenUrl, 'SharePoint token URL').origin
       if (expectedLogin) {
-        let tokenOrigin: string
-        try { tokenOrigin = new URL(explicitTokenUrl).origin } catch { throw new Error('Invalid SharePoint token URL') }
         if ([...GRAPH_CLOUDS.values()].some(other => other.login === tokenOrigin && other.login !== expectedLogin)) {
           throw new Error('SharePoint token URL belongs to a different Microsoft Graph cloud than the configured base URL')
         }
@@ -314,7 +324,7 @@ export class GraphClient {
     if (target.username || target.password || target.hash) return false
     const base = new URL(this.graphRoot())
     const cloud = GRAPH_CLOUDS.get(base.origin)
-    if (!cloud) return ['https:', 'http:'].includes(target.protocol) && target.origin === base.origin
+    if (!cloud) return target.origin === base.origin && target.protocol === base.protocol
     return target.protocol === 'https:' && !target.port
       && cloud.downloads.some(domain => target.hostname === domain || target.hostname.endsWith('.' + domain))
   }

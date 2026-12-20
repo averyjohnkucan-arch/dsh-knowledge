@@ -7,7 +7,7 @@
  * @module dsh-knowledge/knowledge/rerank
  */
 
-import { httpFetchPinnedNoRedirect, providerEndpoint } from './net.js'
+import { fetchConfiguredProvider, providerEndpoint } from './net.js'
 import { rerankInLocalProcess, LocalRerankError } from './local-rerank.js'
 import { assertLocalRerankerReady, localRerankActionFor } from './localModels.js'
 import { getHfEndpoint, localModelCacheDir } from './embed.js'
@@ -147,7 +147,7 @@ export async function rerankCandidates(
   const url = providerEndpoint(baseUrl, 'rerank')
   let response: Response
   try {
-    response = await httpFetchPinnedNoRedirect(url, {
+    response = await fetchConfiguredProvider(url, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',

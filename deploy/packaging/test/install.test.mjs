@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -43,6 +44,54 @@ async function fixture(t) {
   await save(state);
   return { docker, releases, stateDir, get, save, marker, data, root, selection: { project: 'dsh-test', projectDir, roles: ['kb', 'router'] } };
 }
+
+test('requires an absolute executable and resolves the Docker binary once', async t => {
+  const f = await fixture(t);
+  assert.throws(() => dockerCli('docker'), /absolute/);
+  assert.throws(() => dockerCli(f.root), /unavailable/);
+  assert.throws(() => dockerCli(f.releases[0]), /unavailable/);
+  if (process.platform !== 'win32') {
+    const alias = join(f.root, 'docker');
+    await symlink(process.execPath, alias);
+    const docker = dockerCli(alias, ['-p']);
+    await rm(alias);
+    assert.equal(await docker(['2+3']), '5');
+  }
+});
+
+test('rejects invalid active, previous and pending snapshot paths before calling Docker', async t => {
+  const f = await fixture(t);
+  await mkdir(f.stateDir);
+  const state = join(f.stateDir, 'deployment.json');
+  for (const directory of ['releases/..', 'releases/.', 'releases/../other', 'releases/..\\outside', '/tmp/release', 'other/r1', 'releases/r1/more', ['releases/r1']]) {
+    for (const [key, action] of [['active', probe], ['active', uninstall], ['previous', rollback], ['pending', rollback]]) {
+      await writeFile(state, JSON.stringify({ [key]: { ...f.selection, directory } }));
+      await assert.rejects(action(f.docker, f.stateDir), /Invalid deployment directory/);
+    }
+  }
+  await writeFile(state, JSON.stringify({ active: { ...f.selection, directory: 'releases/r1', roles: ['--volumes'] } }));
+  await assert.rejects(uninstall(f.docker, f.stateDir), /Invalid Compose project/);
+  assert.deepEqual((await f.get()).calls, []);
+});
+
+test('refuses symlinked snapshot directories and files', { skip: process.platform === 'win32' }, async t => {
+  const f = await fixture(t);
+  const releases = join(f.stateDir, 'releases');
+  const target = join(releases, 'r1');
+  await mkdir(f.stateDir);
+  await symlink(f.root, releases);
+  await assert.rejects(install(f.docker, f.releases[0], f.stateDir, f.selection), /Unsafe deployment/);
+  await rm(releases);
+  await mkdir(releases);
+  await writeFile(join(f.stateDir, 'deployment.json'), JSON.stringify({ active: { ...f.selection, directory: 'releases/r1' } }));
+  await symlink(f.root, target);
+  await assert.rejects(probe(f.docker, f.stateDir), /Unsafe deployment/);
+  await rm(target);
+  await mkdir(target);
+  await symlink(f.releases[0], join(target, 'compose.yaml'));
+  await assert.rejects(uninstall(f.docker, f.stateDir), /Unsafe deployment/);
+  assert.deepEqual((await f.get()).calls, []);
+});
 
 test('rejects non-basename release assets before a registry install reaches Docker', async t => {
   const { releases, stateDir, selection } = await fixture(t);
@@ -88,6 +137,10 @@ test('offline export verifies every file and imports without a registry pull', a
   const output = join(f.root, 'offline bundle');
   const result = await exportBundle(f.docker, f.releases[0], output);
   assert.equal((await verifyBundle(output, result.index)).release, 'r1');
+  const verified = execFileSync(process.execPath, [join(output, 'install.mjs'), 'verify', output, result.index], {
+    env: { ...process.env, DSH_DOCKER_CLI: 'not-installed' }, encoding: 'utf8',
+  });
+  assert.equal(JSON.parse(verified).release, 'r1');
   await assert.rejects(verifyBundle(output, sha('f')), /trusted digest/);
   const offlineInstaller = await readFile(join(output,'install.mjs'),'utf8');
   assert.match(offlineInstaller,/verifyBundle/);

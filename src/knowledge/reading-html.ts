@@ -2,7 +2,7 @@ const structure = /^(?:article|section|main|aside|header|footer|div|span|p|h[1-6
 const omit = /^(?:script|style|template|noscript|iframe|object|embed|form|textarea|select|button|input|svg|canvas|audio|video|head)$/
 
 export function escapeHtml(value: string): string {
-  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;')
 }
 
 /** Project an inert DOM to a static reading copy. Emit only known tags and

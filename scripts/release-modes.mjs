@@ -1,5 +1,5 @@
 import { chmod, lstat, readdir } from 'node:fs/promises'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 
 // Only touch generated, allowlisted output trees. Never change permissions on
@@ -18,7 +18,10 @@ export async function normalizeReleaseTree(root) {
 // Inspect the actual headers. An extraction under the builder's umask
 // cannot tell us which permissions will reach a different user.
 export function checkReleaseArchive(archive) {
-  const listing = execFileSync('tar', ['-tvzf', archive], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
+  // GNU tar treats drive letters in absolute Windows paths as remote hosts.
+  const listing = execFileSync('tar', ['-tvzf', './' + basename(archive)], {
+    cwd: dirname(archive), encoding: 'utf8', maxBuffer: 16 * 1024 * 1024,
+  })
   const records = listing.trimEnd().split(/\r?\n/)
   for (const record of records) {
     const mode = record.slice(0, 10)

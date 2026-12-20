@@ -1,9 +1,10 @@
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSync, existsSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSync, linkSync, existsSync, statSync } from 'node:fs'
+import { gzipSync, gunzipSync } from 'node:zlib'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { evaluateBuildPolicy } from '../scripts/verify-build-policy.mjs'
 import { MINERU_RUNTIME_VERSION } from '../src/knowledge/mineru-manifest.js'
 
@@ -44,8 +45,12 @@ describe('repository install approvals', () => {
 
 describe.skipIf(process.platform === 'win32')('profile installer', () => {
   let home, workspace
-  const install = (name = 'web') => spawnSync('sh', ['scripts/install-plugin.sh', name, join(home, 'plugin.tgz')], {
-    env: { ...process.env, PATH: home + ':' + process.env.PATH, DSH_HOME: home }, encoding: 'utf8',
+  const digest = () => createHash('sha256').update(readFileSync(join(home, 'plugin.tgz'))).digest('hex')
+  const install = (name = 'web', options = {}) => spawnSync('sh', [
+    'scripts/install-plugin.sh', ...(options.allow ? ['--allow-unverified'] : []), name, join(home, 'plugin.tgz'),
+  ], {
+    env: { ...process.env, PATH: home + ':' + process.env.PATH, DSH_HOME: home,
+      KB_ARCHIVE_SHA256: 'pin' in options ? options.pin : digest() }, encoding: 'utf8',
   })
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), 'kb-install-policy-'))
@@ -67,21 +72,68 @@ cp "$DSH_HOME/package/"* "$root/"
     expect(spawnSync('tar', ['-czf', 'plugin.tgz', 'package'], { cwd: home }).status).toBe(0)
   })
   afterEach(() => rmSync(home, { recursive: true, force: true }))
-  it('prints the selected archive digest and warns when no trusted pin was supplied', () => {
-    const digest = createHash('sha256').update(readFileSync(join(home, 'plugin.tgz'))).digest('hex')
-    const result = install()
-    expect(result.status).toBe(0)
-    expect(result.stderr).toContain('KB_ARCHIVE_SHA256')
-    expect(result.stderr).toContain('Computed SHA-256: ' + digest)
-  })
-  it('checks the reviewed archive digest before changing the profile', () => {
-    const run = digest => spawnSync('sh', ['scripts/install-plugin.sh', 'web', join(home, 'plugin.tgz')], {
-      env: { ...process.env, PATH: home + ':' + process.env.PATH, DSH_HOME: home, KB_ARCHIVE_SHA256: digest },
-    })
-    for (const bad of ['', '0'.repeat(64)]) expect(run(bad).status).not.toBe(0)
+  it('requires a trusted pin before changing the profile unless explicitly opted out', () => {
+    const missing = install('web', { pin: undefined })
+    expect(missing.status).not.toBe(0)
+    expect(missing.stderr).toContain('KB_ARCHIVE_SHA256')
     expect(existsSync(workspace)).toBe(false)
     expect(existsSync(join(home, 'invoked'))).toBe(false)
-    expect(run(createHash('sha256').update(readFileSync(join(home, 'plugin.tgz'))).digest('hex')).status).toBe(0)
+    const result = install('web', { pin: undefined, allow: true })
+    expect(result.status).toBe(0)
+    expect(result.stderr).toContain('KB_ARCHIVE_SHA256')
+    expect(result.stderr).toContain('Computed SHA-256: ' + digest())
+  })
+  it('checks the reviewed archive digest before changing the profile', () => {
+    for (const pin of ['', '0'.repeat(64)]) expect(install('web', { pin, allow: true }).status).not.toBe(0)
+    expect(existsSync(workspace)).toBe(false)
+    expect(existsSync(join(home, 'invoked'))).toBe(false)
+    expect(install().status).toBe(0)
+  })
+  it('installs the retained reviewed bytes when the original changes before pnpm reads it', () => {
+    const approved = digest()
+    writeFileSync(join(home, 'dsh'), `#!/bin/sh
+set -eu
+printf replaced > "$DSH_HOME/plugin.tgz"
+printf '%s' "$5" > "$DSH_HOME/invoked"
+profile="$DSH_HOME/profiles/$3"
+mkdir -p "$profile/node_modules/dsh-knowledge"
+tar -xzf "$5" --strip-components=1 -C "$profile/node_modules/dsh-knowledge"
+echo '{"dependencies":{"dsh-knowledge":"file:plugin.tgz"}}' > "$profile/package.json"
+`)
+    expect(install().status).toBe(0)
+    const reviewed = readFileSync(join(home, 'invoked'), 'utf8')
+    expect(digest()).not.toBe(approved)
+    expect(createHash('sha256').update(readFileSync(reviewed)).digest('hex')).toBe(approved)
+    expect(statSync(reviewed).mode & 0o777).toBe(0o400)
+  })
+  it('rejects a symlinked archive cache', () => {
+    symlinkSync(home, join(home, 'profiles', 'web', '.dsh-knowledge-archives'))
+    expect(install().status).not.toBe(0)
+    expect(existsSync(join(home, 'invoked'))).toBe(false)
+  })
+  it.each(['symlink', 'hardlink', '/absolute', 'package/../escape', 'package/./file', 'package//file'])('rejects %s members before modifying the profile', entry => {
+    if (entry === 'symlink' || entry === 'hardlink') {
+      const add = entry === 'symlink' ? symlinkSync : linkSync
+      add(join(home, 'package', 'index.js'), join(home, 'package', 'link'))
+      expect(spawnSync('tar', ['-czf', 'plugin.tgz', 'package'], { cwd: home }).status).toBe(0)
+    } else {
+      // Rewrite an ordinary tar member and recompute its header checksum.
+      const archive = join(home, 'plugin.tgz')
+      const bytes = gunzipSync(readFileSync(archive))
+      const at = bytes.indexOf('package/index.js')
+      expect(at).toBeGreaterThan(0)
+      bytes.fill(0, at, at + 100)
+      bytes.write(entry, at)
+      bytes.fill(32, at + 148, at + 156)
+      const sum = bytes.subarray(at, at + 512).reduce((a, b) => a + b, 0)
+      bytes.write(sum.toString(8).padStart(6, '0') + '\0 ', at + 148)
+      writeFileSync(archive, gzipSync(bytes))
+    }
+    const result = install()
+    expect(result.status).not.toBe(0)
+    expect(result.stderr).toContain('Unsafe archive member')
+    expect(existsSync(workspace)).toBe(false)
+    expect(existsSync(join(home, 'invoked'))).toBe(false)
   })
   it('keeps other settings, user comments and approved builds across repeat installs', () => {
     writeFileSync(workspace, 'packages:\n  - projects/*\n# custom\nallowBuilds:\n  unrelated: true\n  sharp: true\nnodeLinker: isolated\n')
@@ -129,7 +181,7 @@ cp "$DSH_HOME/package/"* "$root/"
   it('auto-selects an archive only when the archive argument is absent', () => {
     writeFileSync(join(home, 'dsh-knowledge-old.tgz'), readFileSync(join(home, 'plugin.tgz')))
     const run = (...args) => spawnSync('sh', [resolve('scripts/install-plugin.sh'), 'web', ...args], {
-      cwd: home, env: { ...process.env, PATH: home + ':' + process.env.PATH, DSH_HOME: home }, encoding: 'utf8',
+      cwd: home, env: { ...process.env, PATH: home + ':' + process.env.PATH, DSH_HOME: home, KB_ARCHIVE_SHA256: digest() }, encoding: 'utf8',
     })
     for (const name of ['mistyped-artifact', 'missing.tgz', '']) expect(run(name).status).not.toBe(0)
     expect(existsSync(join(home, 'invoked'))).toBe(false)
@@ -177,6 +229,52 @@ cp "$DSH_HOME/package/"* "$root/"
   })
 })
 
+
+it.skipIf(process.platform === 'win32')('publishes a private model registry without following predictable staging symlinks', async () => {
+  const { setLocalModelCacheDir } = await import('../src/knowledge/embed.js')
+  const { deleteLocalModel } = await import('../src/knowledge/localModels.js')
+  const root = mkdtempSync(join(tmpdir(), 'kb-model-registry-'))
+  const registry = join(root, '.dsh-rerank-models.json')
+  const target = join(root, 'other')
+  const now = vi.spyOn(Date, 'now').mockReturnValue(12345)
+  try {
+    setLocalModelCacheDir(root)
+    writeFileSync(target, 'unchanged')
+    symlinkSync(target, registry + '.tmp-' + process.pid + '-' + Date.now())
+    writeFileSync(registry, JSON.stringify({ schemaVersion: 1, rerankers: [{ id: 'test/model', addedAt: 1 }] }))
+    await deleteLocalModel('test/model')
+    expect(readFileSync(target, 'utf8')).toBe('unchanged')
+    expect(statSync(registry).mode & 0o777).toBe(0o600)
+    expect(JSON.parse(readFileSync(registry, 'utf8')).rerankers).toEqual([])
+  } finally {
+    now.mockRestore()
+    setLocalModelCacheDir(undefined)
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+it.skipIf(process.platform === 'win32' || spawnSync('python3', ['-V']).status !== 0)('uses a shared private lock and refuses a symlink during model publication', () => {
+  const root = mkdtempSync(join(tmpdir(), 'kb-publish-model-'))
+  try {
+    const stage = join(root, 'stage')
+    const model = join(root, 'model')
+    const lock = join(root, '.kb-model-install.lock')
+    const code = readFileSync('scripts/setup-local-embeddings.sh', 'utf8').split("<<'PUBLISH_MODEL'\n")[1].split('\nPUBLISH_MODEL')[0]
+    const publish = () => spawnSync('python3', ['-', stage, model], { input: code, encoding: 'utf8' })
+    mkdirSync(join(stage, 'model'), { recursive: true })
+    symlinkSync(join(root, 'other'), lock)
+    expect(publish().status).not.toBe(0)
+    expect(existsSync(model)).toBe(false)
+    expect(existsSync(join(root, 'other'))).toBe(false)
+    rmSync(lock)
+    expect(publish().status).toBe(0)
+    const info = statSync(lock)
+    expect(info.mode & 0o777).toBe(0o600)
+    mkdirSync(join(stage, 'model'))
+    expect(publish().status).toBe(0)
+    expect(statSync(lock).ino).toBe(info.ino)
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
 
 it.skipIf(process.platform === 'win32' || spawnSync('python3', ['-V']).status !== 0)('restores only the pinned tokenizer inventory after local additions and symlink changes', () => {
   const root = mkdtempSync(join(tmpdir(), 'kb-restore-model-'))

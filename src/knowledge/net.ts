@@ -14,6 +14,7 @@ import { Agent, EnvHttpProxyAgent, setGlobalDispatcher } from 'undici'
 import type { Dispatcher } from 'undici'
 import { lookup } from 'node:dns/promises'
 import { isIP } from 'node:net'
+import { isBlockedUrlHost } from './url-host.js'
 import { readResponseBytes } from './response-body.js'
 
 // Append to the API path without rewriting tenant or version parameters.
@@ -175,7 +176,6 @@ export function describeNetworkError(error: unknown): string {
 export const NETWORK_HINT = '若无法访问 huggingface.co：在「本地模型」页面设置镜像站（如 https://hf-mirror.com），或配置 HTTP(S)_PROXY 代理后重启服务。'
 
 
-/** Resolve every address for a host and reject the set if any is private. */
 /** Normalize a URL hostname: IPv6 literals keep their brackets in URL.hostname. */
 export function normalizeHostname(hostname: string): string {
   return hostname.trim().toLowerCase().replace(/\.$/, '').replace(/^\[|\]$/g, '')
@@ -223,6 +223,12 @@ export function withValidatedHost<T>(url: string, addresses: readonly ResolvedAd
   return approvedHost.run({ origin: new URL(url).origin, target: { ...addresses[0]! } }, run)
 }
 
+interface PinnedOptions extends HttpFetchOptions {
+  resolve?: AddressResolver
+  /** Restricted to operator-configured service origins, never public downloads. */
+  allowPrivateProvider?: boolean
+}
+
 /**
  * Fetch through an address pinned before the request. Validating a hostname and
  * then letting fetch resolve it again allows DNS rebinding: the second lookup
@@ -231,28 +237,33 @@ export function withValidatedHost<T>(url: string, addresses: readonly ResolvedAd
  */
 export async function httpFetchPinned(
   url: string,
-  options: HttpFetchOptions & { resolve?: AddressResolver } = {},
+  options: PinnedOptions = {},
 ): Promise<Response> {
   const parsed = new URL(url)
+  const host = normalizeHostname(parsed.hostname)
+  const { resolve, allowPrivateProvider, ...rest } = options
   const approved = approvedHost.getStore()
-  if (approved?.origin === parsed.origin) {
-    const { address, family } = approved.target
-    // The proxy may have independent DNS. Retain the URL authority for HTTP
-    // and TLS, but connect directly to the previously checked address.
-    return httpFetch(url, { ...options, dispatcher: pinnedDispatcher(address, family, true),
-      redirect: options.redirect === 'manual' ? 'manual' : 'error' })
+  const previouslyChecked = approved?.origin === parsed.origin
+  let targets: ResolvedAddress[]
+  if (previouslyChecked) {
+    targets = [approved.target]
+  } else {
+    const family = isIP(host)
+    if (!allowPrivateProvider && isBlockedUrlHost(host)) throw new Error('Private address not allowed: ' + host)
+    if (family === 4 || family === 6) targets = [{ address: host, family }]
+    else targets = resolve ? await resolve(host) : await resolveAllAddresses(host, () => false)
   }
-  if (isIP(normalizeHostname(parsed.hostname)) !== 0) return httpFetch(url, options)
-  // The unit suite stubs global fetch and uses synthetic hostnames; resolving
-  // them would make every network test depend on real DNS.
-  if (process.env.VITEST !== undefined && options.resolve === undefined && testResolver === undefined) {
-    return httpFetch(url, options)
+  if (!targets.length || targets.some(entry => isIP(entry.address) !== entry.family)) throw new Error('Invalid address for ' + host)
+  if (!previouslyChecked && !allowPrivateProvider && targets.some(entry => isBlockedUrlHost(entry.address))) {
+    throw new Error('Host resolves to a private address: ' + host)
   }
-  const resolve = options.resolve ?? testResolver ?? (async (hostname: string) => (await lookup(hostname, { all: true, verbatim: true })).map(entry => ({ address: entry.address, family: entry.family === 6 ? 6 : 4 })))
-  const addresses = await resolve(normalizeHostname(parsed.hostname))
-  if (addresses.length === 0) throw new Error(`host does not resolve: ${normalizeHostname(parsed.hostname)}`)
-  const { resolve: _resolve, ...rest } = options
-  return httpFetch(url, { ...rest, dispatcher: pinnedDispatcher(addresses[0]!.address, addresses[0]!.family) })
+  // A proxy can do its own independent lookup. Public downloads and
+  // caller-approved destinations must use exactly the approved address.
+  const { address, family } = targets[0]!
+  return httpFetch(url, {
+    ...rest, dispatcher: pinnedDispatcher(address, family, previouslyChecked || !allowPrivateProvider),
+    redirect: options.redirect === 'manual' ? 'manual' : 'error',
+  })
 }
 
 /**
@@ -284,7 +295,7 @@ function pinnedDispatcher(address: string, family: 4 | 6, direct = false): Dispa
 /** Pinned fetch that rejects a redirect instead of following it. */
 export async function httpFetchPinnedNoRedirect(
   url: string,
-  options: HttpFetchOptions & { resolve?: AddressResolver } = {},
+  options: PinnedOptions = {},
 ): Promise<Response> {
   const response = await httpFetchPinned(url, { ...options, redirect: 'manual' })
   if (response.status >= 300 && response.status < 400) {
@@ -321,4 +332,10 @@ function pinnedLookup(address: string, family: 4 | 6) {
       }
     }) as never,
   }
+}
+
+/** Local model servers can live on the LAN. Keep redirect refusal and DNS
+ * pinning, and expose this exception only to configured provider clients. */
+export function fetchConfiguredProvider(url: string, options: HttpFetchOptions): Promise<Response> {
+  return httpFetchPinnedNoRedirect(url, { ...options, allowPrivateProvider: true })
 }

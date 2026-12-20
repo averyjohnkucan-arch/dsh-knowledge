@@ -19,13 +19,13 @@ function runSelfTest(label) {
       reject(new Error(`${label} timed out`))
     }, 15 * 60_000)
     child.on('message', message => {
-      if (message?.event === 'progress' && message.status === 'downloading') {
-        process.stdout.write(`\r${label}: downloading ${Math.floor(message.progress ?? 0)}%`)
+      if (message?.event === 'progress') {
+        if (message.status === 'downloading') process.stdout.write(`\r${label}: downloading ${Math.floor(message.progress ?? 0)}%`)
         return
       }
       if (message?.id !== 1) return
       clearTimeout(timer)
-      if (message.ok !== true || message.operation !== 'self_test') {
+      if (message.protocolVersion !== PROTOCOL_VERSION || message.ok !== true || message.operation !== 'self_test') {
         child.kill('SIGKILL')
         reject(new Error(message?.error?.message ?? `${label} returned an invalid response`))
         return

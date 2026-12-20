@@ -157,6 +157,7 @@ export async function start(input) {
       config.publicOrigin?.startsWith('https://') && gatewayAccess(service, config.publicOrigin)
     const serve = (req, res) => {
       res.setHeader('X-Content-Type-Options', 'nosniff')
+      if (req.socket.encrypted) res.setHeader('Strict-Transport-Security', 'max-age=31536000')
       res.setHeader('Cache-Control', 'no-store')
       res.setHeader('Referrer-Policy', 'no-referrer')
       const rawUrl = req.url ?? '/'
@@ -208,7 +209,7 @@ export async function start(input) {
         const script = path.endsWith('.js')
         res.setHeader(
           'Content-Security-Policy',
-          "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; frame-src 'self' blob:",
+          "default-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; worker-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; frame-src 'self' blob:",
         )
         res.writeHead(200, {
           'Content-Type': script ? 'text/javascript; charset=utf-8' : 'text/html; charset=utf-8',

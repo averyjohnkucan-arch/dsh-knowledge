@@ -1,4 +1,5 @@
 import test from 'node:test'
+import { basename, dirname } from 'node:path'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
@@ -19,6 +20,6 @@ test('native archive ships readable code, directories and the example role mappi
     assert.match(line, /^COPY --chown=node:node /)
   }
   const { version } = JSON.parse(await readFile('package.json', 'utf8'))
-  const roles = execFileSync('tar', ['-xOzf', archive, 'dsh-knowledge-server-' + version + '/deploy/roles.example.json'])
+  const roles = execFileSync('tar', ['-xOzf', './' + basename(archive), 'dsh-knowledge-server-' + version + '/deploy/roles.example.json'], { cwd: dirname(archive) })
   assert.deepEqual(JSON.parse(roles.toString()), JSON.parse(await readFile('deploy/roles.example.json', 'utf8')))
 })

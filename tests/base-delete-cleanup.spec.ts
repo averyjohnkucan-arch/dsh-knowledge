@@ -44,6 +44,7 @@ describe('deleting a base collects its documents', () => {
       await store.putDocument(doc('d1', 'b1'))
       await store.putDocument(doc('d2', 'b1'))
       await store.putDocument(doc('d3', 'b2'))
+      await store.putChunkBatch([chunk('c1', 'd1', 'b1'), chunk('orphan', 'gone', 'b1'), chunk('c3', 'd3', 'b2')])
 
       await store.deleteBase('b1')
 
@@ -51,6 +52,8 @@ describe('deleting a base collects its documents', () => {
       expect(store.getDocument('d1')).toBeUndefined()
       expect(store.getDocument('d2')).toBeUndefined()
       expect(store.getDocument('d3')).toBeDefined()
+      expect(store.listChunks('b1')).toEqual([])
+      expect(store.listChunks('b2')).toEqual([chunk('c3', 'd3', 'b2')])
     } finally {
       await store.close()
     }

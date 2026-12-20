@@ -1,3 +1,4 @@
+import './helpers/provider-dns.js'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { ChunkDatabase } from '../src/knowledge/chunkdb.js'
 import { embeddingKey } from '../src/knowledge/embedding-runtime.js'

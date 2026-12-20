@@ -72,8 +72,12 @@ export function OneDriveControls({ api, t, paused, refresh, select }: {
             const current = command.current
             const start = await api.oneDriveStart()
             if (current !== command.current) return
+            const target = new URL(start.url)
+            if (target.protocol !== 'https:' || target.username || target.password || target.hash) {
+              throw new Error('Invalid OneDrive sign-in URL')
+            }
             setStatus({ enabled: true, phase: 'authorizing' })
-            setSignInUrl(start.url)
+            setSignInUrl(target.href)
           })}>{t('oneDriveConnect')}</button>
         )}
         {waiting && (signInUrl

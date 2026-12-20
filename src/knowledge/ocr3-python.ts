@@ -8,9 +8,9 @@
  * @module dsh-knowledge/knowledge/ocr3-python
  */
 
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readdirSync } from 'node:fs'
-import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { chmod, lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import JSZip from 'jszip'
 import { downloadPinnedAsset } from './ocr3-download.js'
@@ -61,24 +61,30 @@ export async function prepareManagedPython(
   }
   const prefix = join(root, `bootstrap-${ocr3Bootstrap.uv_version}`)
   const uv = join(prefix, 'uv')
-  if (!existsSync(uv)) {
-    report('Downloading the verified Python installer')
-    await mkdir(prefix, { recursive: true, mode: 0o700 })
-    const wheel = join(root, 'downloads', `uv-${ocr3Bootstrap.uv_version}-${ocr3Bootstrap.platform}.whl`)
-    await downloadPinnedAsset(ocr3Bootstrap.url, wheel, ocr3Bootstrap, () => {}, signal)
-    const archive = await JSZip.loadAsync(await readFile(wheel))
-    const binary = await archive.file(`uv-${ocr3Bootstrap.uv_version}.data/scripts/uv`)?.async('nodebuffer')
-    if (binary === undefined || binary.length === 0) {
-      throw new OcrInstallError('bootstrap_failed', 'The verified Python installer does not contain the uv binary.', 500)
-    }
-    const stage = join(prefix, `.uv-${randomUUID()}.partial`)
-    try {
-      await writeFile(stage, binary, { mode: 0o700 })
-      await chmod(stage, 0o700)
-      await rename(stage, uv)
-    } finally {
-      await rm(stage, { force: true })
-    }
+  // The pin identifies the wheel, not the extracted executable. Rebuild uv
+  // from those exact bytes on every install, reusing the local wheel cache.
+  report('Preparing the verified Python installer')
+  await mkdir(prefix, { recursive: true, mode: 0o700 })
+  if (!(await lstat(prefix)).isDirectory()) throw new OcrInstallError('bootstrap_failed', 'Unsafe Python bootstrap directory.', 500)
+  const wheel = join(root, 'downloads', `uv-${ocr3Bootstrap.uv_version}-${ocr3Bootstrap.platform}.whl`)
+  await downloadPinnedAsset(ocr3Bootstrap.url, wheel, ocr3Bootstrap, () => {}, signal)
+  const bytes = await readFile(wheel, { signal })
+  if (bytes.length !== ocr3Bootstrap.bytes || createHash('sha256').update(bytes).digest('hex') !== ocr3Bootstrap.sha256) {
+    throw new OcrInstallError('bootstrap_failed', 'Python installer wheel checksum mismatch.', 500)
+  }
+  const archive = await JSZip.loadAsync(bytes)
+  const binary = await archive.file(`uv-${ocr3Bootstrap.uv_version}.data/scripts/uv`)?.async('nodebuffer')
+  if (binary === undefined || binary.length === 0) {
+    throw new OcrInstallError('bootstrap_failed', 'The verified Python installer does not contain the uv binary.', 500)
+  }
+  signal.throwIfAborted()
+  const stage = join(prefix, `.uv-${randomUUID()}.partial`)
+  try {
+    await writeFile(stage, binary, { flag: 'wx', mode: 0o700, signal })
+    await chmod(stage, 0o700)
+    await rename(stage, uv)
+  } finally {
+    await rm(stage, { force: true })
   }
   const dir = join(root, 'interpreters')
   let python = interpreter(dir)

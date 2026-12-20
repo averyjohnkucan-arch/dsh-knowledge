@@ -1,3 +1,4 @@
+import './helpers/provider-dns.js'
 import { IgpuEmbedder } from '../src/knowledge/igpu-embed.js'
 import { nativeOwner, withNativeOwner } from '../src/knowledge/native-scope.js'
 import { embeddingKey, runtimeSettings } from '../src/knowledge/embedding-runtime.js'

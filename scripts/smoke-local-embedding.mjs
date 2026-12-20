@@ -50,11 +50,12 @@ function start(label) {
       reject(new Error(`${label} ${operation} timed out`))
     }, 15 * 60_000)
     child.on('message', function onMessage(message) {
-      if (message?.type === 'progress' && message.status === 'downloading') {
-        process.stdout.write(`\r${label}: downloading ${Math.floor(message.progress ?? 0)}%`)
+      if (message?.id !== id) return
+      // Loading, ready and error progress share the request id with the reply.
+      if (message.type === 'progress') {
+        if (message.status === 'downloading') process.stdout.write(`\r${label}: downloading ${Math.floor(message.progress ?? 0)}%`)
         return
       }
-      if (message?.id !== id) return
       child.removeListener('message', onMessage)
       clearTimeout(timer)
       if (message?.protocolVersion !== PROTOCOL_VERSION || message?.operation !== operation || message?.ok !== true) {

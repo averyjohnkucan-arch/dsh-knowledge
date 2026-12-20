@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream } from 'node:fs';
-import { copyFile, mkdir, readFile, rename, rm, stat, statfs, writeFile } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { accessSync, constants, createReadStream, realpathSync, statSync } from 'node:fs';
+import { copyFile, lstat, mkdir, readFile, rename, rm, stat, statfs, writeFile } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const roles = ['kb', 'web', 'router', 'worker'];
@@ -56,9 +56,28 @@ function selectRoles(roleList) {
   return selected;
 }
 
-export function dockerCli(executable = 'docker', prefixArgs = []) {
+function resolveDocker(executable) {
+  const defaults = process.platform === 'win32'
+    ? ['C:\\Program Files\\Docker\\Docker\\resources\\bin\\docker.exe']
+    : ['/usr/bin/docker', '/usr/local/bin/docker', '/opt/homebrew/bin/docker', '/Applications/Docker.app/Contents/Resources/bin/docker'];
+  for (const candidate of executable === undefined ? defaults : [executable]) {
+    if (!isAbsolute(candidate)) throw Error('Docker CLI path must be absolute');
+    try {
+      const file = realpathSync(candidate);
+      if (!statSync(file).isFile() || (process.platform === 'win32' && !/\.exe$/i.test(file))) continue;
+      accessSync(file, constants.X_OK);
+      return file;
+    } catch (err) {
+      if (!['ENOENT', 'ENOTDIR', 'EACCES'].includes(err.code)) throw err;
+    }
+  }
+  throw Error('Docker CLI unavailable. Set DSH_DOCKER_CLI to a trusted absolute executable path.');
+}
+
+export function dockerCli(executable = process.env.DSH_DOCKER_CLI, prefixArgs = []) {
+  const file = resolveDocker(executable);
   return async (args) => new Promise((resolve, reject) => {
-    const child = spawn(executable, [...prefixArgs, ...args], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+    const child = spawn(file, [...prefixArgs, ...args], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
     const chunks = [];
     let bytes = 0;
     child.stdout.on('data', chunk => {
@@ -166,11 +185,43 @@ async function exclusive(stateDir, action) {
   try { return await action(); } finally { await rm(lock, { recursive: true }); }
 }
 
+function validateSelection(selection) {
+  if (typeof selection?.project !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,62}$/.test(selection.project) ||
+      typeof selection.projectDir !== 'string' || !isAbsolute(selection.projectDir) ||
+      !Array.isArray(selection.roles) || !selection.roles.length || selection.roles.some(role => !roles.includes(role))) {
+    throw Error('Invalid Compose project configuration');
+  }
+}
+
+// A previous release may already have been pruned. Reject links at every
+// existing snapshot component before reading its manifest or passing it to Compose.
+async function checkSnapshotPath(path, directory) {
+  const entry = await lstat(path).catch(err => {
+    if (err.code !== 'ENOENT') throw err;
+  });
+  if (entry && !(directory ? entry.isDirectory() : entry.isFile())) throw Error('Unsafe deployment snapshot path');
+}
+
 async function loadState(stateDir) {
-  try { return await readJson(join(stateDir, activeName)); } catch (err) {
+  let state;
+  await checkSnapshotPath(join(stateDir, 'releases'), true);
+  await checkSnapshotPath(join(stateDir, activeName), false);
+  try { state = await readJson(join(stateDir, activeName)); } catch (err) {
     if (err.code === 'ENOENT') return {};
     throw err;
   }
+  if (!state || typeof state !== 'object' || Array.isArray(state)) throw Error('Invalid deployment state');
+  for (const deployment of [state.active, state.previous, state.pending]) {
+    if (deployment == null) continue;
+    const directory = deployment.directory;
+    if (typeof directory !== 'string' || !/^releases\/[A-Za-z0-9][A-Za-z0-9._-]*$/.test(directory.split(sep).join('/')) ||
+        directory.endsWith('.')) throw Error('Invalid deployment directory');
+    validateSelection(deployment);
+    const target = join(stateDir, directory);
+    await checkSnapshotPath(target, true);
+    await Promise.all(['manifest.json', 'compose.yaml', 'images.override.json'].map(name => checkSnapshotPath(join(target, name), false)));
+  }
+  return state;
 }
 
 function composeArgs(stateDir, deployment, useProfiles = true) {
@@ -191,9 +242,12 @@ async function activate(docker, stateDir, deployment) {
 }
 
 async function configureRelease(stateDir, manifestPath, manifest, selection, current) {
-  const directory = join('releases', `${manifest.release}-${randomUUID()}`);
+  const directory = `releases/${manifest.release}-${randomUUID()}`;
   const target = join(stateDir, directory);
-  await mkdir(target, { recursive: true, mode: 0o700 });
+  const releases = join(stateDir, 'releases');
+  await mkdir(releases, { recursive: true, mode: 0o700 });
+  await checkSnapshotPath(releases, true);
+  await mkdir(target, { mode: 0o700 });
   try {
     await packageFiles(manifestPath, target, manifest);
     const services = Object.fromEntries(Object.entries(manifest.images).map(([role, image]) => [role, { image: localImage(image.id), pull_policy: 'never' }]));
@@ -202,7 +256,7 @@ async function configureRelease(stateDir, manifestPath, manifest, selection, cur
     if (current && (current.projectDir !== selection.projectDir || current.project !== selection.project)) {
       throw Error('Use the same Compose project identity and directory for upgrades');
     }
-    return { directory, release: manifest.release, ...selection };
+    return { directory, release: manifest.release, project: selection.project, projectDir: selection.projectDir, roles: selection.roles };
   } catch (err) {
     await rm(target, { recursive: true, force: true });
     throw err;
@@ -218,8 +272,7 @@ async function revertActivation(docker, stateDir, current, attempted) {
 }
 
 export async function install(docker, source, stateDir, selection, expectedBundleDigest) {
-  if (!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(selection.project) || !isAbsolute(selection.projectDir) ||
-      !selection.roles.length || selection.roles.some(role => !roles.includes(role))) throw Error('Invalid Compose project configuration');
+  validateSelection(selection);
   if (!(await stat(selection.projectDir)).isDirectory()) throw Error('Compose project directory must exist');
   const offline = expectedBundleDigest !== undefined;
   const manifestPath = offline ? join(source, 'manifest.json') : source;
@@ -303,17 +356,16 @@ export async function probe(docker, stateDir) {
 
 async function cli(argv) {
   const [command, ...args] = argv;
-  const docker = dockerCli();
   const at = index => resolve(args[index]);
-  if (command === 'export' && args.length === 2) return exportBundle(docker, at(0), at(1));
   if (command === 'verify' && args.length === 2) return verifyBundle(at(0), args[1]);
+  if (command === 'export' && args.length === 2) return exportBundle(dockerCli(), at(0), at(1));
   if ((command === 'install' && args.length === 5) || (command === 'import' && args.length === 6)) {
-    return install(docker, at(0), at(1), { roles: selectRoles(args[2]), project: args[3], projectDir: at(4) }, args[5]);
+    return install(dockerCli(), at(0), at(1), { roles: selectRoles(args[2]), project: args[3], projectDir: at(4) }, args[5]);
   }
-  if (command === 'rollback' && args.length === 1) return rollback(docker, at(0));
-  if (command === 'uninstall' && args.length === 1) return uninstall(docker, at(0));
+  if (command === 'rollback' && args.length === 1) return rollback(dockerCli(), at(0));
+  if (command === 'uninstall' && args.length === 1) return uninstall(dockerCli(), at(0));
   if (command === 'probe' && args.length === 1) {
-    const result = await probe(docker, at(0));
+    const result = await probe(dockerCli(), at(0));
     if (!result.ready) process.exitCode = 1;
     return result;
   }

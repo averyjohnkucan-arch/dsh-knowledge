@@ -1672,6 +1672,18 @@ describe('SharePoint Graph vocabulary', () => {
     await expect(client.get(`http://127.0.0.1:${address.port}@evil.example/v1.0/x`)).rejects.toThrow(/configured origin/)
   })
 
+  it.each([
+    ['http://graph.example/v1.0', 'https://login.example/token'],
+    ['https://graph.example/v1.0', 'http://login.example/token'],
+    ['https://graph.example/v1.0', 'https://user@login.example/token'],
+    ['http://localhost.example/v1.0', 'https://login.example/token'],
+  ])('rejects insecure Graph configuration before sending any credentials (%s, %s)', async (baseUrl, tokenUrl) => {
+    const send = vi.fn()
+    const client = new GraphClient({ tenantId: 'test', clientId: 'test', clientSecret: 'fixture', baseUrl, tokenUrl }, send)
+    await expect(client.token()).rejects.toThrow(/HTTPS/)
+    expect(send).not.toHaveBeenCalled()
+  })
+
   it('derives the app-only token host from the configured Graph cloud', async () => {
     // Credentials must not be sent to the public login host when a sovereign
     // cloud is configured and no explicit token URL was supplied.

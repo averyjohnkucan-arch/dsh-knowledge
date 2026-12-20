@@ -18,6 +18,10 @@ function toLikePattern(token: string): string {
   return `%${token.replace(/[\\%_]/g, ch => `\\${ch}`)}%`
 }
 
+function quoteFtsTerm(term: string): string {
+  return `"${term.replaceAll('"', '""')}"`
+}
+
 interface LexicalRequest {
   query: string
   baseIds: readonly string[]
@@ -30,16 +34,17 @@ interface LexicalRequest {
 /** Build the corpus count and candidate predicates from the same scope. */
 function selection({ baseIds: scope, filter, deadlineAt, signal }: LexicalRequest) {
   const docFilter = docFilterSql(filter, 'c.doc_id')
-  const placeholders = scope.map(() => '?').join(',')
+  const baseSql = 'c.base_id IN (SELECT value FROM json_each(?))'
+  const bases = JSON.stringify(scope)
   const deadlineSql = deadlineAt !== undefined || signal ? ' AND knowledge_before_deadline(?, c.rowid)' : ''
-  const scopeSql = `c.base_id IN (${placeholders})${docFilter?.sql ?? ''}${deadlineSql}`
-  const params: Array<string | number> = [...scope, ...(docFilter?.params ?? []), ...(deadlineSql ? [deadlineAt ?? Number.MAX_SAFE_INTEGER] : [])]
+  const scopeSql = `${baseSql}${docFilter?.sql ?? ''}${deadlineSql}`
+  const params: Array<string | number> = [bases, ...(docFilter?.params ?? []), ...(deadlineSql ? [deadlineAt ?? Number.MAX_SAFE_INTEGER] : [])]
   // Count exclusions by primary key. Scanning the entire chunk table
   // for each omitted passage would lose the aggregate-count fast path.
   const counts = filter?.excludeChunkIds?.length ? docFilterSql({ ...filter, excludeChunkIds: undefined }, 'c.doc_id') : docFilter
   const countTable = counts ? 'passage_count_doc' : 'passage_count_base'
-  const countScope = `c.base_id IN (${placeholders})${counts?.sql ?? ''}`
-  const countParams = [...scope, ...(counts?.params ?? [])]
+  const countScope = `${baseSql}${counts?.sql ?? ''}`
+  const countParams = [bases, ...(counts?.params ?? [])]
   const count = { sql: `SELECT coalesce(sum(n), 0) AS c FROM ${countTable} c WHERE ${countScope}`, params: countParams }
   if (filter?.excludeChunkIds?.length) {
     count.sql = `SELECT (${count.sql}) - (SELECT count(*) FROM chunk c WHERE c.chunk_id IN (SELECT value FROM json_each(?)) AND ${countScope}) AS c`
@@ -89,7 +94,7 @@ export async function executeLexical(db: DatabaseSync, reader: LexicalReader, re
       })),
     }
   }
-  const matchQuery = matchTerms.map(term => `"${term.replaceAll('"', '""')}"`).join(' OR ') || '""'
+  const matchQuery = matchTerms.map(quoteFtsTerm).join(' OR ') || '""'
   // A short acronym in a question can match inside an unrelated word
   // (DC in "broadcast"). Such a hit would suppress the relaxed search.
   // Retain substring semantics for terse filters, codes and mixed scripts.
@@ -99,7 +104,7 @@ export async function executeLexical(db: DatabaseSync, reader: LexicalReader, re
     ? "(' ' || lower(c.search_text) || ' ') GLOB ?"
     : allPredicates(`(c.search_text LIKE ? ESCAPE '\\')`, shortTerms.length)
   const shortParams = acronym ? ['*[^a-z0-9_]' + shortTerms[0].toLowerCase() + '[^a-z0-9_]*'] : shortTerms.map(toLikePattern)
-  const words = terms.map(term => '"' + term + '"').join(' OR ')
+  const words = terms.map(quoteFtsTerm).join(' OR ')
   const pool = words && limit > 0 && (timing || terms.length > 1) ? Math.max(160, limit) : limit
   // Both pools share the same snapshot and apply scope, exclusions and
   // short identifiers before LIMIT. Carry only row keys through the sort.
@@ -129,7 +134,7 @@ export async function executeLexical(db: DatabaseSync, reader: LexicalReader, re
       frequency AS MATERIALIZED (
         SELECT term, doc FROM chunk_word_frequency WHERE term IN (SELECT value FROM json_each(?))
       ), rare AS MATERIALIZED (
-        SELECT group_concat('"' || term || '"', ' OR ') AS expression, group_concat(term, ' ') AS terms FROM frequency
+        SELECT group_concat('"' || replace(term, '"', '""') || '"', ' OR ') AS expression, group_concat(term, ' ') AS terms FROM frequency
         WHERE doc <= max(5 * (SELECT min(doc) FROM frequency), 0.001 * (SELECT n FROM size))
           AND doc < 0.01 * (SELECT n FROM size)
       ), anchors AS MATERIALIZED (

@@ -2,6 +2,33 @@
 
 The starting commit for this follow-up is [fdf9c1cd](https://github.com/averyjohnkucan-arch/dsh-knowledge/commit/fdf9c1cd5fc2e1331f95aadb8be02ae8dd878ca1). Review the source on `main`, including the 19-file working change described in the second review. Record `git rev-parse HEAD` before running tests. The version field still reads `3.0.0-rc.2`. Previously downloaded archives may contain earlier code.
 
+## Follow-up to the review of `707675ea`
+
+Use the commit ID for each independent audit. The [previous snapshot](https://github.com/averyjohnkucan-arch/dsh-knowledge/tree/707675ea496482960663a28644ff4f48740d9f85) predates the following repairs.
+
+| Finding | What to verify | Regression coverage |
+| --- | --- | --- |
+| 1–3 | Both a hidden base and a missing base return 404 on source reassignment, directory creation and a base-specific processor check. No side effects should occur. | [HTTP access tests](tests/auth-http.spec.ts) |
+| 4–5 | Missing principal-aware listing and search methods deny access. The HTTP route must never substitute a service account. | [Route implementation](src/knowledge/http.ts) and HTTP access tests |
+| 6 | Retrying an indexed delete after a metadata-only deletion removes orphan chunks and cached vectors. A paged sweep preserves a replacement with the same identifiers and a new revision. | [Generation tests](tests/document-generations.spec.ts), [chunk tests](tests/chunkdb.spec.ts) |
+| 7 | Built-in model downloads and cold cache loads check SHA-256 before native loading, including same-size, same-time substitutions. A running session reuses the already loaded model. Operator-supplied custom models require operator trust. | [Session tests](tests/local-session-options.spec.ts), [download tests](tests/model-hub-download.spec.ts) |
+| 8 | Public requests check literals and the whole DNS answer and refuse automatic redirection. Explicitly configured local providers retain LAN access. The Vitest environment has no role in the decision. | [Transport tests](tests/net.spec.ts), [URL import tests](tests/url-document.spec.ts) |
+| 9 | App-only Graph and token endpoints require HTTPS except for loopback emulators. Reject insecure settings before sending credentials. | [SharePoint tests](tests/sharepoint.spec.ts) |
+
+The gateway checks Host and Origin for readiness probes and replaces forwarded headers. KB downloads request fresh ACL decisions. The [installer](scripts/install-plugin.sh) requires a trusted digest unless the operator explicitly opts out. The [deployment guide](deploy/packaging/README.md) covers Docker selection. OCR3 checks redirect destinations and reconstitutes its bootstrap tool from verified bytes. The five MinerU YAML files were verified against the recorded sizes and Git blob IDs at the same pinned revision and now use SHA-256. Pinned public downloads connect directly to validated addresses. Check egress requirements on proxy-only networks.
+
+The three Intel driver packages remain in the source tree so offline Ubuntu installations continue to work. The [installer](scripts/npu-driver/install.sh) verifies the exact copies before installation and the npm pack gate excludes them. Replacing them with release downloads would change offline installation. Splitting the large service module and its test harness is separate refactoring work. The bounded SQLite checkpoint shutdown wait remains in place to prevent reopening retired files. A local admin account retains its per-account throttle alongside IP limits.
+
+## Follow-up test record
+
+| Check | Outcome and response |
+| --- | --- |
+| First combined run during edits | 3,910 passed, 81 failed, one skipped and four unhandled errors. Removing the implicit DNS exception exposed fake endpoints that lacked a resolver. The run also caught two in-progress storage and model tests. |
+| Provider fixtures | 529 passed and one skipped across ten suites. A separate seven-suite check reported 159 passes, seven failures and nine asynchronous errors. The Ollama tests now wait for actual transport startup and the embedding fixtures provide explicit DNS. |
+| Second combined run during edits | 4,008 passed, one failed and one skipped. The new partial-download test caught truncation before a hard-link check. The corrected implementation checks the open handle before truncation. The subsequent targeted run passed 46 tests. |
+| Other local checks | TypeScript, both builds, 59 standalone tests, package verification, retrieval benchmark, guide validation and ten worker checks passed. The embedding and reranking smoke tests also passed using genuine pinned weights, with a loopback mirror for the reranker. |
+| Hosted checks | The [first extended matrix](https://github.com/averyjohnkucan-arch/dsh-knowledge/actions/runs/50580449223) passed all Node quality checks and native Ubuntu and macOS. It exposed a Windows tar path issue, a managed Python provisioning issue and an embedding smoke protocol mismatch. Use the workflow results for the commit being audited to check the rerun. |
+
 ## Review priorities
 
 | Area | Behavior to verify | Starting points |

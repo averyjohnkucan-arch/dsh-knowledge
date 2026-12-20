@@ -4,6 +4,7 @@
  * similarityThreshold must only filter the per-variant cosine scores (applied
  * inside finishSearch) and rerank relevance scores — never the fused score.
  */
+import './helpers/provider-dns.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
 import { FakeTable } from './helpers/memory-kv-table.js'

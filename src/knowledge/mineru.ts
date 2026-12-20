@@ -78,6 +78,7 @@ async function apiJson<T>(
   init?: { method?: string; body?: string; signal?: AbortSignal },
 ): Promise<MineruEnvelope<T>> {
   const response = await httpFetchPinned(url, {
+    allowPrivateProvider: true, // Configured MinerU API, never its returned artifact URLs.
     method: init?.method ?? 'GET',
     ...(init?.method === 'POST' ? { retries: 0 } : {}),
     headers: {

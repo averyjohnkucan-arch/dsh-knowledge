@@ -45,7 +45,7 @@ describe('httpFetch execution budget', () => {
     const send = vi.fn(async () => { grant = false; throw new Error('retry') })
     vi.stubGlobal('fetch', send)
     await expect(httpFetchPinned('https://fixture.test/model', { beforeSend, retries: 2,
-      resolve: async () => { grant = false; return [{ address: '127.0.0.1', family: 4 }] },
+      resolve: async () => { grant = false; return [{ address: '93.184.216.34', family: 4 }] },
     })).rejects.toThrow('grant ended')
     expect(send).not.toHaveBeenCalled()
     grant = true
@@ -109,7 +109,7 @@ describe('pinned model fetches', () => {
     const address = server.address()
     if (address === null || typeof address === 'string') throw new Error('no server address')
     try {
-      await expect(httpFetchPinnedNoRedirect(`http://127.0.0.1:${address.port}/v1/embeddings`, { retries: 0 }))
+      await expect(httpFetchPinnedNoRedirect(`http://127.0.0.1:${address.port}/v1/embeddings`, { retries: 0, allowPrivateProvider: true }))
         .rejects.toThrow(/redirects are not followed/)
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()))
@@ -130,6 +130,26 @@ describe('validated host pinning', () => {
 })
 
 describe('httpFetchPinned', () => {
+  it('denies private literals and mixed address sets even under Vitest', async () => {
+    vi.stubEnv('VITEST', '1')
+    const send = vi.fn()
+    vi.stubGlobal('fetch', send)
+    for (const url of ['http://[::1]', 'http://127.0.0.1', 'http://localhost']) {
+      await expect(httpFetchPinned(url)).rejects.toThrow(/private address/i)
+    }
+    await expect(httpFetchPinned('https://fixture.test', {
+      resolve: async () => [{ address: '93.184.216.34', family: 4 }, { address: '10.0.0.1', family: 4 }],
+    })).rejects.toThrow(/private address/i)
+    expect(send).not.toHaveBeenCalled()
+  })
+
+  it('pins public IP literals and refuses automatic redirects', async () => {
+    const send = vi.fn(async () => new Response('ok'))
+    vi.stubGlobal('fetch', send)
+    await httpFetchPinned('https://93.184.216.34/', { redirect: 'follow' })
+    expect(send).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ dispatcher: expect.anything(), redirect: 'error' }))
+  })
+
   it('connects to the address from one resolution and does not resolve again', async () => {
     const server = createServer((_request, response) => {
       response.writeHead(200, { 'content-type': 'text/plain' })
@@ -141,6 +161,7 @@ describe('httpFetchPinned', () => {
     let resolutions = 0
     try {
       const response = await httpFetchPinned(`http://rebind.test:${address.port}/`, {
+        allowPrivateProvider: true,
         resolve: async () => {
           resolutions += 1
           // The second resolution is the rebinding target. It must never run.

@@ -16,7 +16,7 @@
  */
 
 import { nativeState } from './native-scope.js'
-import { accessSync, constants, existsSync, realpathSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { accessSync, constants, existsSync, lstatSync, realpathSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { mkdir, open, rename, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
@@ -330,7 +330,11 @@ export async function writeJsonAtomic(path: string, value: unknown): Promise<voi
  */
 export function findManagedOcr3Install(root: string = managedOcr3Root()): OcrInstall | undefined {
   try {
+    if (!isAbsolute(root)) return undefined
     const paths = ocr3Paths(root)
+    const realRoot = realpathSync(root)
+    const releases = join(realRoot, 'releases')
+    if (realpathSync(paths.releaseRoot) !== releases) return undefined
     const candidates = [paths.release]
     try {
       for (const name of readdirSync(paths.releaseRoot).sort()) candidates.push(join(paths.releaseRoot, name))
@@ -338,18 +342,28 @@ export function findManagedOcr3Install(root: string = managedOcr3Root()): OcrIns
       // No releases directory yet.
     }
     for (const releaseDir of [...new Set(candidates)]) {
-      const receipt = readReceipt(join(releaseDir, 'runtime.json'))
+      if (!lstatSync(releaseDir, { throwIfNoEntry: false })?.isDirectory()) continue
+      const receiptPath = join(releaseDir, 'runtime.json')
+      if (!lstatSync(receiptPath, { throwIfNoEntry: false })?.isFile()) continue
+      const receipt = readReceipt(receiptPath)
       if (receipt === undefined || receipt.worker !== ocr3Pin.release.worker.sha256 ||
           receipt.revision !== ocr3Pin.revision || receipt.profile !== ocr3Pin.release.profile ||
           receipt.tag !== ocr3Pin.release.tag ||
-          !isAbsolute(receipt.python) || !isAbsolute(receipt.modelDir) ||
-          // A tampered receipt must not point the worker at an interpreter or
-          // model directory outside the managed tree.
-          !inside(releaseDir, receipt.python) || !inside(root, receipt.modelDir)) continue
+          receipt.python !== join(releaseDir, 'venv', 'bin', 'python') ||
+          receipt.modelDir !== paths.modelDir) continue
       const packageDir = join(releaseDir, 'package')
-      if (!existsSync(receipt.python) || !existsSync(join(packageDir, 'ovisocr3_pipeline', 'cli.py')) ||
+      const worker = join(packageDir, 'ovisocr3_pipeline', 'cli.py')
+      if (!existsSync(receipt.python) || !existsSync(worker) ||
           !existsSync(join(receipt.modelDir, 'ovisocr3-installed.json')) ||
           !existsSync(join(receipt.modelDir, 'model.safetensors'))) continue
+      // uv links venv/bin/python to the managed CPython. Model files can
+      // likewise be verified cache links, but their directory is always local.
+      const release = join(releases, basename(releaseDir))
+      const interpreter = realpathSync(receipt.python)
+      if ((!inside(release, interpreter) && !inside(join(realRoot, 'interpreters'), interpreter)) ||
+          realpathSync(dirname(receipt.python)) !== join(release, 'venv', 'bin') ||
+          realpathSync(worker) !== join(release, 'package', 'ovisocr3_pipeline', 'cli.py') ||
+          realpathSync(receipt.modelDir) !== join(realRoot, 'models', ocr3Pin.revision)) continue
       const identities = runtimeIdentities({ python: receipt.python, packageDir, modelDir: receipt.modelDir })
       if (identities.some((identity, index) => identity !== receipt.files[index])) continue
       return { python: receipt.python, packageDir, modelDir: receipt.modelDir, source: 'managed', releaseDir }
@@ -448,6 +462,12 @@ export interface Ocr3ModelManifest {
   }
 }
 
+function safeManifestPath(path: unknown, basenameOnly = false): boolean {
+  if (typeof path !== 'string' || /[\\:\x00-\x1f]/.test(path)) return false
+  const parts = path.split('/')
+  return (!basenameOnly || parts.length === 1) && parts.every(part => part !== '' && part !== '.' && part !== '..')
+}
+
 /**
  * Reject a downloaded model manifest whose model identity differs from the
  * release pin. The manifest is fetched over HTTPS from an immutable commit and
@@ -462,10 +482,10 @@ export function validateOcr3Manifest(manifest: Partial<Ocr3ModelManifest>): asse
       manifest.source !== ocr3Pin.model || manifest.revision !== ocr3Pin.revision ||
       manifest.weight?.path !== 'model.safetensors' || manifest.weight.sha256 !== ocr3Pin.weightSha256 ||
       manifest.weight.bytes !== ocr3Pin.weightBytes || !Array.isArray(parts) || parts.length === 0 || sum !== ocr3Pin.weightBytes ||
-      !parts.every(part => typeof part.name === 'string' && Number.isSafeInteger(part.offset) && Number.isSafeInteger(part.bytes) && part.bytes > 0 && /^[0-9a-f]{64}$/.test(part.sha256)) ||
-      typeof manifest.support?.name !== 'string' || !Number.isSafeInteger(manifest.support.bytes) || (manifest.support.bytes as number) <= 0 ||
+      !parts.every(part => safeManifestPath(part?.name, true) && Number.isSafeInteger(part.offset) && Number.isSafeInteger(part.bytes) && part.bytes > 0 && /^[0-9a-f]{64}$/.test(part.sha256)) ||
+      !manifest.support || !safeManifestPath(manifest.support.name, true) || !Number.isSafeInteger(manifest.support.bytes) || (manifest.support.bytes as number) <= 0 ||
       !/^[0-9a-f]{64}$/.test(String(manifest.support.sha256)) || !Array.isArray(files) ||
-      !files.every(file => typeof file.path === 'string' && file.path !== '' && !file.path.startsWith('/') && !file.path.split('/').includes('..') && Number.isSafeInteger(file.bytes) && file.bytes >= 0 && /^[0-9a-f]{64}$/.test(file.sha256))) {
+      !files.every(file => safeManifestPath(file?.path) && Number.isSafeInteger(file.bytes) && file.bytes >= 0 && /^[0-9a-f]{64}$/.test(file.sha256))) {
     throw new OcrInstallError('invalid_manifest', 'The OCR3 worker and model pins differ.', 500)
   }
 }

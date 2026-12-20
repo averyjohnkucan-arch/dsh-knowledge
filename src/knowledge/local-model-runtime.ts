@@ -89,14 +89,21 @@ export function localModelPin(modelId: string): LocalModelPin | undefined {
   return localModelPinsByLowerId.get(modelId.trim().toLowerCase())
 }
 
-async function sha256File(path: string): Promise<string> {
+/** Preserve transient I/O errors so a permission or resource failure does
+ * not trigger quarantine of an otherwise healthy reranker cache. */
+export async function matchesLocalModelPin(path: string, expected: string): Promise<boolean> {
   const hash = createHash('sha256')
-  for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer)
-  return hash.digest('hex')
+  try {
+    for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+    throw error
+  }
+  return hash.digest('hex') === expected
 }
 
 /**
- * Verify a downloaded model directory against its pin. No pin (custom
+ * Verify a model directory against its pin. No pin (custom
  * operator-registered model) is a no-op. A mismatch — or a pinned file that
  * cannot be read — throws, so the caller can discard the download instead
  * of promoting/keeping substituted weights.
@@ -105,9 +112,8 @@ export async function verifyPinnedLocalModelFiles(root: string, modelId: string)
   const pin = localModelPin(modelId)
   if (pin === undefined) return
   for (const [name, expected] of Object.entries(pin.files)) {
-    const actual = await sha256File(join(root, name)).catch(() => undefined)
-    if (actual !== expected) {
-      throw new Error(`local model ${modelId} failed integrity verification for ${name}; refusing to use the download`)
+    if (!await matchesLocalModelPin(join(root, name), expected)) {
+      throw new Error(`local model ${modelId} failed integrity verification for ${name}; remove the cached model and retry the download`)
     }
   }
 }

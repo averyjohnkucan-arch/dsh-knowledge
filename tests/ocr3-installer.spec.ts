@@ -11,7 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Ocr3Installer } from '../src/knowledge/ocr3-installer.js'
 import type { OcrInstallStatus } from '../src/knowledge/ocr3-installer.js'
-import { findLegacyOcr3Install, findManagedOcr3Install, legacyOcr3Root, ocr3Paths, ocr3Pin, OcrInstallError, resolveOcr3Root, setConfiguredOcr3Root } from '../src/knowledge/ocr3-release.js'
+import { findLegacyOcr3Install, findManagedOcr3Install, legacyOcr3Root, ocr3Paths, ocr3Pin, ocr3Receipt, OcrInstallError, resolveOcr3Root, setConfiguredOcr3Root, validateOcr3Manifest, type Ocr3ModelManifest } from '../src/knowledge/ocr3-release.js'
 import { knowledgeRoute } from '../src/knowledge/http.js'
 import { withNativeOwner } from '../src/knowledge/native-scope.js'
 import { CudaDevice } from '../src/knowledge/cuda-device.js'
@@ -36,7 +36,7 @@ async function fixture(): Promise<{ root: string; parent: string }> {
 const sha = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex')
 
 /** A self-consistent manifest whose identity fields equal the real release pin. */
-function manifestFixture(): { manifest: Record<string, unknown>; bytes: Buffer } {
+function manifestFixture(): { manifest: Ocr3ModelManifest; bytes: Buffer } {
   const manifest = {
     schema: 1,
     repo: ocr3Pin.repository,
@@ -59,6 +59,63 @@ function manifestFixture(): { manifest: Record<string, unknown>; bytes: Buffer }
   }
   return { manifest, bytes: Buffer.from(JSON.stringify(manifest)) }
 }
+
+it('validates each model asset path even when there is no model cache', () => {
+  const { manifest } = manifestFixture()
+  manifest.support.files[0].path = 'nested/tokenizer.json'
+  expect(() => validateOcr3Manifest(manifest)).not.toThrow()
+  for (const path of ['../file', '/file', 'C:file', 'dir\\file', 'dir//file', 'dir/./file', 'dir/../file', 'dir/', '']) {
+    manifest.support.files[0].path = path
+    expect(() => validateOcr3Manifest(manifest)).toThrow(/pins differ/)
+  }
+  manifest.support.files[0].path = 'config.json'
+  manifest.weight.parts[0].name = '../payload'
+  expect(() => validateOcr3Manifest(manifest)).toThrow(/pins differ/)
+  manifest.weight.parts[0].name = 'payload'
+  manifest.support.name = 'subdir/support.tar.gz'
+  expect(() => validateOcr3Manifest(manifest)).toThrow(/pins differ/)
+})
+
+it('rejects receipt paths that traverse outside the release even with matching file identities', async () => {
+  const { root } = await fixture()
+  const paths = ocr3Paths(root)
+  const external = join(dirname(root), 'foreign')
+  await Promise.all([dirname(paths.python), join(paths.packageDir, 'ovisocr3_pipeline'), paths.modelDir, external]
+    .map(path => mkdir(path, { recursive: true })))
+  await Promise.all([paths.python, join(paths.packageDir, 'ovisocr3_pipeline', 'cli.py'), join(external, 'python'),
+    ...[paths.modelDir, external].flatMap(dir => [join(dir, 'model.safetensors'), join(dir, 'ovisocr3-installed.json')])]
+    .map(path => writeFile(path, 'ok')))
+  for (const change of [{ python: paths.release + '/../../../foreign/python' }, { modelDir: root + '/../foreign' }]) {
+    await writeFile(paths.receipt, JSON.stringify(ocr3Receipt({ ...paths, ...change })))
+    expect(findManagedOcr3Install(root)).toBeUndefined()
+  }
+  await writeFile(paths.receipt, JSON.stringify(ocr3Receipt(paths)))
+  expect(findManagedOcr3Install(root)?.python).toEqual(paths.python)
+})
+
+it.skipIf(process.platform === 'win32')('allows the managed venv link and rejects links to an external interpreter or model directory', async () => {
+  const { root, parent } = await fixture()
+  const paths = ocr3Paths(root)
+  const interpreter = join(root, 'interpreters', 'cpython', 'bin', 'python3.12')
+  const external = join(parent, 'python')
+  await Promise.all([dirname(paths.python), dirname(interpreter), join(paths.packageDir, 'ovisocr3_pipeline'), paths.modelDir]
+    .map(path => mkdir(path, { recursive: true })))
+  await Promise.all([interpreter, external, join(paths.packageDir, 'ovisocr3_pipeline', 'cli.py'),
+    join(paths.modelDir, 'model.safetensors'), join(paths.modelDir, 'ovisocr3-installed.json')].map(path => writeFile(path, 'ok')))
+  await symlink(external, paths.python)
+  await writeFile(paths.receipt, JSON.stringify(ocr3Receipt(paths)))
+  expect(findManagedOcr3Install(root)).toBeUndefined()
+  await rm(paths.python)
+  await symlink(interpreter, paths.python)
+  await writeFile(paths.receipt, JSON.stringify(ocr3Receipt(paths)))
+  expect(findManagedOcr3Install(root)?.python).toBe(paths.python)
+  await rm(paths.modelDir, { recursive: true })
+  await symlink(parent, paths.modelDir)
+  await writeFile(join(parent, 'model.safetensors'), 'ok')
+  await writeFile(join(parent, 'ovisocr3-installed.json'), '{}')
+  await writeFile(paths.receipt, JSON.stringify(ocr3Receipt(paths)))
+  expect(findManagedOcr3Install(root)).toBeUndefined()
+})
 
 interface FakeOptions {
   /** Block the first download until the signal aborts (for cancel/busy tests). */

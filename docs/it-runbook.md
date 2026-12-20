@@ -144,12 +144,19 @@ require hash-locked Python dependencies. A mirror must provide the reviewed
 distributions. If a download fails verification, check the selected mirror
 and package versions before retrying. Each OvisOCR3 subprocess has a
 30-minute deadline. A timeout terminates that step before the installer
-releases its lock.
+releases its lock. The OvisOCR3 installer needs direct HTTPS access to
+`github.com`, `raw.githubusercontent.com`, GitHub's release asset hosts
+(`release-assets.githubusercontent.com` and `objects.githubusercontent.com`)
+and `files.pythonhosted.org` for uncached worker, manifest and bootstrap
+downloads. It checks every DNS answer and connects to a validated public
+address on each hop. Each install rebuilds `uv` from the verified wheel.
 
 For plugin installs, set `KB_ARCHIVE_SHA256` from a trusted release record.
-Without this variable, the installer prints the digest of the selected
-archive and continues. A locally computed value alone cannot establish
-publisher identity.
+Without this variable, the installer stops before changing the profile.
+The explicit `--allow-unverified` option before the profile name skips the
+requirement for a missing digest and prints a warning. A locally computed
+value alone cannot establish publisher identity. Keep the profile's
+`.dsh-knowledge-archives/` copies while pnpm depends on them.
 
 ## Separate the chat and indexing servers
 

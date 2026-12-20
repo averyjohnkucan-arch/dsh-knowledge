@@ -6,7 +6,9 @@ export function renderHtmlBlock(markup: string): string {
   return readingHtml(template.content)
 }
 
-/** Keep the layout for an exact, unambiguous passage in a rendered block.
+/** Accept only the escaped Markdown renderer or the readingHtml allowlist
+ * output here. The template below parses HTML and is not a sanitizer.
+ * Keep the layout for an exact, unambiguous passage in a rendered block.
  * If the text moved or was hidden by markup, use the original source range. */
 export function markRenderedPassage(html: string, source: string, start: number, end: number): string | undefined {
   const quote = source.slice(start, end)
