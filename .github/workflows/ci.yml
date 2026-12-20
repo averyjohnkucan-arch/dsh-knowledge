@@ -102,6 +102,7 @@ jobs:
       - run: npm test
       - run: npm run build
       - name: Standalone KB, TLS gateway, offline restore and inference fixtures
+        timeout-minutes: 6
         if: runner.os != 'macOS'
         shell: bash
         run: |

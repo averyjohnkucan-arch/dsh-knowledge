@@ -1,16 +1,13 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { testHome } from './test-home.mjs'
 import { JSDOM, VirtualConsole } from 'jsdom'
 import { start } from '../server.mjs'
 
 test('Standalone portal renders a live Knowledge library and hides infrastructure for a guest', async (t) => {
-  const home = await mkdtemp(join(tmpdir(), 'portal-fixture-'))
-  t.after(() => rm(home, { force: true, recursive: true, maxRetries: 4 }))
+  const { home, defer } = await testHome(t, 'portal-fixture-')
   const service = await start({ home, port: 0, knowledge: { authMode: 'none' } })
-  t.after(service.close)
+  defer(service.close)
   const base = await service.service.createBase({ name: 'Aster commissioning' })
   await service.service.addFileDocument({
     fileName: 'Handover.md',
@@ -31,7 +28,7 @@ test('Standalone portal renders a live Knowledge library and hides infrastructur
     pretendToBeVisual: true,
     virtualConsole: console,
   })
-  t.after(() => window.close())
+  defer(() => window.close())
   Object.assign(window, {
     fetch: (url, opts) => fetch(new URL(url, service.origin), opts),
     AbortController,

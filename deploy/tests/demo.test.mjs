@@ -1,16 +1,15 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { writeFile } from 'node:fs/promises'
+import { testHome } from './test-home.mjs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { importDemoPdfs } from '../demo-pdfs.mjs'
 import { start } from '../server.mjs'
 
 test('the offline sample opens genuine PDFs and a supplied directory replaces all examples', async t => {
-  const root = await mkdtemp(join(tmpdir(), 'demo-pdf-'))
-  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }))
+  const { home: root, defer } = await testHome(t, 'demo-pdf-')
   const app = await start({ home: join(root, 'profile'), port: 0, knowledge: { authMode: 'none' } })
-  t.after(app.close)
+  defer(app.close)
   const kb = app.service
   assert.equal(await importDemoPdfs(kb), 3)
   const { hits } = await kb.search({ query: 'handover signed', mode: 'lexical' })

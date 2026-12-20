@@ -1,8 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { certificate } from './certificate.mjs'
-import { mkdtemp, writeFile, rm, mkdir, stat } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { writeFile, mkdir, stat } from 'node:fs/promises'
+import { testHome } from './test-home.mjs'
 import { join } from 'node:path'
 import { createServer } from 'node:http'
 import { request as https } from 'node:https'
@@ -14,18 +14,13 @@ import { listen } from '../net.mjs'
 import { startGateway, workspaceMap } from '../web.mjs'
 import { IndexClient } from '../../lib/bridge.js'
 
-async function temporary(t) {
-  const dir = await mkdtemp(join(tmpdir(), 'kb-test-'))
-  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 4 }))
-  return dir
-}
-async function fixture(t, handler) {
+async function fixture(defer, handler) {
   const server = createServer(handler)
-  t.after(await listen(server, '127.0.0.1', 0))
+  defer(await listen(server, '127.0.0.1', 0))
   return 'http://127.0.0.1:' + server.address().port
 }
 test('Standalone server persists data through a restart and rejects a second writer', async (t) => {
-  const home = await temporary(t)
+  const { home } = await testHome(t, 'kb-test-')
   const config = { home, port: 0, knowledge: { authMode: 'none' } }
   const first = await start(config)
   try {
@@ -73,7 +68,7 @@ test('Reject anonymous shared services and duplicate workspace destinations', as
 })
 
 test('Two readers, gateway login, real mTLS retrieval and indexer research use one KB', async (t) => {
-  const home = await temporary(t)
+  const { home, defer } = await testHome(t, 'kb-test-')
   const tls = certificate(home)
   const adMockFile = join(home, 'users.json'),
     adGroupPolicyFile = join(home, 'roles.json')
@@ -93,13 +88,13 @@ test('Two readers, gateway login, real mTLS retrieval and indexer research use o
   ])
   const chats = []
   const upstream = (id) =>
-    fixture(t, (req, res) => {
+    fixture(defer, (req, res) => {
       chats.push({ id, path: req.url, cookie: req.headers.cookie })
       res.end('history-' + id)
     })
   const [alice, bob] = await Promise.all([upstream('alice'), upstream('bob')])
   let steps = 0
-  const router = await fixture(t, async (req, res) => {
+  const router = await fixture(defer, async (req, res) => {
     if (req.url === '/healthz') return res.end(JSON.stringify({ status: 'ok', readyWorkers: 1 }))
     const chunks = []
     for await (const part of req) chunks.push(part)
@@ -143,7 +138,7 @@ test('Two readers, gateway login, real mTLS retrieval and indexer research use o
     knowledge: { authMode: 'ad', adBackend: 'mock', adMockFile, adGroupPolicyFile },
     planner: { model: 'local-model', tokenFile, origin: router },
   })
-  t.after(instance.close)
+  defer(instance.close)
   const file = join(home, 'deployment.json')
   const target = {
     knowledge: 'http://127.0.0.1:' + instance.port,
@@ -181,7 +176,7 @@ test('Two readers, gateway login, real mTLS retrieval and indexer research use o
     workspaces: { alice, bob },
     infrastructureFile: file,
   })
-  t.after(web.close)
+  defer(web.close)
   const send = (path, cookie = '', body) =>
     new Promise((resolve, reject) => {
       const request = https(
@@ -264,7 +259,7 @@ test('Two readers, gateway login, real mTLS retrieval and indexer research use o
   process.env.DSH_KNOWLEDGE_TLS_CERT = tls.certFile
   process.env.DSH_KNOWLEDGE_TLS_KEY = tls.keyFile
   const client = new IndexClient('tls://127.0.0.1:' + instance.bridgePort, publicOrigin)
-  t.after(() => client.dispose())
+  defer(() => client.dispose())
   const signal = AbortSignal.timeout(20000)
   const session = 'session-reader'
   await client.watch(session, 'request-one', undefined, () => {}, a.ticket)
@@ -298,7 +293,7 @@ test('Two readers, gateway login, real mTLS retrieval and indexer research use o
 })
 
 test('deleting a durable base collects only that library’s external cache', async (t) => {
-  const home = await temporary(t)
+  const { home } = await testHome(t, 'kb-test-')
   const config = { home, port: 0, knowledge: { authMode: 'none', originalCacheMiB: 1 } }
   const dir = (id) => join(home, 'cache', 'kb-originals', createHash('sha256').update(id).digest('hex'))
   const first = await start(config)
