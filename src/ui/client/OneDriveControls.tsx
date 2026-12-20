@@ -20,6 +20,7 @@ export function OneDriveControls({ api, t, paused, refresh, select }: {
   const [signInUrl, setSignInUrl] = useState('')
   const [path, setPath] = useState('')
   const [busy, setBusy] = useState(false)
+  const [disconnecting, setDisconnecting] = useState(false)
   const [error, setError] = useState('')
   const [result, setResult] = useState<OneDriveSyncResult>()
   // Ignore stale polling while a command changes the connection.
@@ -68,7 +69,9 @@ export function OneDriveControls({ api, t, paused, refresh, select }: {
       <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 6 }}>
         {status.phase === 'idle' && (
           <button type="button" disabled={busy} onClick={() => void run(async () => {
+            const current = command.current
             const start = await api.oneDriveStart()
+            if (current !== command.current) return
             setStatus({ enabled: true, phase: 'authorizing' })
             setSignInUrl(start.url)
           })}>{t('oneDriveConnect')}</button>
@@ -80,7 +83,12 @@ export function OneDriveControls({ api, t, paused, refresh, select }: {
         {status.phase === 'connected' && (
           <form style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }} onSubmit={event => {
             event.preventDefault()
-            void run(async () => setStatus(await api.oneDrivePreview(path)))
+            void run(async () => {
+              const current = command.current
+              const next = await api.oneDrivePreview(path)
+              if (current !== command.current) return
+              setStatus(next)
+            })
           }}>
             <input aria-label={t('oneDrivePath')} placeholder={t('oneDrivePath')} style={style.input} value={path}
               maxLength={1024} onChange={event => setPath(event.target.value)} disabled={busy} />
@@ -90,10 +98,13 @@ export function OneDriveControls({ api, t, paused, refresh, select }: {
         {status.folder && <span style={{ overflowWrap: 'anywhere' }}>{status.folder}</span>}
         {status.phase === 'connected' && status.folder && (
           <button type="button" disabled={busy} onClick={() => void run(async () => {
+            const current = command.current
             const next = await api.oneDriveBind()
+            if (current !== command.current) return
             setStatus(next)
             lastBase.current = next.baseId
             await refresh()
+            if (current !== command.current) return
             if (next.baseId) await select(next.baseId)
           })}>{t('oneDriveConfirm')}</button>
         )}
@@ -105,18 +116,28 @@ export function OneDriveControls({ api, t, paused, refresh, select }: {
             if (current !== command.current) return
             setResult(next)
             await refresh()
+            if (current !== command.current) return
             if (status.baseId) await select(status.baseId)
           })}>{t(status.syncing || busy ? 'oneDriveSyncing' : 'oneDriveSync')}</button>
         )}
         {status.phase !== 'idle' && (
-          <button type="button" onClick={() => void run(async () => {
-            await api.oneDriveDisconnect()
-            setStatus({ enabled: true, phase: 'idle' })
-            setSignInUrl('')
-            setResult(undefined)
-            lastBase.current = undefined
-            await refresh()
-          })}>{t('oneDriveDisconnect')}</button>
+          <button type="button" disabled={disconnecting} onClick={() => {
+            setDisconnecting(true)
+            void run(async () => {
+              const current = command.current
+              try {
+                await api.oneDriveDisconnect()
+                if (current !== command.current) return
+                setStatus({ enabled: true, phase: 'idle' })
+                setSignInUrl('')
+                setResult(undefined)
+                lastBase.current = undefined
+                await refresh()
+              } finally {
+                setDisconnecting(false)
+              }
+            })
+          }}>{t('oneDriveDisconnect')}</button>
         )}
         {result && <span role="status">{Object.entries(labels).map(([name, label]) =>
           `${result[name as keyof typeof labels]} ${t(label)}`).join(' · ')} · ${(result.elapsedMs / 1000).toFixed(1)} s</span>}

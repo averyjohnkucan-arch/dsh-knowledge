@@ -14,7 +14,9 @@ function tlsName(url) {
 }
 
 function destination(req) {
-  const path = req.url?.split('?')[0] ?? ''
+  const raw = req.url ?? ''
+  if (raw.includes('#')) return
+  const path = raw.split('?')[0] ?? ''
   if (
     !path.startsWith('/') ||
     path.includes('//') ||
@@ -23,7 +25,22 @@ function destination(req) {
     /%(2f|5c|2e)/i.test(path)
   )
     return
-  return path === '/knowledge' || path.startsWith('/knowledge/') ? 'kb' : 'chat'
+  let decoded
+  try {
+    decoded = decodeURIComponent(path)
+  } catch {
+    return
+  }
+  const firstSegment = decoded.split('/')[1] ?? ''
+  if (firstSegment === 'knowledge') {
+    // Reject percent-encoded `/knowledge` prefix so policy checks cannot be bypassed.
+    if (path !== '/knowledge' && !path.startsWith('/knowledge/')) return
+    if (decoded === '/knowledge/auth' || decoded.startsWith('/knowledge/auth/')) {
+      if (path !== decoded || path.endsWith('/')) return
+    }
+    return 'kb'
+  }
+  return 'chat'
 }
 
 export function workspaceMap(entries) {
@@ -39,8 +56,54 @@ export function workspaceMap(entries) {
   return map
 }
 
+function cookiePairs(req) {
+  return (req.headers.cookie ?? '').split(/;\s*/).filter(Boolean)
+}
+
+function hasDuplicateSecurityCookies(req) {
+  const counts = { '__Host-kb-workspace': 0, dsh_kb_session: 0, dsh_kb_chat_reader: 0 }
+  for (const pair of cookiePairs(req)) {
+    const eq = pair.indexOf('=')
+    if (eq <= 0) continue
+    const name = pair.slice(0, eq).trim()
+    if (Object.hasOwn(counts, name)) {
+      counts[name] += 1
+      if (counts[name] > 1) return true
+    }
+  }
+  return false
+}
+
 function workspaceCookie(req) {
-  return req.headers.cookie?.split(/;\s*/).find((s) => /^__Host-kb-workspace=[a-f0-9]{64}$/.test(s))
+  const matches = cookiePairs(req).filter((s) => s.startsWith('__Host-kb-workspace='))
+  if (matches.length !== 1) return undefined
+  return /^__Host-kb-workspace=[a-f0-9]{64}$/.test(matches[0]) ? matches[0] : undefined
+}
+
+function createLoginLimiter(limit = 30, windowMs = 60_000, maxKeys = 10_000) {
+  const buckets = new Map()
+  return (peer) => {
+    const key = peer || 'unknown'
+    const now = Date.now()
+    const cutoff = now - windowMs
+    const existing = (buckets.get(key) ?? []).filter((t) => t > cutoff)
+    if (existing.length >= limit) {
+      buckets.set(key, existing)
+      return false
+    }
+    if (!buckets.has(key) && buckets.size >= maxKeys) {
+      for (const [k, times] of buckets) {
+        if (!times.some((t) => t > cutoff)) buckets.delete(k)
+      }
+      if (buckets.size >= maxKeys) {
+        const oldest = buckets.keys().next().value
+        if (oldest !== undefined) buckets.delete(oldest)
+      }
+    }
+    existing.push(now)
+    buckets.set(key, existing)
+    return true
+  }
 }
 
 export async function startGateway(input) {
@@ -50,15 +113,17 @@ export async function startGateway(input) {
   const kb = serviceOrigin(cfg.knowledge)
   const chats = workspaceMap(cfg.workspaces)
   const ca = cfg.caFile ? await readFile(cfg.caFile) : undefined
+  const allowLoginAttempt = createLoginLimiter()
   async function current(req) {
+    if (hasDuplicateSecurityCookies(req)) return
     let cookie = workspaceCookie(req)
     if (!cookie) return
     const prompt = ['/api/session/prompt', '/api/session/prompt/research-reader'].includes(req.url?.split('?')[0])
+    let delegation
     if (prompt) {
-      const delegation = req.headers.cookie
-        ?.split(/;\s*/)
-        .find((pair) => /^dsh_kb_chat_reader=[A-Za-z0-9_-]{43}$/.test(pair))
-      if (!delegation) return
+      const matches = cookiePairs(req).filter((pair) => pair.startsWith('dsh_kb_chat_reader='))
+      if (matches.length !== 1 || !/^dsh_kb_chat_reader=[A-Za-z0-9_-]{43}$/.test(matches[0])) return
+      delegation = matches[0]
       cookie += '; ' + delegation
     }
     const result = await jsonRequest(new URL('/knowledge/workspace', kb), {
@@ -67,7 +132,7 @@ export async function startGateway(input) {
       servername: tlsName(kb),
       signal: AbortSignal.timeout(5000),
     }).catch(() => undefined)
-    return result?.id && chats.has(result.id) ? result : undefined
+    return result?.id && chats.has(result.id) ? { ...result, delegation } : undefined
   }
 
   async function forward(req, res, upgrade, head) {
@@ -95,18 +160,34 @@ export async function startGateway(input) {
     const target = destination(req)
     if (
       !target ||
+      hasDuplicateSecurityCookies(req) ||
       req.headers.host !== origin.host ||
       (req.headers.origin && req.headers.origin !== origin.origin)
     )
       return reject(403)
     if (upgrade && (target !== 'chat' || req.headers.origin !== origin.origin)) return reject(403)
+    const pathname = req.url?.split('?')[0] ?? ''
     if (
       target === 'kb' &&
-      req.url?.startsWith('/knowledge/auth/') &&
+      pathname.startsWith('/knowledge/auth/') &&
       req.method === 'POST' &&
       req.headers.origin !== origin.origin
     )
       return reject(403)
+    if (target === 'kb' && pathname === '/knowledge/auth/login' && req.method === 'POST') {
+      if (!allowLoginAttempt(req.socket.remoteAddress)) {
+        res.writeHead(429, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+        return res.end(
+          JSON.stringify({
+            ok: false,
+            error: {
+              code: 'rate_limited',
+              message: 'Too many sign-in attempts; wait a minute and try again.',
+            },
+          }),
+        )
+      }
+    }
     const user = target === 'chat' ? await current(req) : undefined
     if (target === 'chat' && !user) return reject(401)
     if (req.url === '/_workspace' && user && !upgrade) {
@@ -135,8 +216,13 @@ export async function startGateway(input) {
       const filtered = (headers.cookie ?? '')
         .split(/;\s*/)
         .filter(
-          (pair) => !pair.startsWith('__Host-kb-workspace=') && !pair.startsWith('dsh_kb_session='),
+          (pair) =>
+            pair &&
+            !pair.startsWith('__Host-kb-workspace=') &&
+            !pair.startsWith('dsh_kb_session=') &&
+            !pair.startsWith('dsh_kb_chat_reader='),
         )
+      if (user.delegation) filtered.push(user.delegation)
       headers.cookie = filtered.join('; ')
     } else {
       delete headers.authorization

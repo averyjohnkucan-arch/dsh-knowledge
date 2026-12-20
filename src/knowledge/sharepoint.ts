@@ -14,6 +14,7 @@
 
 import { setTimeout as delay } from 'node:timers/promises'
 import { createHash } from 'node:crypto'
+import { GRAPH_CLOUDS, graphCloudOrigin } from './graph-clouds.js'
 import { supportsDocument as isSupportedSharePointFile } from './parse.js'
 import { sameAcl } from './publication.js'
 import { decodeText } from './text-encoding.js'
@@ -43,7 +44,7 @@ export interface GraphAuthConfig {
   readonly resolveDirectorySids?: boolean
   /** Graph root, e.g. `https://graph.microsoft.us/v1.0`; empty = public cloud. */
   readonly baseUrl?: string
-  /** Token endpoint override; empty = public-cloud login host. */
+  /** Token endpoint override; empty = login host for the configured Graph cloud. */
   readonly tokenUrl?: string
 }
 
@@ -165,6 +166,15 @@ class GraphHttpError extends Error {
   constructor(readonly status: number) { super(`Graph request failed (${status})`) }
 }
 
+/** Parse an HTTP Retry-After header (delta-seconds or HTTP-date) into ms. */
+export function parseRetryAfterMs(header: string | null, fallbackMs = 1000): number | undefined {
+  const retry = header?.trim()
+  if (!retry) return fallbackMs
+  if (/^\d+$/.test(retry)) return Number(retry) * 1000
+  const ms = Date.parse(retry) - Date.now()
+  return Number.isFinite(ms) ? Math.max(0, ms) : undefined
+}
+
 /** Microsoft Graph HTTP client with an injectable transport. */
 export class GraphClient {
   private readonly sidLookups = new Map<string, Promise<string | undefined>>()
@@ -182,11 +192,13 @@ export class GraphClient {
 
   /** Graph scope for the configured cloud (public or sovereign). */
   private scope(): string {
+    let url: URL
     try {
-      return `${new URL(this.graphRoot()).origin}/.default`
+      url = new URL(this.graphRoot())
     } catch {
-      return DEFAULT_GRAPH_SCOPE
+      throw new Error('Invalid SharePoint/Microsoft Graph base URL')
     }
+    return `${url.origin}/.default`
   }
 
   /** Cached app-only token; refreshed one minute before expiry. */
@@ -196,8 +208,22 @@ export class GraphClient {
     if (tenantId.trim() === '' || clientId.trim() === '' || clientSecret === '') {
       throw new Error('SharePoint/OneDrive is not configured (tenant id, client id, client secret)')
     }
-    const tokenUrl = this.config.tokenUrl?.trim()
-      || `https://login.microsoftonline.com/${encodeURIComponent(tenantId)}/oauth2/v2.0/token`
+    const explicitTokenUrl = this.config.tokenUrl?.trim()
+    const cloudOrigin = graphCloudOrigin(this.graphRoot())
+    const expectedLogin = cloudOrigin ? GRAPH_CLOUDS.get(cloudOrigin)?.login : undefined
+    if (explicitTokenUrl) {
+      if (expectedLogin) {
+        let tokenOrigin: string
+        try { tokenOrigin = new URL(explicitTokenUrl).origin } catch { throw new Error('Invalid SharePoint token URL') }
+        if ([...GRAPH_CLOUDS.values()].some(other => other.login === tokenOrigin && other.login !== expectedLogin)) {
+          throw new Error('SharePoint token URL belongs to a different Microsoft Graph cloud than the configured base URL')
+        }
+      }
+    } else if (!expectedLogin) {
+      throw new Error('Custom SharePoint/Microsoft Graph base URL requires an explicit sharepointTokenUrl')
+    }
+    const tokenUrl = explicitTokenUrl
+      || `${expectedLogin}/${encodeURIComponent(tenantId)}/oauth2/v2.0/token`
     await this.beforeRequest?.()
     const response = await this.fetchImpl(tokenUrl, {
       method: 'POST',
@@ -252,11 +278,10 @@ export class GraphClient {
   private async readGraph(url: string, init: RequestInit, signal: AbortSignal): Promise<Response> {
     const response = await this.fetchImpl(url, { ...init, signal })
     if (response.status !== 429) return response
-    const retry = response.headers.get('retry-after')?.trim()
-    const wait = !retry ? 1000 : /^\d+$/.test(retry) ? Number(retry) * 1000 : Date.parse(retry) - Date.now()
-    if (!Number.isFinite(wait) || wait > 15_000) return response
+    const wait = parseRetryAfterMs(response.headers.get('retry-after'), 1000)
+    if (wait === undefined || wait > 15_000) return response
     await response.body?.cancel().catch(() => {})
-    await delay(Math.max(0, wait), undefined, { signal })
+    await delay(wait, undefined, { signal })
     signal.throwIfAborted()
     const token = await this.requestToken()
     signal.throwIfAborted()
@@ -285,7 +310,16 @@ export class GraphClient {
     return await readJsonResponse<T>(response, undefined, combined)
   }
 
-  /** Download one item's bytes (`/content` follows Graph's redirect). */
+  private acceptsDownload(target: URL): boolean {
+    if (target.username || target.password || target.hash) return false
+    const base = new URL(this.graphRoot())
+    const cloud = GRAPH_CLOUDS.get(base.origin)
+    if (!cloud) return ['https:', 'http:'].includes(target.protocol) && target.origin === base.origin
+    return target.protocol === 'https:' && !target.port
+      && cloud.downloads.some(domain => target.hostname === domain || target.hostname.endsWith('.' + domain))
+  }
+
+  /** Download one item's bytes (`/content` validates Graph's redirect hop). */
   async downloadItem(
     driveId: string,
     itemId: string,
@@ -298,13 +332,23 @@ export class GraphClient {
     // unbounded arrayBuffer would let one huge file exhaust the process.
     const timeout = AbortSignal.timeout(120_000)
     const combined = signal === undefined ? timeout : AbortSignal.any([signal, timeout])
-    const response = await this.readGraph(
+    let response = await this.readGraph(
       `${this.graphRoot()}/drives/${encodeURIComponent(driveId)}/items/${encodeURIComponent(itemId)}/content`,
       {
         headers: { authorization: `Bearer ${token}` },
-        redirect: 'follow',
+        redirect: 'manual',
       }, combined,
     )
+    if ([301, 302, 307, 308].includes(response.status)) {
+      const location = response.headers.get('location')
+      await response.body?.cancel().catch(() => {})
+      const url = location ? URL.parse(location) : null
+      if (!url || !this.acceptsDownload(url)) {
+        throw new Error('SharePoint returned an unexpected download host')
+      }
+      // Graph's signed redirect is itself the credential. Never forward the bearer token.
+      response = await this.fetchImpl(url.href, { redirect: 'error', signal: combined })
+    }
     if (response.status !== 200 || response.headers.has('content-range')) {
       await response.body?.cancel().catch(() => {})
       throw new Error(`SharePoint download failed (${response.status})`)
@@ -395,7 +439,7 @@ export class GraphClient {
         target: trimmed,
         siteId,
         driveId: graphId(drive?.id, 'drive'),
-        oneDrive: drive.driveType === 'business' && /-my\.sharepoint\.com$/i.test(url.hostname),
+        oneDrive: drive.driveType === 'business' && /-my\.sharepoint(?:-mil)?\.(?:com|us|cn)$/i.test(url.hostname),
       }
     }
     // Explicit drive id: `drive:b!abc` or a bare Graph drive id.

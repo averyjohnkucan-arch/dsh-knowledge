@@ -5,7 +5,6 @@ Start with the [plain-English search guide](search-guide.md) or the [IT deployme
 This guide covers the combined plugin on `main`. [Features](FEATURES.md)
 describes current behavior, [Usage](USAGE.md) covers setup and verification,
 and [Performance](performance.md) reports the isolated hardware tests.
-[The December 7 review](REVIEW.md) describes an earlier snapshot.
 
 > **Scope.** The plugin is a DSH bundle with three host rows
 > (`knowledge`, `tool-knowledge`, and the browser client entry) plus a browser
@@ -1878,8 +1877,7 @@ reader config redaction. It does **not** exercise a real SMB server or DC.
 
 ## 9. Security model and hardening
 
-The full review is in [REVIEW.md](./REVIEW.md). This section is the operational
-summary.
+This section summarizes the operational trust boundaries and hardening controls.
 
 ### 9.1 Trust boundaries
 
@@ -2052,8 +2050,7 @@ The exact permission map is `requiredPermission` in `src/knowledge/http.ts`.
 
 ---
 
-*For current deployment checks, see [verification](verification.md).
-The [December 7 review](REVIEW.md) covers an earlier snapshot.*
+*For current deployment and verification procedures, see [Usage](USAGE.md) and the [IT runbook](it-runbook.md).*
 
 ## Deleting bases and recovering from interruptions
 

@@ -362,6 +362,32 @@ describe('ChunkDatabase lexical lane', () => {
     }
   })
 
+  it('handles lowercase 2-letter acronyms, stripped vs, function-word acronym comparisons, lowercase location qualifiers, and heading boosts', async () => {
+    const db = open()
+    try {
+      db.putChunks([
+        { id: 'qa', docId: 'd1', baseId: 'b', index: 0, context: 'QA Approval', text: 'Every release requires approval before production.' },
+        { id: 'qc', docId: 'd2', baseId: 'b', index: 0, text: 'QC review verifies hardware batches before release.' },
+        { id: 'it', docId: 'd3', baseId: 'b', index: 0, text: 'IT manages laptop provisioning and access tickets.' },
+        { id: 'hr', docId: 'd4', baseId: 'b', index: 0, text: 'HR manages onboarding and leave approvals.' },
+        { id: 'us', docId: 'd5', baseId: 'b', index: 0, text: 'US office policy requires badge tap at entry.' },
+        { id: 'eu', docId: 'd6', baseId: 'b', index: 0, text: 'EU office policy requires privacy training.' },
+        { id: 'dc', docId: 'd7', baseId: 'b', index: 0, text: 'The remote work policy in DC allows three days.' },
+        { id: 'broadcast', docId: 'd8', baseId: 'b', index: 0, text: 'The remote work policy broadcast covers general updates.' },
+      ])
+      // Lowercase 2-letter acronym in a multi-word question boosts heading/context match.
+      expect((await db.lexical('what is the qa approval policy?', ['b'], 5)).hits[0]?.id).toBe('qa')
+      // Lowercase and uppercase acronym comparisons with "vs" retrieve both sides.
+      expect((await db.lexical('qa vs qc', ['b'], 5)).hits.map(h => h.id)).toEqual(expect.arrayContaining(['qa', 'qc']))
+      expect((await db.lexical('Compare QA vs QC release', ['b'], 5)).hits.map(h => h.id)).toEqual(expect.arrayContaining(['qa', 'qc']))
+      // Acronyms colliding with function words (IT, US) work in multi-acronym comparisons.
+      expect((await db.lexical('Compare IT vs HR', ['b'], 5)).hits.map(h => h.id)).toEqual(expect.arrayContaining(['it', 'hr']))
+      expect((await db.lexical('Compare US and EU office policy', ['b'], 5)).hits.map(h => h.id)).toEqual(expect.arrayContaining(['us', 'eu']))
+      // Lowercase location qualifier ("in dc") stays whole-word and does not match "broadcast".
+      expect((await db.lexical('What is the remote work policy in dc?', ['b'], 5)).hits.map(h => h.id)).toEqual(['dc'])
+    } finally { db.close() }
+  })
+
   it('normalizes two-character CJK LIKE scores and breaks equal-length ties by chunk id', async () => {
     const db = open()
     db.putChunks([

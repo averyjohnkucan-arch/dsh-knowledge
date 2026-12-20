@@ -60,3 +60,114 @@ it('skips the retry on dense pages, uses sparse mode on empty pages and honors c
     return { text: 'partial' }
   }, controller.signal)).rejects.toMatchObject({ name: 'AbortError' })
 })
+
+it('rejects a block layout retry when any number, sign, SI unit case, currency, or identifier conflicts', async () => {
+  const cases = [
+    {
+      name: 'digit substitution',
+      first: 'Audit summary for district valve check: measured 12 mm clearance.',
+      block: 'Audit summary for district valve check: measured 72 mm clearance. Additional inspection commentary recorded in archive log.',
+    },
+    {
+      name: 'sign flip',
+      first: 'Thermal drift sensor reading: -12 mm offset observed.',
+      block: 'Thermal drift sensor reading: 12 mm offset observed. Additional calibration commentary recorded in archive log.',
+    },
+    {
+      name: 'SI unit case flip',
+      first: 'Auxiliary transmitter output recorded at 5 mW continuous.',
+      block: 'Auxiliary transmitter output recorded at 5 MW continuous. Additional engineering commentary recorded in archive log.',
+    },
+    {
+      name: 'currency flip',
+      first: 'Approved vendor deposit schedule requires $500 upfront.',
+      block: 'Approved vendor deposit schedule requires €500 upfront. Additional procurement commentary recorded in archive log.',
+    },
+    {
+      name: 'duplicate number drift',
+      first: 'Part 12 inspection sheet: measured 12 mm tolerance.',
+      block: 'Part 12 inspection sheet: measured 72 mm tolerance. Additional quality commentary recorded in archive log.',
+    },
+    {
+      name: 'compound identifier mutation',
+      first: 'Valve assembly SN-9941-K8 passed pressure testing.',
+      block: 'Valve assembly SN-9941-K3 passed pressure testing. Additional maintenance commentary recorded in archive log.',
+    },
+  ]
+  for (const tc of cases) {
+    const first = { text: tc.first }
+    const block = { text: tc.block, boxes: { width: 500, height: 600, words: [] } }
+    const onConflict = vi.fn()
+    const chosen = await recognizeLayout(async mode => mode === '3' ? first : block, undefined, onConflict)
+    expect(chosen, tc.name).toBe(first)
+    expect(onConflict, tc.name).toHaveBeenCalledOnce()
+  }
+})
+
+it('recovers a missing paragraph without replacing a conflicting header or its boxes', async () => {
+  function reading(rows: [string, number][]) {
+    return {
+      text: rows.map(([text]) => text).join('\n'),
+      boxes: { width: 500, height: 600, words: rows.flatMap(([text, y], line) =>
+        text.split(' ').map((word, i) => ({ text: word, x: i / 12, y, w: 0.06, h: 0.03, line }))) },
+    }
+  }
+  const first = reading([['Inspection 17', 0.1], ['Load test summary', 0.2], ['Signed by the duty manager', 0.6]])
+  const block = reading([['Inspection 77', 0.1], ['Load test summary', 0.2],
+    ['Test at maximum flow', 0.3], ['Peak reading 9.2 mm/s', 0.4], ['Signed by the duty manager', 0.6]])
+  const onConflict = vi.fn()
+  const read = () => recognizeLayout(async mode => mode === '3' ? first : block, undefined, onConflict)
+  const result = await read()
+  expect(onConflict).toHaveBeenCalledOnce()
+  expect(result.text).toEqual(block.text.replace('Inspection 77', 'Inspection 17'))
+  expect(result.boxes?.words.map(w => w.text)).toEqual(result.text.split(/\s+/))
+  expect(result.boxes?.words.find(w => w.text === '9.2')).toMatchObject({ y: 0.4, line: 3 })
+  expect(result.boxes?.words.at(-1)).toMatchObject({ y: 0.6, line: 4 })
+  expect(first.boxes.words.at(-1)?.line).toBe(2)
+
+  // The same glyph can decode differently at the same position. Retain
+  // the first identifier without dropping the separate paragraph below it.
+  first.text = first.text.replace('Load test', 'Load PT-37')
+  first.boxes.words.find(w => w.text === 'test')!.text = 'PT-37'
+  block.text = block.text.replace('Load test', 'Load PT-87')
+  block.boxes.words.find(w => w.text === 'test')!.text = 'PT-87'
+  const recovered = await read()
+  expect(recovered.text).toContain('Load PT-37 summary\nTest at maximum flow')
+  expect(recovered.boxes?.words.map(w => w.text)).toEqual(recovered.text.split(/\s+/))
+
+  // Similar wording on another row or column cannot establish a gap.
+  block.boxes.words.at(-1)!.x += 0.1
+  expect(await read()).toBe(first)
+  block.boxes.words.at(-1)!.x = first.boxes.words.at(-1)!.x
+  block.boxes.words.filter(w => w.line === 3).forEach(w => { w.y = 0.7 })
+  expect(await read()).toBe(first)
+})
+
+it('preserves unfragmented native text and omits blank separators during optional repair', async () => {
+  await withNativeOwner(new Map(), async () => {
+    vi.mocked(ovisOcrPdfPages).mockRejectedValue(ocrError('ocr_unavailable', 'no GPU'))
+    ocrSettings().ocrCpuFallback = true
+    vi.mocked(cpuOcrPages).mockResolvedValueOnce([
+      { page: 1, text: 'ALFA', verifiedOcr: true },
+      { page: 2, text: '', verifiedOcr: true },
+      { page: 3, text: '8ETA', verifiedOcr: true },
+    ])
+    const text = await ocrPdfText(
+      new Uint8Array([1, 2, 3]),
+      undefined,
+      [{ text: 'ALFA', scan: false }, { text: '', scan: false }, { text: 'BETA', scan: false }],
+      undefined,
+      { repair: true },
+    )
+    expect(splitMarkedPages(text)).toMatchObject([
+      { pageIndex: 0, text: 'ALFA' },
+      { pageIndex: 2, text: 'BETA' },
+    ])
+    expect(cpuOcrPages).toHaveBeenLastCalledWith(
+      new Uint8Array([1, 2, 3]),
+      3,
+      undefined,
+      expect.objectContaining({ force: false, skipPages: new Set([2]) }),
+    )
+  })
+})

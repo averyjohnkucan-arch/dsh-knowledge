@@ -19,6 +19,14 @@ const manifestName = 'manifest.json'
 const omitted = new Set([ownerLock, ...['-journal', '-shm', '-wal'].map(suffix => ownerLock + suffix)])
 const isMissing = error => error?.code === 'ENOENT'
 
+function isTransientBackupFile(relPath) {
+  if (omitted.has(relPath)) return true
+  const name = basename(relPath)
+  if (name.endsWith('-shm') || name.endsWith('.tmp')) return true
+  if (relPath.startsWith('storages/knowledge-resume/') && (name.startsWith('.resume-') || name.startsWith('.guard-'))) return true
+  return false
+}
+
 function inside(parent, child) {
   const rel = relative(parent, child)
   return !rel || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`))
@@ -108,14 +116,21 @@ async function inventory(source, destination, prefix = '', { skip = () => false 
 
 async function writerGuard(home) {
   const path = join(home, ownerLock)
-  await plainFile(path)
+  try {
+    await plainFile(path)
+  } catch (error) {
+    if (isMissing(error)) {
+      throw new Error('The Knowledge home has not been initialized yet (missing server-owner.sqlite). Start the standalone server once before taking a backup.', { cause: error })
+    }
+    throw error
+  }
   const lock = new DatabaseSync(path, { timeout: 0 })
   try {
     lock.exec('BEGIN IMMEDIATE')
     return () => lock.close()
   } catch (error) {
     lock.close()
-    if (error?.errcode === 5 || /database is locked/i.test(error?.message ?? '')) {
+    if (((error?.errcode ?? 0) & 0xff) === 5 || /database is locked/i.test(error?.message ?? '')) {
       throw new Error('The Knowledge home is locked. Stop the standalone server before taking a backup.', { cause: error })
     }
     throw error
@@ -210,7 +225,7 @@ export async function createBackup(configFile, destination) {
       const profile = join(target, homeDir)
       await mkdir(profile, { mode: 0o700 })
       await writeFile(join(target, configName), configContent, { flag: 'wx', mode: 0o600, flush: true })
-      const files = await inventory(sourceHome, profile, homeDir, { skip: path => omitted.has(path.slice(homeDir.length + 1)) })
+      const files = await inventory(sourceHome, profile, homeDir, { skip: path => isTransientBackupFile(path.slice(homeDir.length + 1)) })
       const counts = await inspectStore(profile)
       const contents = [{ path: configName, ...await digestFile(join(target, configName)) },
         { path: homeDir, directory: true }, ...files]

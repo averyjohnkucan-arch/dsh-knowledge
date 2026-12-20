@@ -207,7 +207,8 @@ export async function searchVectorPages(db: DatabaseSync, search: Search): Promi
         const blob = row.embedding as Uint8Array
         if (!blob || blob.byteLength !== query.byteLength || !visible(String(row.doc_id))
           || omitted?.has(String(row.chunk_id)) || (encoder !== undefined && row.embedding_model !== encoder)) return
-        const vector = new Float32Array(blob.buffer, blob.byteOffset, query.length)
+        const aligned = blob.byteOffset % 4 ? Uint8Array.from(blob) : blob
+        const vector = new Float32Array(aligned.buffer, aligned.byteOffset, query.length)
         top.offer(String(row.chunk_id), cosineFloat32(query, vector, norm))
       }
     }

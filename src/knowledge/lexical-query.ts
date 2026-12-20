@@ -18,7 +18,8 @@ const filler = new Set(('a an the to of in on at for and or is are was were be b
 /** Keep standalone literals and acronyms. In a sentence a short English
  * function word must not force a LIKE substring match on an unrelated row. */
 export function queryWords(tokens: string[]): string[] {
-  const content = tokens.filter(t => !filler.has(t.toLowerCase()) || t === t.toUpperCase())
+  const content = tokens.filter(t => (!filler.has(t.toLowerCase()) || t === t.toUpperCase())
+    && !(tokens.length > 1 && /^vs$/i.test(t)))
   return content.length ? content : tokens
 }
 

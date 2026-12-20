@@ -512,7 +512,7 @@ export class ChunkDatabase implements RetrievalLane {
           update.run(hashEmbeddingText(row.search_text), chunk_id)
         }
         this.db.exec('COMMIT')
-      } catch (error) { this.db.exec('ROLLBACK'); throw error }
+      } catch (error) { if (this.db.isTransaction) this.db.exec('ROLLBACK'); throw error }
       this.checkpoint()
     }
   }
@@ -547,7 +547,7 @@ export class ChunkDatabase implements RetrievalLane {
           retire.run(doc_id)
         }
         this.db.exec('COMMIT')
-      } catch (error) { this.db.exec('ROLLBACK'); throw error }
+      } catch (error) { if (this.db.isTransaction) this.db.exec('ROLLBACK'); throw error }
       this.checkpoint()
     }
   }
@@ -671,7 +671,7 @@ export class ChunkDatabase implements RetrievalLane {
           this.stageDocumentGenerationRows(candidate, [])
         }
         this.db.exec('COMMIT')
-      } catch (error) { this.db.exec('ROLLBACK'); throw error }
+      } catch (error) { if (this.db.isTransaction) this.db.exec('ROLLBACK'); throw error }
     } else this.runDocumentUpsert(doc)
     this.cacheDocument(doc)
   }
@@ -973,7 +973,7 @@ export class ChunkDatabase implements RetrievalLane {
         if (remove.run(id, baseId).changes) for (const journal of journals) journal.run(id)
       }
       this.db.exec('COMMIT')
-    } catch (error) { this.db.exec('ROLLBACK'); throw error }
+    } catch (error) { if (this.db.isTransaction) this.db.exec('ROLLBACK'); throw error }
     for (const id of ids) {
       this.forgetCachedDocument(id)
       this.headerCache.delete(id)
@@ -1026,7 +1026,7 @@ export class ChunkDatabase implements RetrievalLane {
       this.db.prepare('DELETE FROM document_generation_chunk WHERE doc_id IN (SELECT doc_id FROM document_generation_stage WHERE base_id=?)').run(baseId)
       for (const table of ['document_generation_stage', 'document_generation_commit']) this.db.prepare(`DELETE FROM ${table} WHERE base_id=?`).run(baseId)
       this.db.exec('COMMIT')
-    } catch (error) { this.db.exec('ROLLBACK'); throw error }
+    } catch (error) { if (this.db.isTransaction) this.db.exec('ROLLBACK'); throw error }
   }
 
   hasStoredContent(): boolean {
@@ -1064,7 +1064,7 @@ export class ChunkDatabase implements RetrievalLane {
         for (const doc of batch) this.runDocumentUpsert(doc)
         this.db.exec('COMMIT')
       } catch (error) {
-        this.db.exec('ROLLBACK')
+        if (this.db.isTransaction) this.db.exec('ROLLBACK')
         throw error
       }
       // Only cache rows whose transaction committed.
@@ -1094,7 +1094,7 @@ export class ChunkDatabase implements RetrievalLane {
       for (const id of expected) if (!exists.get(id)) throw new Error('Legacy document copy is incomplete')
       this.writeMeta('documents-migrated', '1')
       this.db.exec('COMMIT')
-    } catch (error) { this.db.exec('ROLLBACK'); throw error }
+    } catch (error) { if (this.db.isTransaction) this.db.exec('ROLLBACK'); throw error }
   }
 
   putChunks(chunks: KnowledgeChunk[]): void {
@@ -1112,7 +1112,7 @@ export class ChunkDatabase implements RetrievalLane {
       for (const chunk of chunks) writeChunk(insert, chunk)
       this.db.exec('COMMIT')
     } catch (error) {
-      this.db.exec('ROLLBACK')
+      if (this.db.isTransaction) this.db.exec('ROLLBACK')
       throw error
     }
     // Keep the vector cache in sync: the document's rows were replaced.
@@ -1147,7 +1147,7 @@ export class ChunkDatabase implements RetrievalLane {
       for (const chunk of chunks) writeChunk(upsert, chunk)
       this.db.exec('COMMIT')
     } catch (error) {
-      this.db.exec('ROLLBACK')
+      if (this.db.isTransaction) this.db.exec('ROLLBACK')
       throw error
     }
     // The legacy batch API may move a chunk ID across documents or bases.
@@ -1177,7 +1177,7 @@ export class ChunkDatabase implements RetrievalLane {
         }
       }
       this.db.exec('COMMIT')
-    } catch (error) { this.db.exec('ROLLBACK'); throw error }
+    } catch (error) { if (this.db.isTransaction) this.db.exec('ROLLBACK'); throw error }
     return errors
   }
 
@@ -1259,7 +1259,7 @@ export class ChunkDatabase implements RetrievalLane {
       // longer leave a "ready" document whose passages were never published.
       if (document !== undefined) this.runDocumentUpsert(document)
       this.db.exec('COMMIT')
-    } catch (error) { this.db.exec('ROLLBACK'); throw error }
+    } catch (error) { if (this.db.isTransaction) this.db.exec('ROLLBACK'); throw error }
     // Cache only after COMMIT. A failed transaction must keep the old row.
     if (document !== undefined) this.cacheDocument(document)
     if (replaceId !== undefined) {
@@ -1333,7 +1333,7 @@ export class ChunkDatabase implements RetrievalLane {
       this.db.prepare('DELETE FROM document_generation_commit WHERE doc_id = ?').run(docId)
       this.clearStagedRows(docId)
       this.db.exec('COMMIT')
-    } catch (error) { this.db.exec('ROLLBACK'); throw error }
+    } catch (error) { if (this.db.isTransaction) this.db.exec('ROLLBACK'); throw error }
   }
 
   discardStagedDocumentGeneration(docId: string): void {
@@ -1341,7 +1341,7 @@ export class ChunkDatabase implements RetrievalLane {
     try {
       this.clearStagedRows(docId)
       this.db.exec('COMMIT')
-    } catch (error) { this.db.exec('ROLLBACK'); throw error }
+    } catch (error) { if (this.db.isTransaction) this.db.exec('ROLLBACK'); throw error }
   }
 
   async deleteChunks(docId: string, baseId?: string): Promise<void> {
@@ -1666,6 +1666,9 @@ export class ChunkDatabase implements RetrievalLane {
         JOIN chunk ON chunk.rowid = ranks.rid ORDER BY similarity DESC, rid`,
         params: [...params, ...(known ? [] : [width]), Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : -1] },
     }, signal)
+    // The SQL lane scans every counted row in one pass. Report it once so
+    // progress telemetry never understates work after a paged scan falls back.
+    filter?.onVectorScan?.(answer.total)
     return { total: answer.total, hits: answer.rows.map(row => ({ ...rowToChunk(row), score: row.similarity })) }
   }
 
@@ -1867,7 +1870,15 @@ export class ChunkDatabase implements RetrievalLane {
 
   close(): void {
     this.ended = true
-    this.reader.close()
+    void this.reader.close()
+    this.checkpoint(true)
+    this.db.close()
+  }
+
+  async closeAsync(): Promise<void> {
+    this.ended = true
+    await this.reader.close()
+    await this.waitForCheckpoint()
     this.checkpoint(true)
     this.db.close()
   }

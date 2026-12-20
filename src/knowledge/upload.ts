@@ -1,5 +1,5 @@
 import { InvalidRequestError } from './service-errors.js'
-import { extensionOf, supportsDocument } from './parse.js'
+import { extensionOf, isValidMimeType, supportsDocument } from './parse.js'
 import type { AddFilesRequest } from './types.js'
 
 // Node silently accepts complete prefixes before interior padding. Check
@@ -46,6 +46,9 @@ export function validateUploadBatch(request: Pick<AddFilesRequest, 'files' | 'co
     }
     if (request.conflict !== 'detect' && typeof file.contentBase64 !== 'string') {
       throw new InvalidRequestError('An upload requires contentBase64 outside conflict detection')
+    }
+    if (file.mimeType !== undefined && (typeof file.mimeType !== 'string' || (file.mimeType.trim() !== '' && !isValidMimeType(file.mimeType)))) {
+      throw new InvalidRequestError('mimeType must be a valid media type')
     }
     if (file.contentBase64 !== undefined) validateUploadEncoding(file.contentBase64)
   }

@@ -80,7 +80,7 @@ import type { LocalModelSummary } from './localModels.js'
 import { disposeLocalRerankProcess, loadLocalReranker, setLocalRerankIdleTimeoutMs } from './local-rerank.js'
 import { disposeOcrWorker, type OcrModelStatus } from './ocr.js'
 import { Ocr3Installer, type OcrInstallStatus, type OcrRemovalTarget } from './ocr3-installer.js'
-import { ocrSettings } from './ocr-fallback.js'
+import { ocrSettings, probeCpuOcrTools } from './ocr-fallback.js'
 import { OcrInstallError, resolveOcr3Root, setConfiguredOcr3Root } from './ocr3-release.js'
 import { fetchUrlDocument } from './url-document.js'
 import { knowledgeRoute } from './http.js'
@@ -114,6 +114,7 @@ import {
   type SharePointSyncHost,
 } from './sharepoint.js'
 import { delegatedSourceId, OneDriveConnector } from './onedrive.js'
+import { OneDriveError } from './onedrive-graph.js'
 import { searchTextOf } from './retrieval.js'
 import { hashEmbeddingText, resolveChunkStorePath } from './chunkdb.js'
 import type { UsageTimeseriesPoint } from './chunkdb.js'
@@ -392,13 +393,27 @@ function reindexNeedsSync(doc: KnowledgeDocument | DocumentHeader): boolean {
   return !!doc.sourcePath && !doc.processingRechunk
 }
 
+const MAX_JOB_ERRORS = 200
+
+function capJobErrors(errors: readonly { file: string; error: string }[]): Array<{ file: string; error: string }> {
+  return errors.length <= MAX_JOB_ERRORS ? [...errors] : errors.slice(0, MAX_JOB_ERRORS)
+}
+
 interface BackgroundJob {
   /** Flat files can settle before their ordered error details are ready. */
   failed?: number
+  /** Total error entries encountered before capping `errors` at MAX_JOB_ERRORS. */
+  errorCount?: number
+  /** Explicit lifecycle status alongside legacy boolean flags. */
+  status?: 'queued' | 'running' | 'paused' | 'completed' | 'partial' | 'cancelled' | 'failed'
+  /** Canonical path key for deduplicating active/queued tree imports per library. */
+  sourcePathKey?: string
+  /** True when pre-hydrated from durable resume storage before startup recovery claims it. */
+  hydrated?: boolean
   /** Files and directories are discovered while processing the tree. */
   readonly recursiveTree?: boolean
   readonly baseId: string
-  readonly sourceId?: string
+  sourceId?: string
   /** Human label for the unit of work (file name or document title). */
   kind: 'directory' | 'reindex'
   /** Job initiator. Only directory imports stamp this identity on new files. */
@@ -599,6 +614,7 @@ export class KnowledgeService extends Service {
   private resolveStore: () => void = () => {}
   private readonly jobs = new Map<string, BackgroundJob>()
   private readonly treeProgress = new Map<string, DirectorySyncItem[]>()
+  private readonly treeAdmissionChains = new Map<string, Promise<unknown>>()
   /** Bases whose delete has begun. A boot-resumed import must not start (or
    *  queue) after this is set; the eventual delete would otherwise wait behind
    *  hours of work it is about to discard. */
@@ -772,18 +788,38 @@ export class KnowledgeService extends Service {
         signal.throwIfAborted()
         if (existing) return { baseId: existing.id, sourceId: existing.config!.sharepoint!.driveId }
         if (!store.raw) throw new ConflictError('OneDrive import requires a persistent original store.')
+        if (!user.permissions.includes('settings')) {
+          const ownedDelegated = store.listBases().filter(base => base.config?.ownerId === user.id && base.config.sharepoint?.delegated !== undefined)
+          if (ownedDelegated.length >= 10) {
+            throw new OneDriveError(409, 'Delegated OneDrive base limit reached; delete an unused OneDrive base first.')
+          }
+          if (this.storageLimitFor(user.id) !== undefined) {
+            const quota = await this.beginStorageQuota(user.id)
+            if (quota && quota.usedBytes >= quota.limit) {
+              throw new AuthError(413, 'storage_quota_exceeded',
+                `This account's storage limit has been reached (${quota.usedBytes} of ${quota.limit} bytes already used)`)
+            }
+          }
+        }
         const sourceId = delegatedSourceId()
         const base = await this.createBase({ name, config: { ownerId: user.id, shared: false,
           sharepoint: { target: 'Private OneDrive folder', oneDrive: true, driveId: sourceId, delegated: fingerprint } } })
         return { baseId: base.id, sourceId }
       },
-      open: (baseId, sourceId) => {
+      open: async (baseId, sourceId, user) => {
         const store = this.requireStore()
         if (store.getBase(baseId)?.config?.sharepoint?.delegated === undefined) throw new NotFoundError('OneDrive base not found')
-        const host = this.sharePointHost(baseId, sourceId)
+        const quota = !user.permissions.includes('settings') ? await this.beginStorageQuota(user.id) : undefined
+        const host = this.sharePointHost(baseId, sourceId, quota)
         return { rows: documentHeaders(store, baseId).filter(row => row.sharePointDriveId === sourceId),
           healthy: async (doc, signal) => !!doc.rawFilePath && !!doc.sourceHash && !doc.sharePointWithheld
             && this.hasCurrentIndex(doc) && await this.savedSourceDigest(doc, signal) === doc.sourceHash,
+          checkQuota: quota ? (additionalBytes: number) => {
+            if (additionalBytes > 0 && quota.usedBytes + additionalBytes > quota.limit) {
+              throw new AuthError(413, 'storage_quota_exceeded',
+                `This account's storage limit does not allow ${additionalBytes} more bytes of imported content (${quota.usedBytes} of ${quota.limit} bytes already used)`)
+            }
+          } : undefined,
           ingest: host.ingest, remove: host.remove, restrict: host.restrict! }
       },
     }, this.shutdown.signal)
@@ -1577,7 +1613,8 @@ export class KnowledgeService extends Service {
       // the same set of queues after each drain, including in-flight rollback.
       for (;;) {
         const pending = [
-          ...this.storageTasks, ...this.activePublications, ...this.baseWriteChains.values(),
+          ...this.storageTasks, ...this.activePublications, ...this.activeGroupWrites,
+          ...this.treeAdmissionChains.values(), ...this.baseWriteChains.values(),
           ...this.urlTasks.values(), ...this.sharePointSyncChains.values(), ...this.directories.pending(),
         ]
         if (!pending.length) break
@@ -1670,6 +1707,9 @@ export class KnowledgeService extends Service {
     } catch (error) {
       this.ctx.logger.warn(`knowledge: could not initialize the default import base: ${error instanceof Error ? error.message : String(error)}`)
     }
+    // Hydrate eligible persisted jobs before opening HTTP so clients polling
+    // an already-accepted jobId immediately after restart never hit a 404 window.
+    await this.hydratePersistedJobs()
     this.resolveStore()
     this.ctx.effect(() => () => {
       this.shutdown.abort()
@@ -2012,16 +2052,17 @@ export class KnowledgeService extends Service {
   private showRecoveryFailure(record: ResumeRecord, exhausted: boolean, detail?: string): void {
     const { jobId, baseId, sourceId, startedAt, importedBy } = record
     const existing = this.jobs.get(jobId)
-    if (existing?.explicitCancel || existing?.done === false) return
+    if (existing?.explicitCancel || (existing?.done === false && !existing.hydrated)) return
     this.waitingForSignIn.delete(jobId)
     const total = record.plan?.roots.length ?? 0
     const error = detail ?? (exhausted
       ? `Recovery failed. Automatic retries exhausted. Check the source, cancel saved job ${jobId} and start a new job.`
       : `Recovery failed. Check the source path and permissions before the next restart or cancel saved job ${jobId}.`)
-    this.jobs.set(jobId, {
+    this.registerJob(jobId, {
       baseId, sourceId, startedAt, importedBy, recursiveTree: record.kind === 'tree',
+      sourcePathKey: record.kind !== 'reindex' ? this.sourcePathKey(record.path) : undefined,
       kind: record.kind === 'reindex' ? 'reindex' : 'directory',
-      done: true, cancelled: false, suspended: false, partial: true, retainResumeRecord: true,
+      status: 'partial', done: true, cancelled: false, suspended: false, partial: true, retainResumeRecord: true,
       current: '', total, unprocessed: total, imported: 0, skipped: 0,
       ...(record.kind === 'reindex' ? { errors: [], warnings: [error] } : { errors: [{ file: '.', error }] }),
     })
@@ -2078,10 +2119,18 @@ export class KnowledgeService extends Service {
     try {
       lock = await this.resumeStore.acquireLock()
     } catch (error) {
+      if (!account) {
+        for (const [id, job] of [...this.jobs]) {
+          if (job.hydrated) this.jobs.delete(id)
+        }
+      }
       this.ctx.logger.warn(`knowledge: could not acquire the import resume lock: ${error instanceof Error ? error.message : String(error)}`)
       return
     }
     if (lock === undefined) {
+      for (const [id, job] of [...this.jobs]) {
+        if (job.hydrated) this.jobs.delete(id)
+      }
       this.ctx.logger.info('knowledge: another process is resuming interrupted imports; this boot will not retry them')
       return
     }
@@ -2104,6 +2153,7 @@ export class KnowledgeService extends Service {
           this.recoveringJobs.add(record.jobId)
           if (!await this.eligibleResume(record, account ? 'sign-in' : 'startup')) {
             this.waitingForSignIn.delete(record.jobId)
+            if (this.jobs.get(record.jobId)?.hydrated) this.jobs.delete(record.jobId)
             continue
           }
           await this.processingGate.wait(record.baseId)
@@ -2173,6 +2223,11 @@ export class KnowledgeService extends Service {
         }
       }
     } finally {
+      if (!account) {
+        for (const [id, job] of [...this.jobs]) {
+          if (job.hydrated) this.jobs.delete(id)
+        }
+      }
       await lock.release()
     }
   }
@@ -2249,10 +2304,67 @@ export class KnowledgeService extends Service {
     await this.updateResume(jobId, () => this.resumeStore.suspend(jobId, attempts, startedAt))
   }
 
+  /** Detect interruptions caused by graceful service shutdown (including
+   *  DirectoryCoordinator lock rejection and AbortError), never unrelated I/O errors. */
+  private isShutdownInterruption(error: unknown): boolean {
+    if (!this.shutdown.signal.aborted) return false
+    if (error === this.shutdown.signal.reason) return true
+    return error instanceof Error && (error.name === 'AbortError' || error.message === 'knowledge service is stopping')
+  }
+
+  /** Pre-hydrate eligible persisted resume records into `this.jobs` before
+   *  HTTP begins serving so polls for accepted job IDs never see a 404 window. */
+  private async hydratePersistedJobs(): Promise<void> {
+    if (this.store?.raw === undefined || this.shutdown.signal.aborted) return
+    let records: ResumeRecord[]
+    try {
+      records = await this.resumeStore.list()
+    } catch {
+      return
+    }
+    const store = this.store
+    for (const record of records) {
+      if (!this.resumeStore.matchesIdentity(record)) continue
+      if (store.getBase(record.baseId) === undefined) continue
+      if (this.jobs.has(record.jobId) || this.waitingForSignIn.has(record.jobId)) continue
+      const config = this.getConfigFor(record.baseId)
+      if (record.plan?.mode === 'backfill' && (!hasEncoder(config) || this.isDelegatedOneDriveBase(record.baseId))) continue
+      if (!config.resumeInterruptedOnStartup) continue
+      if (record.retired) {
+        this.showRecoveryFailure(record, false, 'Processing stopped. Cancel this saved job to remove its leftover checkpoint.')
+        continue
+      }
+      if (record.attempts >= MAX_RESUME_ATTEMPTS) {
+        this.showRecoveryFailure(record, true)
+        continue
+      }
+      const total = record.plan?.roots.length ?? 0
+      this.registerJob(record.jobId, {
+        baseId: record.baseId,
+        sourceId: record.sourceId,
+        importedBy: record.importedBy,
+        recursiveTree: record.kind === 'tree',
+        sourcePathKey: record.kind !== 'reindex' ? this.sourcePathKey(record.path) : undefined,
+        kind: record.kind === 'reindex' ? 'reindex' : 'directory',
+        status: 'queued',
+        hydrated: true,
+        startedAt: record.startedAt,
+        done: false,
+        cancelled: false,
+        current: '',
+        total,
+        imported: 0,
+        skipped: 0,
+        errors: [],
+        retainResumeRecord: true,
+      })
+    }
+  }
+
   // A stop can interrupt enumeration before a worker exists. An unrelated
   // source error racing shutdown must still consume the claimed attempt.
   private async suspendInterruptedRecovery(claim: ResumeRecord, error: unknown): Promise<boolean> {
-    if (this.shutdown.signal.aborted && error === this.shutdown.signal.reason) {
+    if (this.isShutdownInterruption(error)) {
       await this.suspendShutdownRecovery(claim)
       return true
     }
@@ -2266,7 +2378,8 @@ export class KnowledgeService extends Service {
     if (this.jobs.get(record.jobId)?.explicitCancel) return
     const store = this.requireStore()
     if (record.kind === 'reindex' && record.plan) {
-      if (this.jobs.get(record.jobId)?.done === false) return
+      const existing = this.jobs.get(record.jobId)
+      if (existing && existing.done === false && !existing.hydrated) return
       const next = await this.claimResume(record)
       if (next && !this.jobs.get(record.jobId)?.explicitCancel) {
         await this.launchReindex(record.baseId, record.plan, next, recovered)
@@ -2274,12 +2387,15 @@ export class KnowledgeService extends Service {
       }
       return
     }
-    if (this.jobs.get(record.jobId)?.done === false) return
+    const existing = this.jobs.get(record.jobId)
+    if (existing && existing.done === false && !existing.hydrated) return
     const active = [...this.flatCompletions].filter(([id]) => this.jobs.get(id)?.baseId === record.baseId)
     await Promise.allSettled(active.map(([, done]) => done))
     if (this.shutdown.signal.aborted) return
+    const dropHydrated = () => { if (this.jobs.get(record.jobId)?.hydrated) this.jobs.delete(record.jobId) }
     if (!isAbsolute(record.path)) {
       this.ctx.logger.warn(`knowledge: dropping an invalid import resume record ${record.jobId}: path is not absolute: ${record.path}`)
+      dropHydrated()
       await this.forgetResumeJob(record.jobId)
       return
     }
@@ -2294,6 +2410,7 @@ export class KnowledgeService extends Service {
     }
     if (record.kind === 'tree' && !matchesTree()) {
       this.ctx.logger.warn(`knowledge: dropping stale tree resume record ${record.jobId}`)
+      dropHydrated()
       await this.forgetResumeJob(record.jobId)
       return
     }
@@ -2309,6 +2426,7 @@ export class KnowledgeService extends Service {
     }
     if (!recordStat.isDirectory()) {
       this.ctx.logger.warn(`knowledge: dropping an invalid import resume record ${record.jobId}: not a directory: ${record.path}`)
+      dropHydrated()
       await this.forgetResumeJob(record.jobId)
       return
     }
@@ -2322,6 +2440,7 @@ export class KnowledgeService extends Service {
     }
     if (!this.sameSourcePath(record.path, canonical)) {
       this.ctx.logger.warn(`knowledge: interrupted job ${record.jobId} no longer matches the approved source`)
+      dropHydrated()
       await this.forgetResumeJob(record.jobId)
       return
     }
@@ -2391,24 +2510,37 @@ export class KnowledgeService extends Service {
       }
       return
     }
-    const treeJob: BackgroundJob = { recursiveTree: true, baseId: record.baseId, sourceId: record.sourceId, importedBy: record.importedBy, kind: 'directory', startedAt: record.startedAt, attemptStartedAt: Date.now(),
-      done: false, cancelled: false, current: '', total: 0, errors: [], skipped: 0, imported: 0 }
-    this.jobs.set(record.jobId, treeJob)
+    const treeJob: BackgroundJob = {
+      recursiveTree: true, baseId: record.baseId, sourceId: record.sourceId,
+      sourcePathKey: this.sourcePathKey(canonical), importedBy: record.importedBy,
+      kind: 'directory', status: 'running', hydrated: false,
+      startedAt: record.startedAt, attemptStartedAt: Date.now(),
+      done: false, cancelled: false, current: '', total: 0, errors: [], skipped: 0, imported: 0,
+    }
+    this.registerJob(record.jobId, treeJob)
+    let finalizedCounts = false
     try {
       const result = await this.processingGate.withJob(treeJob, () => this.withDirectorySyncLock(record.baseId, async () => {
         if (treeJob.explicitCancel) return
         if (!matchesTree()) {
           treeJob.cancelled = true
+          treeJob.status = 'cancelled'
           treeJob.warnings = ['The original directory was removed or changed before recovery.']
           await this.forgetResumeJob(record.jobId)
           return
         }
         return this.importDirectoryTreeUnlocked(record.baseId, canonical, record.parentDirectoryId,
-          { jobId: record.jobId, attempts: next.attempts, startedAt: record.startedAt }, record.importedBy)
+          { jobId: record.jobId, attempts: next.attempts, startedAt: record.startedAt }, record.importedBy,
+          (jobId, sourceId, items) => {
+            Object.assign(treeJob, { sourceId, status: 'running', hydrated: false })
+            this.treeProgress.set(jobId, items)
+          })
       }))
       if (!result) return
       Object.assign(treeJob, treeJobCounts(result.sync))
-      treeJob.errors = [...result.errors]
+      treeJob.errors = capJobErrors(result.errors)
+      treeJob.errorCount = result.errors.length
+      finalizedCounts = true
       if (result.sync.failed && !treeJob.explicitCancel) {
         treeJob.partial = true
         treeJob.retainResumeRecord = true
@@ -2417,7 +2549,8 @@ export class KnowledgeService extends Service {
       if (treeJob.explicitCancel || this.waitingForSignIn.has(record.jobId) || await this.suspendInterruptedRecovery(next, error)) return
       treeJob.retainResumeRecord = true
       treeJob.partial = true
-      treeJob.errors.push({ file: '.', error: 'Directory recovery stopped before completion.' })
+      treeJob.errors = capJobErrors([...treeJob.errors, { file: '.', error: 'Directory recovery stopped before completion.' }])
+      treeJob.errorCount = (treeJob.errorCount ?? 0) + 1
       if (this.store?.getBase(record.baseId) === undefined) {
         await this.forgetResumeJob(record.jobId)
         return
@@ -2425,7 +2558,11 @@ export class KnowledgeService extends Service {
       await this.markResumeFailure(record.jobId, error)
       this.ctx.logger.warn(`knowledge: could not resume the interrupted tree import of ${canonical}: ${error instanceof Error ? error.message : String(error)} (record retained)`)
     } finally {
+      if (!finalizedCounts) this.snapshotTreeProgress(record.jobId, treeJob)
+      this.treeProgress.delete(record.jobId)
       treeJob.done = true
+      treeJob.current = ''
+      treeJob.status = this.deriveJobStatus(treeJob)
       this.notifyJobCompletion(this.waitingForSignIn.get(record.jobId)?.status ?? treeJob)
     }
   }
@@ -3096,7 +3233,7 @@ export class KnowledgeService extends Service {
   // ── bases ─────────────────────────────────────────────────────────────────
 
   createBase(request: CreateBaseRequest): Promise<KnowledgeBase> {
-    return this.libraries.createBase(request)
+    return this.trackStorage(() => this.libraries.createBase(request))
   }
 
   getDefaultBaseId(): string | undefined {
@@ -3324,20 +3461,23 @@ export class KnowledgeService extends Service {
   }
 
   async deleteBase(id: string): Promise<void> {
-    // Publish the tombstone before cancelling or waiting for the base lock. A
-    // boot-resumed flat import wakes inside that lock, so without this check it
-    // could start a multi-hour scan for a base the delete has already claimed.
-    this.deletingBases.add(id)
-    try {
-      this.cancelWorkForBase(id)
-      await this.oneDrive?.disconnectBase(id)
-      // Serialize with document deletes and `conflict: 'replace'` on the same
-      // base before capturing / crediting markers. Directory sync keeps its own
-      // outer lock; the base write lock is the quota-credit boundary.
-      return await this.withDirectorySyncLock(id, () => this.withBaseWriteLock(id, () => this.deleteBaseUnlocked(id)))
-    } finally {
-      this.deletingBases.delete(id)
-    }
+    return this.trackStorage(async () => {
+      // Publish the tombstone before cancelling or waiting for the base lock. A
+      // boot-resumed flat import wakes inside that lock, so without this check it
+      // could start a multi-hour scan for a base the delete has already claimed.
+      this.deletingBases.add(id)
+      try {
+        this.cancelWorkForBase(id)
+        await this.oneDrive?.disconnectBase(id)
+        // Serialize with async tree admission, directory syncs, document deletes,
+        // and `conflict: 'replace'` on the same base. Lock order is strictly:
+        // treeAdmissionLock -> directorySyncLock -> baseWriteLock.
+        return await this.withTreeAdmissionLock(id, () =>
+          this.withDirectorySyncLock(id, () => this.withBaseWriteLock(id, () => this.deleteBaseUnlocked(id))))
+      } finally {
+        this.deletingBases.delete(id)
+      }
+    }, true)
   }
 
   /**
@@ -3410,9 +3550,32 @@ export class KnowledgeService extends Service {
       this.citationViewer.evict(doc.id)
       this.directorySyncScheduler.remove(doc.id)
       this.deferredDocuments.delete(doc.id)
+      this.deferredRepairs.delete(doc.id)
     }
     for (const [jobId, job] of this.waitingForSignIn) {
       if (job.status.baseId === id) this.waitingForSignIn.delete(jobId)
+    }
+    for (const [jobId, job] of [...this.jobs]) {
+      if (job.baseId === id) {
+        this.treeProgress.delete(jobId)
+        job.cancelled = true
+        job.done = true
+        job.status = 'cancelled'
+        job.hydrated = false
+        job.retainResumeRecord = false
+        job.cancelCleanupPending = false
+      }
+    }
+    if (store.raw) {
+      try {
+        for (const record of await this.resumeStore.list()) {
+          if (record.baseId === id && this.resumeStore.matchesIdentity(record)) {
+            await this.forgetResumeJob(record.jobId)
+          }
+        }
+      } catch (error) {
+        this.ctx.logger.warn(`knowledge: could not remove saved import records for deleted base ${id}: ${error instanceof Error ? error.message : String(error)}`)
+      }
     }
     // Every marked row the base held is gone now; return exactly the bytes it
     // paid for to the account ledgers so a later import is not rejected by a
@@ -3437,15 +3600,17 @@ export class KnowledgeService extends Service {
   }
 
   async renameBase(id: string, request: UpdateBaseRequest): Promise<KnowledgeBase> {
-    // Lock order is transition, group, base. Pause owns a transition while
-    // draining publications, including restores that need the group queue.
-    const keys = Object.keys(request.config ?? {})
-    const encoder = keys.some(key => /^(?:embedding|localEmbedding|ovPython|ovModelDir)/.test(key))
-    const exclusive = encoder || keys.some(key => ['smb', 'shared', 'sharepoint'].includes(key))
-    const save = () => this.renameBaseChecked(id, request)
-    const write = () => exclusive ? this.withBaseWriteLock(id, save) : save()
-    const edit = () => request.group === undefined ? write() : this.withGroupWrite(write)
-    return encoder ? this.processingGate.change(edit) : edit()
+    return this.trackStorage(() => {
+      // Lock order is transition, group, base. Pause owns a transition while
+      // draining publications, including restores that need the group queue.
+      const keys = Object.keys(request.config ?? {})
+      const encoder = keys.some(key => /^(?:embedding|localEmbedding|ovPython|ovModelDir)/.test(key))
+      const exclusive = encoder || keys.some(key => ['smb', 'shared', 'sharepoint'].includes(key))
+      const save = () => this.renameBaseChecked(id, request)
+      const write = () => exclusive ? this.withBaseWriteLock(id, save) : save()
+      const edit = () => request.group === undefined ? write() : this.withGroupWrite(write)
+      return encoder ? this.processingGate.change(edit) : edit()
+    })
   }
 
   private async renameBaseChecked(id: string, request: UpdateBaseRequest): Promise<KnowledgeBase> {
@@ -3768,8 +3933,8 @@ export class KnowledgeService extends Service {
 
   /** Keep SQLite open for the whole request, including any rollback
    * outside the publication lock. Pausing only drains active writes. */
-  private async trackStorage<T>(work: () => Promise<T>): Promise<T> {
-    this.shutdown.signal.throwIfAborted()
+  private async trackStorage<T>(work: () => Promise<T>, allowNestedShutdown = false): Promise<T> {
+    if (!allowNestedShutdown || this.storageTasks.size === 0) this.shutdown.signal.throwIfAborted()
     this.citationViewer.foreground()
     const task = work()
     this.storageTasks.add(task)
@@ -3836,7 +4001,7 @@ export class KnowledgeService extends Service {
     if (!updated) throw new NotFoundError(`Graph base no longer exists`)
   }
 
-  private sharePointHost(baseId: string, driveId: string): SharePointSyncHost {
+  private sharePointHost(baseId: string, driveId: string, quota?: ImportQuota): SharePointSyncHost {
     const store = this.requireStore()
     const byItem = new Map<string, string>()
     const byPath = new Map<string, string>()
@@ -3869,7 +4034,7 @@ export class KnowledgeService extends Service {
         // Make a new row discoverable even if a follow-up write fails after
         // publication. Lookup still checks the live row and drive identity.
         byItem.set(input.itemId, documentId)
-        const result = await this.ingestSharePointItem(input, existing, documentId)
+        const result = await this.ingestSharePointItem(input, existing, documentId, quota)
         byPath.set(input.relPath, result.documentId)
         return result
       },
@@ -3888,7 +4053,7 @@ export class KnowledgeService extends Service {
    * pipeline. The drive and item IDs identify a document. A complete index
    * with matching bytes, filename and MIME type can reuse its chunks.
    */
-  private async ingestSharePointItem(input: SharePointIngestInput, existing?: KnowledgeDocument, documentId = existing?.id ?? crypto.randomUUID()): ReturnType<SharePointSyncHost['ingest']> {
+  private async ingestSharePointItem(input: SharePointIngestInput, existing?: KnowledgeDocument, documentId = existing?.id ?? crypto.randomUUID(), quota?: ImportQuota): ReturnType<SharePointSyncHost['ingest']> {
     const store = this.requireStore()
     if (store.getBase(input.baseId) === undefined) {
       throw new Error('knowledge base no longer exists (deleted while syncing)')
@@ -3927,8 +4092,27 @@ export class KnowledgeService extends Service {
           if (repair || current.fileSize !== fileSize || current.sharePointWithheld || !sameAcl(current.acl, grant) || current.sharePointPath !== input.relPath
             || current.sharePointETag !== input.eTag || current.sharePointReconciliation !== input.reconciliation) {
             refreshReason = repair ? 'Restored the local original without reindexing' : 'Refreshed metadata and permissions without reindexing'
-            await this.writeExemptRevision(current, { ...current, sharePointContentUpdatedAt: previousContentTime, fileSize, ...(repair ? { rawFilePath: candidatePath } : {}), sharePointWithheld: undefined, acl: grant, sharePointPath: input.relPath, ...stamp,
-              updatedAt: nextPublicationTime(current.updatedAt) }, next => store.putDocument(next))
+            const refreshed: KnowledgeDocument = {
+              ...current, sharePointContentUpdatedAt: previousContentTime, fileSize, ...(repair ? { rawFilePath: candidatePath } : {}),
+              sharePointWithheld: undefined, acl: grant, sharePointPath: input.relPath, ...stamp,
+              updatedAt: nextPublicationTime(current.updatedAt),
+              ...(quota ? { quotaUserId: quota.userId } : {}),
+            }
+            if (quota) {
+              const actual = storedDocumentBytes(await this.rawBytesOf(refreshed.rawFilePath), refreshed.charCount, refreshed.chunkCount)
+              const delta = actual - this.chargedBytesFor(quota, current)
+              if (delta > 0) await this.chargeStorageQuota(quota, delta, true)
+              try {
+                await store.putDocument({ ...refreshed, quotaChargedBytes: actual })
+              } catch (error) {
+                if (delta > 0) await this.creditStorageQuota(quota, delta)
+                throw error
+              }
+              this.quotaLedgerOf(quota).baseline.delete(refreshed.id)
+              if (delta < 0) await this.creditStorageQuota(quota, -delta)
+            } else {
+              await this.writeExemptRevision(current, refreshed, next => store.putDocument(next))
+            }
           }
           return undefined
         }
@@ -3972,13 +4156,31 @@ export class KnowledgeService extends Service {
         // Each Graph item has its own stable identity and ACL, even for identical content.
         const { incomplete: _incomplete, embeddingError: _error, errorCode: _code, ...rest } = marker
         const updatedAt = nextPublicationTime(marker.updatedAt)
-        await this.writeExemptRevision(marker, {
+        const nextDoc: KnowledgeDocument = {
           ...rest, sharePointWithheld: undefined, title, fileName: input.name, mimeType, sourceHash, fileSize, rawFilePath: candidatePath, externalOriginal: external || undefined,
           rawText: extracted.text, contentHash, processing: extracted.processing,
           charCount: extracted.text.length, tokenCount: estimateTokens(extracted.text),
           ...completedChunkState(chunks.length), sharePointPath: input.relPath, acl: grant, ...stamp,
           updatedAt, sharePointContentUpdatedAt: existing?.sourceHash === sourceHash ? previousContentTime : updatedAt,
-        }, next => this.publishGeneration(store, next, chunks, { expectedUpdatedAt: marker.updatedAt }, extracted?.words))
+          ...(quota ? { quotaUserId: quota.userId } : {}),
+        }
+        if (quota) {
+          const actual = storedDocumentBytes(await this.rawBytesOf(candidatePath), nextDoc.charCount, nextDoc.chunkCount)
+          const delta = actual - this.chargedBytesFor(quota, marker)
+          const validateQuota = delta > 0 ? await this.chargeStorageQuota(quota, delta, true) : undefined
+          try {
+            await this.publishGeneration(store, { ...nextDoc, quotaChargedBytes: actual }, chunks,
+              { expectedUpdatedAt: marker.updatedAt, validate: validateQuota }, extracted?.words)
+          } catch (error) {
+            if (delta > 0) await this.creditStorageQuota(quota, delta)
+            throw error
+          }
+          this.quotaLedgerOf(quota).baseline.delete(nextDoc.id)
+          if (delta < 0) await this.creditStorageQuota(quota, -delta)
+        } else {
+          await this.writeExemptRevision(marker, nextDoc,
+            next => this.publishGeneration(store, next, chunks, { expectedUpdatedAt: marker.updatedAt }, extracted?.words))
+        }
         if (marker.rawFilePath) await store.raw?.delete(marker.rawFilePath).catch(() => {})
         await this.touchBase(input.baseId)
       })
@@ -4062,12 +4264,16 @@ export class KnowledgeService extends Service {
 
   // Group labels and library membership share one serialization order.
   private groupWrites: Promise<void> = Promise.resolve()
+  private readonly activeGroupWrites = new Set<Promise<unknown>>()
   private withGroupWrite<T>(run: () => Promise<T>): Promise<T> {
     const work = this.groupWrites.then(async () => {
       await this.requireStore().reconcileGroupChange()
       return run()
     })
-    this.groupWrites = work.then(() => {}, () => {})
+    this.activeGroupWrites.add(work)
+    const settled = work.then(() => {}, () => {})
+    void settled.finally(() => { this.activeGroupWrites.delete(work) })
+    this.groupWrites = settled
     return work
   }
 
@@ -4096,7 +4302,7 @@ export class KnowledgeService extends Service {
   }
 
   async createGroup(name: string): Promise<string[]> {
-    return this.withGroupWrite(() => this.createGroupLocked(name))
+    return this.trackStorage(() => this.withGroupWrite(() => this.createGroupLocked(name)))
   }
 
   private async createGroupLocked(name: string): Promise<string[]> {
@@ -4111,7 +4317,7 @@ export class KnowledgeService extends Service {
   }
 
   async renameGroup(from: string, to: string): Promise<string[]> {
-    return this.withGroupWrite(() => this.renameGroupLocked(from, to))
+    return this.trackStorage(() => this.withGroupWrite(() => this.renameGroupLocked(from, to)))
   }
 
   private async renameGroupLocked(from: string, to: string): Promise<string[]> {
@@ -4127,7 +4333,7 @@ export class KnowledgeService extends Service {
 
   async deleteGroup(name: string): Promise<void> {
     if (!name.trim()) throw new InvalidRequestError('group name is required')
-    return this.withGroupWrite(() => this.requireStore().reconcileGroupChange({ from: name }))
+    return this.trackStorage(() => this.withGroupWrite(() => this.requireStore().reconcileGroupChange({ from: name })))
   }
 
   // ── documents ─────────────────────────────────────────────────────────────
@@ -4767,10 +4973,10 @@ export class KnowledgeService extends Service {
     await this.processingGate.wait(request.baseId)
     // Bind the durable intent and the live job to the same local source.
     await this.withBaseWriteLock(request.baseId, async () => {
+      if (this.deletingBases.has(request.baseId)) throw new Error(`knowledge base is being deleted: ${request.baseId}`)
       this.requireLocalUpload(request.baseId)
       if (!store.getBase(request.baseId)) throw new NotFoundError('knowledge base no longer exists')
       await sourceDirectoryIdentity(path, directoryIdentity)
-      this.pruneJobs()
       await this.rememberResumeJob({
         jobId,
         kind: 'flat',
@@ -4783,16 +4989,19 @@ export class KnowledgeService extends Service {
         ...(resume !== undefined ? { startedAt: resume.startedAt } : {}),
       })
       if (this.jobs.get(jobId)?.explicitCancel) throw new DOMException('Processing cancelled.', 'AbortError')
-      this.jobs.set(jobId, {
+      this.registerJob(jobId, {
         baseId: request.baseId,
         kind: 'directory',
+        status: 'running',
+        sourcePathKey: this.sourcePathKey(path),
         cancelled: false,
         imported: 0,
         skipped: 0,
         total: files.length,
         current: '',
         ...(limits.length ? { partial: true } : {}),
-        errors: limits.map(error => ({ file: '.', error })),
+        errors: capJobErrors(limits.map(error => ({ file: '.', error }))),
+        ...(limits.length ? { errorCount: limits.length } : {}),
         done: false,
         startedAt: resume?.startedAt ?? Date.now(), attemptStartedAt: Date.now(),
         ...(request.importedBy !== undefined ? { importedBy: request.importedBy } : {}),
@@ -4887,7 +5096,7 @@ export class KnowledgeService extends Service {
       const doneCount = Math.min(entry.total, entry.imported + entry.skipped + failed)
       const elapsed = Math.max(1, (Date.now() - (entry.attemptStartedAt ?? entry.startedAt) - (entry.pausedMs ?? 0)) / 1000)
       return {
-        jobId: id, imported: entry.imported, skipped: entry.skipped, failed, doneCount,
+        jobId: id, status: this.deriveJobStatus(entry), imported: entry.imported, skipped: entry.skipped, failed, doneCount,
         total: entry.total, current: entry.current, done: entry.done, cancelled: entry.cancelled,
         ...(entry.cancelCleanupPending && { cancelCleanupPending: true }),
         partial: entry.partial ?? false, suspended: entry.suspended ?? false, unprocessed: entry.unprocessed ?? 0,
@@ -4964,12 +5173,75 @@ export class KnowledgeService extends Service {
     }
   }
 
+  private deriveJobStatus(job: BackgroundJob): NonNullable<BackgroundJob['status']> {
+    if (job.done) {
+      if (job.cancelled) return 'cancelled'
+      if (job.suspended) return 'paused'
+      if (job.partial) return 'partial'
+      if (failedItems(job) > 0 && job.imported === 0 && job.skipped === 0) return 'failed'
+      return 'completed'
+    }
+    if (job.suspended || this.processingGate.paused) return 'paused'
+    return job.status ?? 'running'
+  }
+
+  /** Project live tree-sync progress onto a read-only snapshot so
+   *  `/import-directory/:jobId`, `/imports`, and `/bases/:id/pipeline` agree. */
+  private projectJob(jobId: string, job: BackgroundJob): BackgroundJob {
+    const status = this.deriveJobStatus(job)
+    const items = this.treeProgress.get(jobId)
+    if (!items || job.done) {
+      return job.status === status ? job : { ...job, status }
+    }
+    const counts = directoryCounts(items)
+    const itemErrors = counts.failed > 0
+      ? capJobErrors(items.filter(item => item.action === 'failed' && item.error !== undefined)
+        .map(item => ({ file: item.relativePath, error: item.error!.message })))
+      : job.errors
+    return {
+      ...job,
+      status,
+      total: items.length,
+      current: items.at(-1)?.relativePath ?? '',
+      imported: counts.created + counts.updated,
+      skipped: counts.unchanged + counts.deleted,
+      failed: counts.failed,
+      errors: itemErrors,
+      ...(counts.failed > 0 ? { errorCount: counts.failed } : {}),
+    }
+  }
+
+  /** Persist live tree counts/errors onto `job` before deleting `treeProgress`
+   *  so cancel, error, defer, and shutdown exits never reset counters to 0/0. */
+  private snapshotTreeProgress(jobId: string, job: BackgroundJob): void {
+    const items = this.treeProgress.get(jobId)
+    if (!items || items.length === 0) return
+    const counts = directoryCounts(items)
+    job.total = Math.max(job.total, items.length)
+    job.imported = Math.max(job.imported, counts.created + counts.updated)
+    job.skipped = Math.max(job.skipped, counts.unchanged + counts.deleted)
+    job.failed = Math.max(job.failed ?? 0, counts.failed)
+    const itemErrors = items
+      .filter(item => item.action === 'failed' && item.error !== undefined)
+      .map(item => ({ file: item.relativePath, error: item.error!.message }))
+    if (itemErrors.length > 0) {
+      const seen = new Set(job.errors.map(e => `${e.file}\0${e.error}`))
+      const merged = [...job.errors]
+      for (const err of itemErrors) {
+        const key = `${err.file}\0${err.error}`
+        if (!seen.has(key)) { seen.add(key); merged.push(err) }
+      }
+      job.errors = capJobErrors(merged)
+      job.errorCount = Math.max(job.errorCount ?? 0, merged.length)
+    }
+  }
+
   // Waiting is visible under the original ID. Never insert a synthetic
   // worker into the live job map, which controls admission and cancellation.
   private jobSnapshots(): ReadonlyMap<string, BackgroundJob> {
-    if (!this.waitingForSignIn.size) return this.jobs
-    const snapshot = new Map(this.jobs)
-    for (const [id, wait] of this.waitingForSignIn) snapshot.set(id, wait.status)
+    const snapshot = new Map<string, BackgroundJob>()
+    for (const [id, job] of this.jobs) snapshot.set(id, this.projectJob(id, job))
+    for (const [id, wait] of this.waitingForSignIn) snapshot.set(id, this.projectJob(id, wait.status))
     return snapshot
   }
 
@@ -4988,13 +5260,14 @@ export class KnowledgeService extends Service {
   }
 
   /** Active, suspended and recently finished background imports/reindexes. */
-  importJobs(user?: SessionUser): Array<{ jobId: string; baseId: string; sourceId?: string; kind: string; imported: number; skipped: number; total: number; current: string; errors: number; partial: boolean; cancelCleanupPending?: boolean; suspended: boolean; unprocessed: number; done: boolean; cancelled: boolean; startedAt: number; queuePosition: number | null }> {
+  importJobs(user?: SessionUser): Array<{ jobId: string; baseId: string; sourceId?: string; kind: string; status: NonNullable<BackgroundJob['status']>; imported: number; skipped: number; total: number; current: string; errors: number; partial: boolean; cancelCleanupPending?: boolean; suspended: boolean; unprocessed: number; done: boolean; cancelled: boolean; startedAt: number; queuePosition: number | null }> {
     const { entries, positions } = this.rankedJobs(user)
     return entries.map(([jobId, job]) => ({
       jobId,
       baseId: job.baseId,
       ...(job.sourceId ? { sourceId: job.sourceId } : {}),
       kind: job.kind,
+      status: this.deriveJobStatus(job),
       imported: job.imported,
       skipped: job.skipped,
       total: job.total,
@@ -5014,11 +5287,7 @@ export class KnowledgeService extends Service {
   directoryImportStatus(jobId: string): BackgroundJob | undefined {
     const job = this.waitingForSignIn.get(jobId)?.status ?? this.jobs.get(jobId)
     if (job?.kind !== 'directory') return
-    const items = this.treeProgress.get(jobId)
-    if (!items || job.done) return job
-    const counts = directoryCounts(items)
-    return { ...job, total: items.length, current: items.at(-1)?.relativePath ?? '',
-      imported: counts.created + counts.updated, skipped: counts.unchanged + counts.deleted, failed: counts.failed }
+    return this.projectJob(jobId, job)
   }
 
   /** A saved job may still be waiting behind startup recovery, a processing
@@ -5050,6 +5319,11 @@ export class KnowledgeService extends Service {
     this.waitingForSignIn.delete(jobId)
     job.cancelled = true
     job.suspended = false
+    job.status = 'cancelled'
+    if (job.hydrated) {
+      job.hydrated = false
+      job.done = true
+    }
     if (job.authModeChanged) {
       delete job.authModeChanged
       delete job.warnings
@@ -5284,6 +5558,7 @@ export class KnowledgeService extends Service {
       }
       job.done = true
       job.current = ''
+      job.status = this.deriveJobStatus(job)
       this.notifyJobCompletion(job)
     }
   }
@@ -5298,11 +5573,26 @@ export class KnowledgeService extends Service {
     }
   }
 
+  private registerJob(jobId: string, job: BackgroundJob): void {
+    this.pruneJobs()
+    this.jobs.set(jobId, job)
+  }
+
   private pruneJobs(): void {
     if (this.jobs.size < 50) return
     for (const [id, job] of this.jobs) {
+      if (this.jobs.size < 50) break
       if (job.done && !this.recoveringJobs.has(id) && !job.retainResumeRecord && !job.cancelCleanupPending && !this.waitingForSignIn.has(id)) this.jobs.delete(id)
     }
+  }
+
+  private withTreeAdmissionLock<T>(baseId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.treeAdmissionChains.get(baseId) ?? Promise.resolve()
+    const run = prev.then(fn, fn)
+    this.treeAdmissionChains.set(baseId, run)
+    const cleanup = () => { if (this.treeAdmissionChains.get(baseId) === run) this.treeAdmissionChains.delete(baseId) }
+    void run.then(cleanup, cleanup)
+    return run
   }
 
   /** Create a directory container item (no chunks) under an optional parent.
@@ -5318,6 +5608,17 @@ export class KnowledgeService extends Service {
     quota?: ImportQuota,
     sourcePath?: string,
   ): Promise<KnowledgeDocument> {
+    return (await this.createOrReuseDirectory(baseId, title, parentDirectoryId, importedBy, quota, sourcePath)).root
+  }
+
+  private async createOrReuseDirectory(
+    baseId: string,
+    title: string,
+    parentDirectoryId?: string,
+    importedBy?: string,
+    quota?: ImportQuota,
+    sourcePath?: string,
+  ): Promise<{ root: KnowledgeDocument; created: boolean }> {
     const store = this.requireStore()
     const document: KnowledgeDocument = {
       id: crypto.randomUUID(),
@@ -5335,9 +5636,36 @@ export class KnowledgeService extends Service {
       createdAt: Date.now(),
       updatedAt: Date.now(),
     }
+    let result: KnowledgeDocument = document
+    let created = true
     const create = async () => {
       if (!store.getBase(baseId)) throw new NotFoundError('knowledge base not found')
+      if (this.deletingBases.has(baseId)) throw new Error(`knowledge base is being deleted: ${baseId}`)
       this.requireLocalUpload(baseId, parentDirectoryId)
+      if (sourcePath !== undefined) {
+        const matches = documentHeaders(store, baseId).filter(doc =>
+          doc.sourceType === 'directory' && doc.sourcePath !== undefined && this.sameSourcePath(doc.sourcePath, sourcePath))
+        if (matches.length > 1) {
+          throw new DirectorySourceError(
+            'ambiguous_source',
+            'more than one directory tree is already bound to this source path; inspect and delete the redundant tree manually',
+            { sourcePath, candidateIds: matches.map(candidate => candidate.id) },
+          )
+        }
+        const existing = matches[0] && store.getDocument(matches[0].id)
+        if (existing !== undefined) {
+          if (existing.parentDirectoryId !== parentDirectoryId) {
+            throw new DirectorySourceError(
+              'source_path_conflict',
+              'this directory source is already imported under a different parent and cannot be copied or moved automatically',
+              { sourcePath, sourceId: existing.id, parentDirectoryId: existing.parentDirectoryId },
+            )
+          }
+          result = existing
+          created = false
+          return
+        }
+      }
       const validateQuota = quota ? await this.chargeStorageQuota(quota, DOCUMENT_ROW_BYTES) : undefined
       try {
         await store.putDocument(document, undefined, validateQuota)
@@ -5355,7 +5683,7 @@ export class KnowledgeService extends Service {
       this.assertProcessingActive()
       return this.trackPublication(create)
     })
-    return document
+    return { root: result, created }
   }
 
   /** Import a local directory as a nested tree of directory containers + file items. */
@@ -5369,40 +5697,104 @@ export class KnowledgeService extends Service {
     return this.withDirectorySyncLock(baseId, () => this.importDirectoryTreeUnlocked(baseId, path, parentDirectoryId, undefined, importedBy))
   }
 
-  /** Resolve after the durable checkpoint, before parsing the first file.
-   * Reuse the ordinary directory lock, cancellation and recovery identity. */
-  startDirectoryTreeImport(baseId: string, path: string, importedBy: string): Promise<{ jobId: string; sourceId: string }> {
+  /** Admit and persist the durable checkpoint immediately without waiting on
+   *  an in-flight library scan. Deduplicates active/queued jobs for the same
+   *  `(baseId, canonicalPath)` and executes the scan behind the per-library lock. */
+  async startDirectoryTreeImport(baseId: string, path: string, importedBy?: string): Promise<{ jobId: string; sourceId: string }> {
     this.assertProcessingActive()
-    this.pruneJobs()
-    const job: BackgroundJob = { baseId, importedBy, kind: 'directory', recursiveTree: true,
-      startedAt: Date.now(), cancelled: false, done: false, current: '', total: 0, imported: 0, skipped: 0, errors: [] }
-    return new Promise((resolve, reject) => {
-      let admitted: string | undefined
-      const started = (jobId: string, sourceId: string, items: DirectorySyncItem[]) => {
-        admitted = jobId
-        Object.assign(job, { sourceId })
-        this.jobs.set(jobId, job)
-        this.treeProgress.set(jobId, items)
-        resolve({ jobId, sourceId })
+    return this.withTreeAdmissionLock(baseId, async () => {
+      this.assertProcessingActive()
+      const store = this.requireStore()
+      if (store.getBase(baseId) === undefined) throw new NotFoundError(`knowledge base not found: ${baseId}`)
+      if (this.deletingBases.has(baseId)) throw new Error(`knowledge base is being deleted: ${baseId}`)
+      this.requireLocalUpload(baseId)
+      const canonical = await this.canonicalDirectoryPath(path)
+      this.checkSourceMount(baseId, canonical)
+      const actor = this.sourceActor.getStore()
+      if (actor && !this.sameSourcePath(path, canonical)) throw new Error('Directory source changed')
+      if (actor) await this.authorizedImportPath(actor, baseId, canonical)
+      const pathKey = this.sourcePathKey(canonical)
+      for (const [existingId, existing] of this.jobs) {
+        if (existing.kind === 'directory' && existing.recursiveTree && existing.baseId === baseId
+          && !existing.hydrated && !existing.done && !existing.cancelled && !existing.explicitCancel
+          && existing.sourcePathKey === pathKey && existing.importedBy === importedBy && existing.sourceId) {
+          return { jobId: existingId, sourceId: existing.sourceId }
+        }
       }
-      void this.processingGate.withJob(job, () => this.withDirectorySyncLock(baseId, () =>
-        this.importDirectoryTreeUnlocked(baseId, path, undefined, undefined, importedBy, started)))
-        .then(result => {
-          Object.assign(job, treeJobCounts(result.sync))
-          job.errors = [...result.errors]
-          job.partial = result.sync.status === 'partial' || result.errors.length > 0
-        }, error => {
-          if (!admitted) return reject(error)
-          if (!job.cancelled) {
-            job.partial = true
-            job.errors.push({ file: '.', error: safeIndexingErrorMessage(error instanceof Error ? error.message : String(error)) })
+      const quota = await this.beginStorageQuota(importedBy)
+      const prepared = await this.prepareDirectoryImport(baseId, canonical, undefined, importedBy, quota, false)
+      const jobId = crypto.randomUUID()
+      try {
+        await this.rememberResumeJob({
+          jobId,
+          kind: 'tree',
+          baseId,
+          path: prepared.sourcePath,
+          sourceId: prepared.root.id,
+          ...(importedBy !== undefined ? { importedBy } : {}),
+          ...(this.authMode === 'ad' && importedBy ? { processingAsAdmin: !!this.sourceAdmin.getStore() } : {}),
+          attempts: 0,
+        })
+      } catch (error) {
+        if (prepared.mode === 'created') await this.deleteTrackedSyncSubtree(prepared.root, prepared.sourcePath, [])
+        throw error
+      }
+      const job: BackgroundJob = {
+        baseId, sourceId: prepared.root.id, sourcePathKey: pathKey, importedBy,
+        kind: 'directory', recursiveTree: true, status: 'queued',
+        startedAt: Date.now(), cancelled: false, done: false,
+        current: '', total: 0, imported: 0, skipped: 0, errors: [],
+      }
+      this.registerJob(jobId, job)
+      const run = (async () => {
+        let finalizedCounts = false
+        try {
+          const result = await this.processingGate.withJob(job, () => this.withDirectorySyncLock(baseId, async () => {
+            if (job.explicitCancel || job.cancelled || this.deletingBases.has(baseId) || !this.store?.getBase(baseId)) {
+              job.cancelled = true
+              job.status = 'cancelled'
+              if (job.explicitCancel || this.deletingBases.has(baseId) || !this.store?.getBase(baseId)) {
+                await this.forgetResumeJob(jobId)
+              }
+              return undefined
+            }
+            if (this.shutdown.signal.aborted) return undefined
+            job.status = 'running'
+            job.attemptStartedAt = Date.now()
+            return this.importDirectoryTreeUnlocked(
+              baseId, prepared.sourcePath, undefined, undefined, importedBy,
+              (admittedId, sourceId, items) => {
+                job.sourceId = sourceId
+                job.status = 'running'
+                this.treeProgress.set(admittedId, items)
+              },
+              { jobId, prepared },
+            )
+          }))
+          if (result) {
+            Object.assign(job, treeJobCounts(result.sync))
+            job.errors = capJobErrors(result.errors)
+            job.errorCount = result.errors.length
+            job.partial = result.sync.status === 'partial' || result.errors.length > 0
+            finalizedCounts = true
           }
-        }).finally(() => {
-          if (!admitted) return
-          this.treeProgress.delete(admitted)
+        } catch (error) {
+          if (!job.cancelled && !this.waitingForSignIn.has(jobId) && !this.isShutdownInterruption(error)) {
+            job.partial = true
+            job.errors = capJobErrors([...job.errors, { file: '.', error: safeIndexingErrorMessage(error instanceof Error ? error.message : String(error)) }])
+            job.errorCount = (job.errorCount ?? 0) + 1
+          }
+        } finally {
+          if (!finalizedCounts) this.snapshotTreeProgress(jobId, job)
+          this.treeProgress.delete(jobId)
           job.done = true
-          this.notifyJobCompletion(this.waitingForSignIn.get(admitted)?.status ?? this.jobs.get(admitted) ?? job)
-        }).catch(error => this.ctx.logger.warn('knowledge: directory import completion failed', error))
+          job.current = ''
+          job.status = this.deriveJobStatus(job)
+          this.notifyJobCompletion(this.waitingForSignIn.get(jobId)?.status ?? this.jobs.get(jobId) ?? job)
+        }
+      })()
+      this.runBackground('directory tree import', run)
+      return { jobId, sourceId: prepared.root.id }
     })
   }
 
@@ -5446,39 +5838,62 @@ export class KnowledgeService extends Service {
     resume?: { jobId: string; attempts: number; startedAt: number },
     importedBy?: string,
     admitted?: (jobId: string, sourceId: string, items: DirectorySyncItem[]) => void,
+    preAdmitted?: { jobId: string; prepared: { root: KnowledgeDocument; sourcePath: string; mode: 'created' | 'synced' } },
   ): Promise<DirectoryImportResult> {
     // One shared reservation for the root row and every file/directory below
     // it. Seeking it before the root is created means a limit too small for
     // even the 512-byte root row rejects the import instead of leaving an
     // uncharged container behind.
-    const quota = await this.beginStorageQuota(importedBy)
-    const prepared = await this.prepareDirectoryImport(baseId, path, parentDirectoryId, importedBy, quota, resume !== undefined)
-    const previous = !resume && prepared.mode === 'synced'
-      ? await this.supersededQuotaJobs({ kind: 'tree', baseId, sourceId: prepared.root.id, path: prepared.sourcePath, importedBy, parentDirectoryId }) : []
-    const jobId = resume?.jobId ?? crypto.randomUUID()
-    // Persist the canonical source identity (prepareDirectoryImport resolved
-    // it) before the first file is read. The record carries the tree root id
-    // and parent so boot can re-enter syncDirectorySource instead of guessing.
-    try {
-      await this.rememberResumeJob({
-        jobId,
-        kind: 'tree',
-        baseId,
-        path: prepared.sourcePath,
-        sourceId: prepared.root.id,
-        ...(parentDirectoryId !== undefined ? { parentDirectoryId } : {}),
-        ...(importedBy !== undefined ? { importedBy } : {}),
-        ...(this.authMode === 'ad' && importedBy ? { processingAsAdmin: !!this.sourceAdmin.getStore() } : {}),
-        attempts: resume?.attempts ?? 0,
-        ...(resume !== undefined ? { startedAt: resume.startedAt } : {}),
-      })
-    } catch (error) {
-      if (prepared.mode === 'created') await this.deleteTrackedSyncSubtree(prepared.root, prepared.sourcePath, [])
-      throw error
-    }
+    const jobId = preAdmitted?.jobId ?? resume?.jobId ?? crypto.randomUUID()
     const items: DirectorySyncItem[] = []
-    admitted?.(jobId, prepared.root.id, items)
+    let quota: ImportQuota | undefined
+    let prepared: { root: KnowledgeDocument; sourcePath: string; mode: 'created' | 'synced' }
+    let previous: string[]
+    if (!preAdmitted) {
+      quota = await this.beginStorageQuota(importedBy)
+      prepared = await this.prepareDirectoryImport(baseId, path, parentDirectoryId, importedBy, quota, resume !== undefined)
+      previous = !resume && prepared.mode === 'synced'
+        ? await this.supersededQuotaJobs({ kind: 'tree', baseId, sourceId: prepared.root.id, path: prepared.sourcePath, importedBy, parentDirectoryId }) : []
+      // Persist the canonical source identity (prepareDirectoryImport resolved
+      // it) before the first file is read. The record carries the tree root id
+      // and parent so boot can re-enter syncDirectorySource instead of guessing.
+      try {
+        await this.rememberResumeJob({
+          jobId,
+          kind: 'tree',
+          baseId,
+          path: prepared.sourcePath,
+          sourceId: prepared.root.id,
+          ...(parentDirectoryId !== undefined ? { parentDirectoryId } : {}),
+          ...(importedBy !== undefined ? { importedBy } : {}),
+          ...(this.authMode === 'ad' && importedBy ? { processingAsAdmin: !!this.sourceAdmin.getStore() } : {}),
+          attempts: resume?.attempts ?? 0,
+          ...(resume !== undefined ? { startedAt: resume.startedAt } : {}),
+        })
+      } catch (error) {
+        if (prepared.mode === 'created') await this.deleteTrackedSyncSubtree(prepared.root, prepared.sourcePath, [])
+        throw error
+      }
+      admitted?.(jobId, prepared.root.id, items)
+    } else {
+      prepared = preAdmitted.prepared
+      previous = []
+    }
     try {
+      if (preAdmitted) {
+        quota = await this.beginStorageQuota(importedBy)
+        const store = this.requireStore()
+        const current = store.getDocument(preAdmitted.prepared.root.id)
+        if (!current || current.baseId !== baseId || current.sourceType !== 'directory' || !current.sourcePath
+          || !this.sameSourcePath(current.sourcePath, preAdmitted.prepared.sourcePath)) {
+          throw new NotFoundError('directory source no longer exists')
+        }
+        prepared = { root: current, sourcePath: preAdmitted.prepared.sourcePath, mode: preAdmitted.prepared.mode }
+        if (prepared.mode === 'synced') {
+          previous = await this.supersededQuotaJobs({ kind: 'tree', baseId, sourceId: prepared.root.id, path: prepared.sourcePath, importedBy, parentDirectoryId })
+        }
+        admitted?.(jobId, prepared.root.id, items)
+      }
       if (this.jobs.get(jobId)?.explicitCancel) throw new DOMException('Processing cancelled.', 'AbortError')
       const recovery: { block?: ResumeRecord['quotaBlock'] } = {}
       let sync = await this.quotaRecovery.run(recovery, () =>
@@ -5493,18 +5908,31 @@ export class KnowledgeService extends Service {
         const diagnostic = changed ? 'Restore the original source mount before restarting or cancel this saved job.'
           : `Storage quota stopped this import. At least ${sync.unprocessed} files were not started. Free space or raise the limit before resuming.`
         errors.push({ file: '.', error: diagnostic })
-        if (!resume) {
-          this.pruneJobs()
-          this.jobs.set(jobId, { baseId, sourceId: prepared.root.id, importedBy, kind: 'directory', startedAt: Date.now(), done: true, cancelled: false,
-            recursiveTree: true, ...treeJobCounts(sync), current: '', errors: [...errors],
+        const existingJob = this.jobs.get(jobId)
+        if (existingJob) {
+          Object.assign(existingJob, treeJobCounts(sync), {
+            sourceId: prepared.root.id,
+            current: '',
+            errors: capJobErrors(errors),
+            errorCount: errors.length,
+            partial: true,
+            retainResumeRecord: !existingJob.explicitCancel,
+          })
+        } else if (!resume) {
+          this.registerJob(jobId, { baseId, sourceId: prepared.root.id, sourcePathKey: this.sourcePathKey(prepared.sourcePath), importedBy, kind: 'directory', startedAt: Date.now(), done: true, cancelled: false,
+            status: 'partial', recursiveTree: true, ...treeJobCounts(sync), current: '', errors: capJobErrors(errors), errorCount: errors.length,
             partial: true, retainResumeRecord: true })
         }
-        await this.markResumeFailure(jobId, new Error(diagnostic), changed ? 'retry' : 'quota', recovery.block)
+        if (!this.jobs.get(jobId)?.explicitCancel) {
+          await this.markResumeFailure(jobId, new Error(diagnostic), changed ? 'retry' : 'quota', recovery.block)
+        }
       } else if (resume && sync.failed > 0) {
-        await this.markResumeFailure(jobId, new Error('The directory scan was partial. Failed items will be retried within the recovery limit.'))
+        if (!this.jobs.get(jobId)?.explicitCancel) {
+          await this.markResumeFailure(jobId, new Error('The directory scan was partial. Failed items will be retried within the recovery limit.'))
+        }
       } else {
         const job = this.jobs.get(jobId) ?? { baseId, importedBy, kind: 'directory' as const, startedAt: Date.now(),
-          done: true, cancelled: false, current: '', recursiveTree: true, ...treeJobCounts(sync), errors: [...errors] }
+          done: true, cancelled: false, current: '', recursiveTree: true, ...treeJobCounts(sync), errors: capJobErrors(errors) }
         if (!await this.retireCompletedJob(jobId, job)) {
           errors.push({ file: '.', error: job.errors.at(-1)!.error })
           sync = { ...sync, status: 'partial' }
@@ -5533,16 +5961,19 @@ export class KnowledgeService extends Service {
       const baseGone = this.store === undefined || this.store.getBase(baseId) === undefined
       if (baseGone) {
         await this.forgetResumeJob(jobId)
+      } else if (this.jobs.get(jobId)?.explicitCancel) {
+        // Explicit user cancellation already retired the checkpoint.
       } else if (this.expiredSourceActor()) {
         await this.deferSourceJob(jobId, this.expiredSourceActor()!, baseId, resume?.attempts)
-      } else if (resume && this.shutdown.signal.aborted && error === this.shutdown.signal.reason) {
+      } else if (resume && this.isShutdownInterruption(error)) {
         // The sync may abort before returning its counts. Keep the retry
         // charged if any file already failed before shutdown.
         const job = this.jobs.get(jobId)
         if (job && items.some(item => item.action === 'failed')) job.partial = true
+      } else if (this.isShutdownInterruption(error)) {
+        // Graceful stop during a live import keeps the checkpoint without burning a retry.
       } else if (this.shutdown.signal.aborted || resume !== undefined) {
-        // A graceful stop is resumable too. A resumed attempt that hit an
-        // I/O or transient error must keep its record for the next boot.
+        // A resumed attempt that hit an I/O or transient error must keep its record for the next boot.
         await this.markResumeFailure(jobId, error)
       } else {
         // The caller saw the error; an unrequested retry on every boot would
@@ -5660,8 +6091,8 @@ export class KnowledgeService extends Service {
       }
       return { root: existing, sourcePath, mode: 'synced' }
     }
-    const root = await this.createDirectory(baseId, basename(sourcePath), parentDirectoryId, importedBy, quota, sourcePath)
-    return { root, sourcePath, mode: 'created' }
+    const { root, created } = await this.createOrReuseDirectory(baseId, basename(sourcePath), parentDirectoryId, importedBy, quota, sourcePath)
+    return { root, sourcePath, mode: created ? 'created' : 'synced' }
   }
 
   /** Carry the initiating principal through quota scans, queued file reads
@@ -5714,12 +6145,16 @@ export class KnowledgeService extends Service {
 
   private rememberSignInWait(jobId: string, account: string, baseId: string, record?: ResumeRecord): void {
     const current = this.jobs.get(jobId)
+    if (current?.hydrated) this.jobs.delete(jobId)
+    const projected = current && !current.hydrated ? this.projectJob(jobId, current) : undefined
     const total = record?.plan?.roots.length ?? 0
-    const status: BackgroundJob = current ? { ...current, recursiveTree: current.recursiveTree ?? record?.kind === 'tree', done: true, suspended: true, partial: true } : {
-      baseId, sourceId: record?.sourceId, importedBy: account, recursiveTree: record?.kind === 'tree', kind: record?.kind === 'reindex' ? 'reindex' : 'directory', startedAt: record?.startedAt ?? Date.now(),
-      current: '', total, unprocessed: total, errors: [], skipped: 0, imported: 0,
-      cancelled: false, done: true, suspended: true, partial: true,
-    }
+    const status: BackgroundJob = projected
+      ? { ...projected, recursiveTree: projected.recursiveTree ?? record?.kind === 'tree', status: 'paused', done: true, suspended: true, partial: true }
+      : {
+        baseId, sourceId: record?.sourceId, importedBy: account, recursiveTree: record?.kind === 'tree', kind: record?.kind === 'reindex' ? 'reindex' : 'directory', startedAt: record?.startedAt ?? Date.now(),
+        status: 'paused', current: '', total, unprocessed: total, errors: [], skipped: 0, imported: 0,
+        cancelled: false, done: true, suspended: true, partial: true,
+      }
     status.retainResumeRecord = true
     this.waitingForSignIn.set(jobId, { account, status })
   }
@@ -8134,13 +8569,12 @@ export class KnowledgeService extends Service {
   private async launchReindex(baseId: string, plan: ReindexPlan, record: Pick<ResumeRecord, 'jobId' | 'startedAt' | 'attempts' | 'importedBy'>,
     recovered?: ReadonlyMap<string, string>): Promise<void> {
     const { jobId, startedAt, attempts } = record
-    this.pruneJobs()
     const job: BackgroundJob = {
-      baseId, kind: 'reindex', importedBy: record.importedBy, cancelled: false, imported: 0, skipped: 0,
+      baseId, kind: 'reindex', status: 'running', importedBy: record.importedBy, cancelled: false, imported: 0, skipped: 0,
       total: plan.roots.length, current: '', errors: [], done: false, startedAt, attemptStartedAt: Date.now(),
       ...(plan.mode === 'damaged' ? { damagedOnly: true } : {}),
     }
-    this.jobs.set(jobId, job)
+    this.registerJob(jobId, job)
     const pending = new Set(plan.roots)
     // Bound write amplification on a large plan. A hard kill can replay one
     // checkpoint interval. Running roots stay pending even out of order.
@@ -8172,6 +8606,7 @@ export class KnowledgeService extends Service {
         if (!job.explicitCancel && this.store?.raw && (pending.size || job.partial)) job.retainResumeRecord = true
         job.done = true
         job.current = ''
+        job.status = this.deriveJobStatus(job)
         const admin = this.sourceAdmin.getStore()
         if (job.suspended && admin && pending.size) await this.deferSourceJob(jobId, admin, baseId, attempts)
         this.notifyJobCompletion(job)
@@ -8183,7 +8618,7 @@ export class KnowledgeService extends Service {
    *  directory-import job id must not resolve here. */
   reindexJobStatus(jobId: string): BackgroundJob | undefined {
     const job = this.waitingForSignIn.get(jobId)?.status ?? this.jobs.get(jobId)
-    return job?.kind === 'reindex' ? job : undefined
+    return job?.kind === 'reindex' ? this.projectJob(jobId, job) : undefined
   }
 
   cancelReindexJob(jobId: string, expectedBase?: string): Promise<void> {
@@ -8415,32 +8850,34 @@ export class KnowledgeService extends Service {
    *  and the result ("deleted: 1" for a directory holding 200 files) describe the
    *  same action with different numbers. `roots` carries the folded count. */
   async deleteDocuments(ids: readonly string[], options: DeleteOptions = {}): Promise<{ deleted: number; roots: number }> {
-    const store = this.requireStore()
-    const impacts = this.getDeleteImpacts(ids)
-    checkDeletion(impacts, options)
-    const groups = new Map<string, DeleteImpact[]>()
-    for (const impact of impacts) {
-      const group = groups.get(impact.baseId) ?? []
-      group.push(impact)
-      groups.set(impact.baseId, group)
-    }
-    let deleted = 0, roots = 0
-    for (const [baseId, group] of groups) {
-      this.interruptIntegrityCheck(baseId, group)
-      await this.withDirectoryDeleteLock(baseId, () => this.withBaseWriteLock(baseId, async () => {
-        const plan = planDeletion(store, group.map(item => item.documentId))
-        const revisions = options.revisions && Object.fromEntries(group.map(item => [item.documentId, item.revision]))
-        checkDeletion(plan.impacts, { recursive: options.recursive, revisions })
-        for (const impact of plan.impacts) {
-          await this.deleteDocumentRecursive(impact.documentId, plan.children)
-          deleted += impact.directories + impact.files
-          roots++
-        }
-      }))
-      await this.touchBase(baseId)
-    }
-    await this.reconcileAfterDelete()
-    return { deleted, roots }
+    return this.trackStorage(async () => {
+      const store = this.requireStore()
+      const impacts = this.getDeleteImpacts(ids)
+      checkDeletion(impacts, options)
+      const groups = new Map<string, DeleteImpact[]>()
+      for (const impact of impacts) {
+        const group = groups.get(impact.baseId) ?? []
+        group.push(impact)
+        groups.set(impact.baseId, group)
+      }
+      let deleted = 0, roots = 0
+      for (const [baseId, group] of groups) {
+        this.interruptIntegrityCheck(baseId, group)
+        await this.withDirectoryDeleteLock(baseId, () => this.withBaseWriteLock(baseId, async () => {
+          const plan = planDeletion(store, group.map(item => item.documentId))
+          const revisions = options.revisions && Object.fromEntries(group.map(item => [item.documentId, item.revision]))
+          checkDeletion(plan.impacts, { recursive: options.recursive, revisions })
+          for (const impact of plan.impacts) {
+            await this.deleteDocumentRecursive(impact.documentId, plan.children)
+            deleted += impact.directories + impact.files
+            roots++
+          }
+        }))
+        await this.touchBase(baseId)
+      }
+      await this.reconcileAfterDelete()
+      return { deleted, roots }
+    }, true)
   }
 
   /**
@@ -8981,14 +9418,17 @@ export class KnowledgeService extends Service {
     // detected (or the operator intentionally accepts text-only behaviour).
     const ocr = this.getOcrStatus()
     const install = this.ocr3Installer.status()
+    const cpuFallback = this.getConfig().ocrCpuFallback
     steps.push({
       id: 'ocr',
-      label: 'OCR pipeline (OvisOCR3)',
-      ...(!this.ocr3Installer.supported ? { optional: true } : {}),
+      label: cpuFallback && install.state !== 'ready' ? 'OCR pipeline (CPU fallback)' : 'OCR pipeline (OvisOCR3)',
+      ...(!this.ocr3Installer.supported && !cpuFallback ? { optional: true } : {}),
       state: ocr.status === 'ready' ? 'ready' : ocr.status === 'error' ? 'error' : ocr.status === 'downloading' ? 'downloading' : 'pending',
       progress: ocr.status === 'ready' ? 100 : ocr.progress,
       detail: ocr.status === 'ready'
-        ? (install.managed ? 'detected (managed install)' : 'detected (legacy install)')
+        ? (install.state === 'ready'
+          ? (install.managed ? 'detected (managed install)' : 'detected (legacy install)')
+          : (ocr.message || 'CPU OCR fallback ready'))
         : (ocr.message || 'install the managed OvisOCR3 pipeline'),
     })
     return { ready: steps.every(step => step.optional || step.state === 'ready'), steps }
@@ -9019,6 +9459,7 @@ export class KnowledgeService extends Service {
   }
 
   private async ensureOcrSetup(): Promise<boolean> {
+    if (this.getConfig().ocrCpuFallback) return false
     if (!this.ocr3Installer.supported || this.ocr3Installer.running || this.getOcrStatus().status === 'ready') return false
     try {
       await this.startOcrInstall()
@@ -9066,9 +9507,17 @@ export class KnowledgeService extends Service {
   getOcrStatus(): OcrModelStatus {
     const install = this.ocr3Installer.status()
     if (install.state === 'ready') return { status: 'ready', progress: 100, message: install.message }
+    if (install.state !== 'idle' && install.state !== 'error') {
+      return { status: 'downloading', progress: install.progress, message: install.message }
+    }
+    if (this.getConfig().ocrCpuFallback) {
+      const probe = probeCpuOcrTools()
+      if (probe.available) return { status: 'ready', progress: 100, message: 'CPU OCR fallback ready (pdftoppm + tesseract)' }
+      const missing = [!probe.pdftoppm && 'pdftoppm', !probe.tesseract && 'tesseract'].filter(Boolean).join(', ')
+      return { status: 'error', progress: 0, message: `CPU OCR fallback enabled, but missing: ${missing}` }
+    }
     if (install.state === 'error') return { status: 'error', progress: install.progress, message: install.message }
-    if (install.state === 'idle') return { status: 'idle', progress: 0, message: install.message }
-    return { status: 'downloading', progress: install.progress, message: install.message }
+    return { status: 'idle', progress: 0, message: install.message }
   }
 
   /** Managed OvisOCR3 install status (`GET /knowledge/ocr/install-status`). */

@@ -93,7 +93,7 @@ export async function executeLexical(db: DatabaseSync, reader: LexicalReader, re
   // A short acronym in a question can match inside an unrelated word
   // (DC in "broadcast"). Such a hit would suppress the relaxed search.
   // Retain substring semantics for terse filters, codes and mixed scripts.
-  const acronym = shortTerms.length === 1 && /^[A-Z]{2}$/.test(shortTerms[0]) && terms.length >= 3
+  const acronym = shortTerms.length === 1 && /^[a-z]{2}$/i.test(shortTerms[0]) && terms.length >= 3
     && /\?/.test(query) && matchTerms.every(t => /^[a-z]+$/i.test(t))
   const shortFilters = acronym
     ? "(' ' || lower(c.search_text) || ' ') GLOB ?"

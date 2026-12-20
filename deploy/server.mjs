@@ -71,6 +71,9 @@ export async function start(input) {
   process.env.DSH_HOME = home
   delete process.env.DSH_KNOWLEDGE_ALLOW_MEMORY
   if (config.publicOrigin) process.env.DSH_KNOWLEDGE_PUBLIC_ORIGIN = config.publicOrigin
+  if (Array.isArray(config.trustedProxies) && config.trustedProxies.length) {
+    process.env.DSH_KNOWLEDGE_TRUSTED_PROXIES = config.trustedProxies.join(',')
+  }
   process.env.DSH_KNOWLEDGE_INDEXER_ONLY = '1'
   if (config.bridge) {
     process.env.DSH_KNOWLEDGE_CHAT_READERS = '1'
@@ -79,15 +82,18 @@ export async function start(input) {
   await mkdir(home, { recursive: true, mode: 0o700 })
   const lock = new DatabaseSync(join(home, 'server-owner.sqlite'))
   const teardown = [() => lock.close()]
-  async function close() {
-    const failures = []
-    for (const stop of teardown.splice(0).reverse())
-      try {
-        await stop()
-      } catch (e) {
-        failures.push(e)
-      }
-    if (failures.length) throw new AggregateError(failures, 'KB shutdown failed')
+  let closing
+  function close() {
+    return (closing ??= (async () => {
+      const failures = []
+      for (const stop of teardown.splice(0).reverse())
+        try {
+          await stop()
+        } catch (e) {
+          failures.push(e)
+        }
+      if (failures.length) throw new AggregateError(failures, 'KB shutdown failed')
+    })())
   }
   try {
     // OS-released writer lock also works after an unclean Windows exit.
@@ -153,11 +159,34 @@ export async function start(input) {
       res.setHeader('X-Content-Type-Options', 'nosniff')
       res.setHeader('Cache-Control', 'no-store')
       res.setHeader('Referrer-Policy', 'no-referrer')
-      const path = req.url?.split('?')[0]
+      const rawUrl = req.url ?? '/'
+      let parsedUrl
+      try {
+        parsedUrl = new URL(rawUrl, 'http://dsh.internal')
+      } catch {
+        return res.writeHead(400).end()
+      }
+      const path = parsedUrl.pathname
+      let decodedAuthAction
+      if (path.startsWith('/knowledge/')) {
+        const parts = path
+          .slice('/knowledge'.length)
+          .split('/')
+          .filter(Boolean)
+          .map((segment) => {
+            try {
+              return decodeURIComponent(segment)
+            } catch {
+              return segment
+            }
+          })
+        if (parts[0] === 'auth' && parts.length === 2) decodedAuthAction = parts[1]
+      }
       if (
         account &&
         req.method === 'POST' &&
-        ['/knowledge/auth/login', '/knowledge/auth/logout', '/knowledge/auth/password'].includes(path)
+        decodedAuthAction &&
+        ['login', 'logout', 'password'].includes(decodedAuthAction)
       ) {
         res.once('finish', () => {
           if (res.statusCode < 300) account.forget(req)
@@ -282,9 +311,17 @@ if (parentPort && workerData?.kind === 'knowledge-warmup') {
   const instance = await start(JSON.parse(await readFile(file, 'utf8')))
   firstRunNotice(instance.service, process.stderr)
   console.info('Knowledge server ready on port', instance.port)
+  let shuttingDown = false
   for (const name of ['SIGTERM', 'SIGINT'])
-    process.once(name, async () => {
-      await instance.close()
-      process.exit(0)
+    process.on(name, () => {
+      if (shuttingDown) return
+      shuttingDown = true
+      void instance.close().then(
+        () => process.exit(0),
+        error => {
+          console.error('Knowledge shutdown error:', error)
+          process.exit(1)
+        },
+      )
     })
 }

@@ -2,7 +2,7 @@
 
 在文档库中检索资料，核对回答中的引用，并在原文页面上查看对应段落。可在 DeepSeek Harness 中使用完整插件，也可单独运行知识库服务，或让多个聊天实例连接同一索引服务。
 
-[审查分支](https://github.com/averyjohnkucan-arch/dsh-knowledge/tree/fix/v3.0.0-rc.2) · [审查指南](./docs/REVIEW-GUIDE.md) · [English](./README.md)
+[发布说明](./docs/releases/v3.0.0-rc.2.md) · [架构](./docs/architecture.md) · [检索指南](./docs/search-guide.md) · [运维手册](./docs/it-runbook.md) · [English](./README.md)
 
 扫描版 PDF 可选用 CPU OCR。在索引服务器上安装 `pdftoppm`、Tesseract 及英文语言包后，启用 `ocrCpuFallback`。当 Ovis 不可用或 GPU 剩余显存低于 `ocrMinFreeGpuMiB`（默认 4096 MiB）时，系统会使用 CPU 识别。识别内容较少的页面可能需要额外识别一次。
 
@@ -41,7 +41,7 @@ dsh plugin --profile web add ./dsh-knowledge-3.0.0-rc.2.tgz
 
 重启 Harness 并打开侧边栏中的知识库。分离部署时，聊天端应改用桥接包。两个包使用同一个插件 ID。升级前请备份数据，并先用新配置进行验证。
 
-**v3.0.0-rc.2 是供独立审查的候选版。** 现场验证项目见[审查指南](./docs/REVIEW-GUIDE.md)。
+完整的变更说明请参阅 [v3.0.0-rc.2 发布说明](./docs/releases/v3.0.0-rc.2.md) 与 [CHANGELOG.md](./CHANGELOG.md)。
 
 [检索指南](./docs/search-guide.md) · [使用说明](./docs/USAGE.md) · [部署与运维](./docs/it-runbook.md) · [贡献指南](./CONTRIBUTING.md) · [许可证](./LICENSE)
 

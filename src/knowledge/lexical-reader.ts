@@ -72,10 +72,13 @@ export class LexicalReader {
     })
   }
 
-  close(): void {
+  async close(): Promise<void> {
     this.closed = true
     for (const finish of this.pending.values()) finish(undefined, new Error('SQLite reader closed'))
-    void this.worker?.terminate()
+    const worker = this.worker
     this.worker = undefined
+    if (worker) {
+      try { await worker.terminate() } catch { /* already exited */ }
+    }
   }
 }

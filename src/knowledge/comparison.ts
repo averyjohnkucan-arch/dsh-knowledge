@@ -1,5 +1,6 @@
 import { containsStrictIdentifier, extractStrictIdentifiers } from './identifier.js'
 import { compileLexicalQuery, isShortCode } from './lexical-query.js'
+import type { SearchHit } from './types.js'
 
 interface Candidate {
   id: string
@@ -8,30 +9,92 @@ interface Candidate {
   score: number
 }
 
+const PRODUCT_VERSION_RE = /\b([a-z][a-z0-9_-]{1,})\s+(v\d+(?:\.\d+)*)\b/gi
+const NON_PRODUCT_WORDS = /^(?:compare|versus|between|and|or|the|version|with|for|of|in|on|to|vs|from|than|both|all|is|as|at|by|be|if|an|do|it|no|so|up|we|he|me|my|us|am)$/i
+const MAX_COMPARISON_SUBJECTS = 16
+
+// A short "A vs B" lookup often also finds headings for "A vs C".
+// Remove an explicitly competing pair only when the remaining passages
+// already cover both sides. Keep shared facts and the only available lead.
+const LABEL_PAIR = /^\s*(?:compare\s+)?([a-z]{2,5})\s+(?:vs\.?|versus)\s+([a-z]{2,5})\b/i
+
+export function focusLabelPair(query: string, hits: SearchHit[]): SearchHit[] {
+  const pair = LABEL_PAIR.exec(query)
+  if (!pair || !/^[?.!\s]*$/.test(query.slice(pair[0].length))) return hits
+  const left = pair[1].toLowerCase(), right = pair[2].toLowerCase()
+  if (left === right) return hits
+  let hasLeft = false, hasRight = false
+  const focused = hits.filter(hit => {
+    const labels: string[] = (hit.text + '\n' + (hit.heading ?? '') + '\n' + hit.documentTitle)
+      .toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? []
+    const a = labels.includes(left), b = labels.includes(right)
+    if (a !== b) {
+      const title = LABEL_PAIR.exec(hit.text)
+      const shared = a ? left : right
+      if (title && (title[1].toLowerCase() === shared || title[2].toLowerCase() === shared)) return false
+    }
+    hasLeft ||= a
+    hasRight ||= b
+    return true
+  })
+  return hasLeft && hasRight ? focused : hits
+}
+
 export function comparisonSubjects(query: string) {
   const hanComparison = /分别|各自|对比|比较|不同之处|区别|差异|各是多少/u.test(query)
-  // Condensed queries from the research planner often omit "versus".
-  // Separate short model codes still identify independent subjects.
-  const short = /\d/.test(query) ? compileLexicalQuery(query).short.filter(isShortCode) : []
-  if (short.length > 1) {
-    // A version belongs to its own product. Without its name, an unrelated
-    // product at the same version could occupy the reserved comparison slot.
-    const products = new Map<string, string>()
-    for (const [, name, version] of query.matchAll(/\b([a-z]{3,})\s+(v\d)\b/gi)) {
-      if (!/^(?:compare|versus|between|and|or|the|version|with)$/i.test(name)) products.set(version, name)
-    }
-    return short.slice(0, 3).map(value => {
-      const name = products.get(value)
-      return {
-        text: name ? name + ' ' + value : value,
-        matches: (body: string) => containsStrictIdentifier(body, { value, kind: 'compound' })
-          && (!name || containsStrictIdentifier(body, { value: name, kind: 'compound' })),
-      }
+  const explicitCue = hanComparison || /\b(?:compare|versus|between|vs)\b/i.test(query)
+  // Extract (product, version) pairs directly so shared versions like
+  // "Atlas v2, Hermes v2 and Zephyr v3" and mixed widths like
+  // "Atlas v2 and Hermes v10" keep every requested subject distinct.
+  const facets: Array<{ text: string; matches: (body: string) => boolean }> = []
+  const seen = new Set<string>()
+  const pairedTokens = new Set<string>()
+  for (const [, name, version] of query.matchAll(PRODUCT_VERSION_RE)) {
+    if (NON_PRODUCT_WORDS.test(name)) continue
+    const key = `${name.toLowerCase()} ${version.toLowerCase()}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    pairedTokens.add(name.toLowerCase())
+    pairedTokens.add(version.toLowerCase())
+    facets.push({
+      text: `${name} ${version}`,
+      matches: (body: string) => containsStrictIdentifier(body, { value: version, kind: 'compound' })
+        && containsStrictIdentifier(body, { value: name, kind: 'compound' }),
     })
   }
+  const shortCodes = compileLexicalQuery(query).short.filter(isShortCode)
+  const strictIds = extractStrictIdentifiers(query)
+  const unpairedShort = shortCodes.filter(code => !pairedTokens.has(code.toLowerCase()))
+  const unpairedStrict = strictIds.filter(id => !pairedTokens.has(id.value.toLowerCase()))
+
+  // Combine product+version pairs with any remaining short codes or (when
+  // paired/explicit comparison is active) longer model/version identifiers
+  // such as M10 alongside M1, without truncating 4-way comparisons at 3.
+  if (facets.length + unpairedShort.length >= 2 || (explicitCue && facets.length + unpairedShort.length + unpairedStrict.length >= 2)) {
+    for (const value of unpairedShort) {
+      const key = value.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      facets.push({
+        text: value,
+        matches: (body: string) => containsStrictIdentifier(body, { value, kind: 'compound' }),
+      })
+    }
+    if (explicitCue || unpairedShort.length > 0) {
+      for (const code of unpairedStrict) {
+        const key = code.value.toLowerCase()
+        if (seen.has(key)) continue
+        seen.add(key)
+        facets.push({
+          text: code.value,
+          matches: (body: string) => containsStrictIdentifier(body, code),
+        })
+      }
+    }
+    if (facets.length >= 2) return facets.slice(0, MAX_COMPARISON_SUBJECTS)
+  }
   if (!hanComparison) return []
-  const codes = extractStrictIdentifiers(query)
-  if (codes.length >= 2) return codes.slice(0, 3).map(code => ({
+  if (strictIds.length >= 2) return strictIds.slice(0, MAX_COMPARISON_SUBJECTS).map(code => ({
     text: code.value,
     matches: (text: string) => containsStrictIdentifier(text, code),
   }))
@@ -40,8 +103,8 @@ export function comparisonSubjects(query: string) {
   for (const clause of query.split(/[，。！？,;；\n]/u)) {
     const parts = clause.replace(/^.*?(?:对比|比较)/u, '').split(/分别|各自|有何|有什么/u)[0]
       .split(/以及|和|与|、/u).map(part => part.trim()).filter(Boolean)
-    if (parts.length < 2 || parts.length > 3) continue
-    const facets = parts.map(text => {
+    if (parts.length < 2 || parts.length > 6) continue
+    const hanFacets = parts.map(text => {
       const { pairs } = compileLexicalQuery(text)
       if (pairs.length < 2 || text.length > 48) return
       return {
@@ -53,7 +116,7 @@ export function comparisonSubjects(query: string) {
         },
       }
     })
-    if (facets.every(facet => facet !== undefined)) return facets
+    if (hanFacets.every(facet => facet !== undefined)) return hanFacets
   }
   return []
 }

@@ -142,7 +142,7 @@ export function renderKnowledgeSearchResult(
   const continuation = top === undefined
     ? ''
     : process.env.DSH_KNOWLEDGE_RESEARCH_ONLY === '1'
-      ? `\n\n[Need more context? Call knowledge_read_document with documentId=${JSON.stringify(top.docId)} or knowledge_read_evidence for a specific passage.]`
+      ? `\n\n[Need more context? Call knowledge_read_document with documentId=${JSON.stringify(top.docId)}.]`
       : `\n\n[Need more context? Call knowledge_get_document with documentId=${JSON.stringify(top.docId)} and anchorChunkId=${JSON.stringify(top.chunkId)}.]`
   const fixedTokens = estimateContextTokens(`${header}${continuation}`)
   const lines: string[] = []
@@ -178,26 +178,44 @@ export function renderKnowledgeSearchResult(
   return ensureWellFormed(`${header}${lines.join('\n\n')}${continuation}`)
 }
 
+/** One definition of search health, shared by the renderer and Deep Research.
+ * `skipped` is not a failure: the reranker was deliberately not invoked by a
+ * readiness, queue or circuit gate. Only failed or partially covered lanes and
+ * a genuinely degraded reranker can make a result incomplete. */
+export function searchDiagnostics(value: SearchResult) {
+  const retrieval = value.retrieval
+  const lanes = ['lexical', 'vector'] as const
+  const failedLanes = retrieval ? lanes.filter(lane => {
+    const status = retrieval[lane]
+    return !status.succeeded && (status.attempted || !!status.errorCode)
+  }) : []
+  const partialLanes = retrieval ? lanes.filter(lane => retrieval[lane].succeeded && !!retrieval[lane].errorCode) : []
+  const unavailable = !!retrieval && !retrieval.emptyScope && !retrieval.lexical.succeeded && !retrieval.vector.succeeded
+  return {
+    unavailable, failedLanes, partialLanes,
+    rerankDegraded: value.rerank?.status === 'degraded',
+    rerankSkipped: value.rerank?.status === 'skipped',
+    errorOf: (lane: 'lexical' | 'vector') => retrieval?.[lane].errorCode,
+  }
+}
+
 export function searchNotices(value: SearchResult & { research?: Pick<DeepResearchReport, 'reranks'> }) {
   const research = value.research
-  // `skipped` is not a failure — the reranker was never invoked (a readiness,
-  // queue or circuit gate refused it). Say so distinctly so the model can act on
-  // it instead of reading it as a degraded rerank.
+  const diagnostics = searchDiagnostics(value)
   const rerank = value.rerank
-  const rerankWarning = rerank?.status === 'degraded'
-    ? `Rerank degraded (${rerank.error?.code ?? 'unknown'}): ${rerank.error?.message ?? 'using retrieval order'}\n`
-    : rerank?.status === 'skipped'
-      ? `Rerank skipped (${rerank.error?.code ?? 'unknown'}): ${rerank.error?.message ?? 'ranking without a reranker'}\n`
+  const rerankWarning = diagnostics.rerankDegraded
+    ? `Rerank degraded (${rerank?.error?.code ?? 'unknown'}): ${rerank?.error?.message ?? 'using retrieval order'}\n`
+    : diagnostics.rerankSkipped
+      ? `Rerank skipped (${rerank?.error?.code ?? 'unknown'}): ${rerank?.error?.message ?? 'ranking without a reranker'}\n`
       : ''
   const roundWarnings = research?.reranks?.filter(row => row.status === 'degraded' || row.status === 'skipped')
     .map(row => `Round ${row.round} rerank ${row.status} (${row.errorCode ?? 'unknown'})\n`).join('') ?? ''
-  const retrieval = value.retrieval
-  const failures = retrieval ? (['lexical', 'vector'] as const).flatMap(lane => {
-    const status = retrieval[lane]
-    return status.errorCode || (status.attempted && !status.succeeded) ? [`${lane} (${status.errorCode ?? 'failed'})`] : []
-  }) : []
-  const warning = rerankWarning + roundWarnings + (failures.length ? `Retrieval issue with ${failures.join(', ')}\n` : '')
-  return { warning, unavailable: !!retrieval && !retrieval.emptyScope && !retrieval.lexical.succeeded && !retrieval.vector.succeeded }
+  const issues = [
+    ...diagnostics.failedLanes.map(lane => `${lane} (${diagnostics.errorOf(lane) ?? 'failed'})`),
+    ...diagnostics.partialLanes.map(lane => `${lane} (${diagnostics.errorOf(lane)}) partial coverage`),
+  ]
+  const warning = rerankWarning + roundWarnings + (issues.length ? `Retrieval issue with ${issues.join(', ')}\n` : '')
+  return { warning, unavailable: diagnostics.unavailable }
 }
 
 function evidenceText(hit: SearchHit): string {

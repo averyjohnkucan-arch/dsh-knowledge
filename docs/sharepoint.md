@@ -41,7 +41,7 @@ client secret as deployment configuration (or admin panel settings).
     sharepointClientId: ''      # app registration client id
     sharepointClientSecret: ''  # app registration secret (never returned to readers)
     sharepointBaseUrl: ''       # empty = https://graph.microsoft.com/v1.0
-    sharepointTokenUrl: ''      # empty = public-cloud login host
+    sharepointTokenUrl: ''      # empty = login host of sharepointBaseUrl's cloud
 ```
 
 `sharepointBaseUrl` and `sharepointTokenUrl` also make sovereign clouds and

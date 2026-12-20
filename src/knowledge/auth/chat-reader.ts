@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import type { AuthService } from './service.js'
-import { parseCookies, type SessionUser } from './session.js'
+import { singleCookieValue, type SessionUser } from './session.js'
 
 export const CHAT_PROMPT_PATH = '/api/session/prompt'
 const cookieName = 'dsh_kb_chat_reader'
@@ -62,7 +62,7 @@ export function chatReaderCookie(auth: AuthService, sessionToken: string | undef
 }
 
 export function promptReaderCookie(header: string | undefined): string | undefined {
-  const token = parseCookies(header)[cookieName]
+  const token = singleCookieValue(header, cookieName)
   return chatReaderPattern.test(token ?? '') ? token : undefined
 }
 

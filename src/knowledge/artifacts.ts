@@ -272,7 +272,7 @@ export class ArtifactRepository {
   async getJob(baseId: string, documentId: string, replacementHash?: string): Promise<ProcessingJobRecord | undefined> {
     const key = this.key(baseId, documentId)
     const path = this.jobPath(key, replacementHash)
-    await this.jobWrites.get(key)
+    await this.jobWrites.get(key)?.catch(() => {})
     if (this.root === undefined) return this.memoryJobs.get(path)
     try {
       const job = JSON.parse((await this.boundedRead(this.path(path), 1024 * 1024)).toString()) as ProcessingJobRecord

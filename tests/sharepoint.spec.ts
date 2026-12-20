@@ -1448,7 +1448,7 @@ describe('SharePoint Graph vocabulary', () => {
   it.each([SHAREPOINT_MAX_FILE_BYTES, undefined])('retains the previous copy when a download exceeds the cap with size %s', async size => {
     const file = { id: 'item', name: 'sample.md', eTag: 'same', file: {}, size }
     const client = new GraphClient(
-      { tenantId: 'test', clientId: 'client', clientSecret: 'fixture', baseUrl: 'https://graph.test/v1.0' },
+      { tenantId: 'test', clientId: 'client', clientSecret: 'fixture', baseUrl: 'https://graph.test/v1.0', tokenUrl: 'https://graph.test/oauth2/v2.0/token' },
       async input => {
         const url = String(input)
         if (url.includes('/oauth2/')) return Response.json({ access_token: 'fixture', expires_in: 3600 })
@@ -1507,7 +1507,7 @@ describe('SharePoint Graph vocabulary', () => {
 
   it('rejects a download larger than the configured file cap', async () => {
     const client = new GraphClient(
-      { tenantId: 'tenant', clientId: 'client', clientSecret: 'secret', baseUrl: 'https://graph.test/v1.0' },
+      { tenantId: 'tenant', clientId: 'client', clientSecret: 'secret', baseUrl: 'https://graph.test/v1.0', tokenUrl: 'https://graph.test/oauth2/v2.0/token' },
       async (input) => {
         const url = String(input)
         if (url.includes('/oauth2/v2.0/token')) {
@@ -1522,7 +1522,7 @@ describe('SharePoint Graph vocabulary', () => {
   it('retries a transient directory identity lookup on the next permission snapshot', async () => {
     const id = '11111111-1111-1111-1111-111111111111', root = 'https://graph.test/v1.0'
     let tries = 0
-    const client = new GraphClient({ tenantId: 'test', clientId: 'test', clientSecret: 'fixture', baseUrl: root, resolveDirectorySids: true }, async input => {
+    const client = new GraphClient({ tenantId: 'test', clientId: 'test', clientSecret: 'fixture', baseUrl: root, tokenUrl: 'https://graph.test/oauth2/v2.0/token', resolveDirectorySids: true }, async input => {
       const url = String(input)
       if (url.includes('/oauth2/')) return Response.json({ access_token: 'fixture', expires_in: 3600 })
       if (url.endsWith('/permissions')) return Response.json({ value: [{ roles: ['read'], grantedToV2: { user: { id } } }] })
@@ -1542,7 +1542,7 @@ describe('SharePoint Graph vocabulary', () => {
     let lookups = 0
     const checkpoint = vi.fn(async () => {})
     const client = new GraphClient({
-      tenantId: 'test', clientId: 'test', clientSecret: 'test', baseUrl: root, resolveDirectorySids: true,
+      tenantId: 'test', clientId: 'test', clientSecret: 'test', baseUrl: root, tokenUrl: 'https://graph.test/oauth2/v2.0/token', resolveDirectorySids: true,
     }, async input => {
       const url = String(input)
       if (url.includes('/oauth2/')) return Response.json({ access_token: 'test', expires_in: 3600 })
@@ -1672,6 +1672,38 @@ describe('SharePoint Graph vocabulary', () => {
     await expect(client.get(`http://127.0.0.1:${address.port}@evil.example/v1.0/x`)).rejects.toThrow(/configured origin/)
   })
 
+  it('derives the app-only token host from the configured Graph cloud', async () => {
+    // Credentials must not be sent to the public login host when a sovereign
+    // cloud is configured and no explicit token URL was supplied.
+    const urls: string[] = []
+    const fetchImpl = async (input: string | URL | Request) => {
+      urls.push(String(input))
+      return new Response(JSON.stringify({ access_token: 'fixture', expires_in: 3600 }), {
+        status: 200, headers: { 'content-type': 'application/json' },
+      })
+    }
+    for (const baseUrl of [
+      'https://graph.microsoft.us/v1.0',
+      'https://graph.microsoft.com/v1.0',
+    ]) {
+      const client = new GraphClient(
+        { tenantId: 'tenant', clientId: 'client', clientSecret: 'secret', baseUrl }, fetchImpl as typeof fetch)
+      expect(await client.token()).toBe('fixture')
+    }
+    expect(urls).toEqual([
+      'https://login.microsoftonline.us/tenant/oauth2/v2.0/token',
+      'https://login.microsoftonline.com/tenant/oauth2/v2.0/token',
+    ])
+    // A custom/non-catalog Graph host without an explicit tokenUrl must fail
+    // closed instead of silently posting client credentials to the public cloud.
+    const customClient = new GraphClient(
+      { tenantId: 'tenant', clientId: 'client', clientSecret: 'secret', baseUrl: 'https://graph.invalid/v1.0' },
+      fetchImpl as typeof fetch,
+    )
+    await expect(customClient.token()).rejects.toThrow(/sharepointTokenUrl/i)
+    expect(urls).toHaveLength(2)
+  })
+
   it('caches app-only tokens between calls', async () => {
     const { server, seen } = startFakeGraph()
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
@@ -1685,5 +1717,48 @@ describe('SharePoint Graph vocabulary', () => {
     await client.token()
     await client.token()
     expect(seen.tokenRequests).toBe(1)
+  })
+
+  it('rejects cross-cloud token URLs, rejects malformed Graph base URLs, and detects sovereign OneDrive hosts', async () => {
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ access_token: 'fixture', expires_in: 3600 }), {
+      status: 200, headers: { 'content-type': 'application/json' },
+    }))
+    const crossCloud = new GraphClient({
+      tenantId: 'tenant', clientId: 'client', clientSecret: 'secret',
+      baseUrl: 'https://graph.microsoft.us/v1.0',
+      tokenUrl: 'https://login.microsoftonline.com/tenant/oauth2/v2.0/token',
+    }, fetchImpl as unknown as typeof fetch)
+    await expect(crossCloud.token()).rejects.toThrow(/different Microsoft Graph cloud/)
+    // Whitespace-only baseUrl resolves to public cloud and must still reject sovereign tokenUrl.
+    const wsCrossCloud = new GraphClient({
+      tenantId: 'tenant', clientId: 'client', clientSecret: 'secret',
+      baseUrl: '   ',
+      tokenUrl: 'https://login.microsoftonline.us/tenant/oauth2/v2.0/token',
+    }, fetchImpl as unknown as typeof fetch)
+    await expect(wsCrossCloud.token()).rejects.toThrow(/different Microsoft Graph cloud/)
+    expect(fetchImpl).not.toHaveBeenCalled()
+
+    const malformed = new GraphClient({
+      tenantId: 'tenant', clientId: 'client', clientSecret: 'secret',
+      baseUrl: 'not-a-valid-url',
+      tokenUrl: 'https://login.microsoftonline.com/tenant/oauth2/v2.0/token',
+    }, fetchImpl as unknown as typeof fetch)
+    await expect(malformed.token()).rejects.toThrow(/Invalid SharePoint/)
+
+    const sovereignFetch = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input)
+      if (url.includes('/oauth2/v2.0/token')) return Response.json({ access_token: 'tok', expires_in: 3600 })
+      if (url.includes('/sites/')) return url.includes('/drive')
+        ? Response.json({ id: 'b!drv', driveType: 'business' })
+        : Response.json({ id: 'site-1' })
+      return Response.json({})
+    })
+    const gov = new GraphClient({
+      tenantId: 'tenant', clientId: 'client', clientSecret: 'secret',
+      baseUrl: 'https://graph.microsoft.us/v1.0',
+    }, sovereignFetch as unknown as typeof fetch)
+    expect((await gov.resolveDrive('https://agency-my.sharepoint.us/personal/alice')).oneDrive).toBe(true)
+    expect((await gov.resolveDrive('https://agency-my.sharepoint-mil.us/personal/bob')).oneDrive).toBe(true)
+    expect((await gov.resolveDrive('https://agency-my.sharepoint.cn/personal/chen')).oneDrive).toBe(true)
   })
 })

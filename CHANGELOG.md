@@ -346,12 +346,6 @@ The combined plugin, standalone indexer and chat bridge now build from one check
   lanes versus 1,065 with four lanes and 786 on one int8 iGPU worker.
 - Tests: 884 passing, 7 skipped.
 
-# Changelog
-
-## 3.0.0-rc.2 — Release review revisions
-
-[Release notes](docs/releases/v3.0.0-rc.2.md) cover PDF ingestion, large-library retrieval, research, packaging and deployment changes.
-
 ## 0.9.13
 
 - Multi-lane local embeddings: `localEmbeddingDevice: auto` now runs an Intel iGPU worker, an NPU worker, and configurable CPU workers from one shared queue. Faster lanes naturally take more batches; single-text queries prefer the NPU. Failed lanes are disabled and their in-flight texts requeued once.

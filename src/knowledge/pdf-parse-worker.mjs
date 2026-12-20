@@ -64,16 +64,22 @@ function rasterCoverage([x0, y0, x1, y1]) {
         }
       }
     },
+    fraction() {
+      return cells / (n * n)
+    },
+    covers(px, py) {
+      if (!mask) return false
+      const gx = Math.floor(((px - x0) / (x1 - x0)) * n)
+      const gy = Math.floor(((py - y0) / (y1 - y0)) * n)
+      return gx >= 0 && gx < n && gy >= 0 && gy < n && mask[gy * n + gx] === 1
+    },
     requiresOcr(text) {
       if (!painted || !text) return painted
       if (cells < 0.20*n*n) return false
-      // A page-sized scan still needs OCR underneath a footer or watermark.
+      if (cells >= 0.55*n*n) return true
       // A smaller illustration beside several distinct lines of native prose
       // need not turn a readable page into a failed, empty OCR result.
-      const lines = new Set(text.split(/\r?\n/).map(line => line.trim()).filter(line => line.length >= 20))
-      // A searchable facsimile can have a page-sized image underneath
-      // the transcription. Repeated watermark lines still count only once.
-      return lines.size < 4
+      return sparseNative(text)
     },
   }
 }
@@ -137,8 +143,15 @@ function vectorInk(bounds, text) {
     const l = Math.max(a,x0), r = Math.min(c,x1), t = Math.max(b,y0), end = Math.min(d,y1)
     if (!(r > l && end > t)) return
     if (!text) { required = true; return }
-    letters.path(walker => path.walk(walker), ctm)
-    required = letters.present()
+    // A dense native text layer is authoritative. Countless ordinary forms,
+    // forms with checkbox glyphs, figures and legal opinions draw glyph-sized
+    // vector decoration beside fully selectable prose. Those contours are not
+    // evidence that text is missing. Only look for outlined lettering when the
+    // page's own text layer is too sparse to trust.
+    if (!dense) {
+      letters.path(walker => path.walk(walker), ctm)
+      required = letters.present()
+    }
   }
   return { fields: {
     fillPath: (path, _evenOdd, ...args) => draw(path, null, ...args),
@@ -207,6 +220,68 @@ function blankRasterPage(lib, page, denseNative = false, hasNative = false) {
   finally { device?.destroy(); thumb?.destroy() }
 }
 
+// Distinguish a searchable facsimile (whose OCR text layer already covers the
+// printed lines of a page-sized raster) from a header-only scan (where four or
+// more selectable header lines leave the scanned body unmasked).
+function hasUnmaskedRasterInk(lib, page, lineBoxes, coverage) {
+  const [x0, y0, x1, y1] = page.getBounds()
+  const span = Math.max(x1 - x0, y1 - y0)
+  const scale = 256 / span
+  if (!Number.isFinite(scale) || scale <= 0) return true
+  let thumb
+  try {
+    thumb = page.toPixmap(lib.Matrix.scale(scale, scale), lib.ColorSpace.DeviceGray, false)
+    const w = thumb.getWidth(), h = thumb.getHeight(), pixels = thumb.getPixels()
+    if (!(w > 0 && h > 0)) return true
+    const masked = new Uint8Array(w * h)
+    for (const [lx0, ly0, lx1, ly1] of lineBoxes) {
+      const minor = Math.max(1, Math.min(lx1 - lx0, ly1 - ly0))
+      const pad = Math.min(24, Math.max(5, minor * 0.5))
+      const ax = Math.max(0, Math.floor((lx0 - pad - x0) * scale))
+      const bx = Math.min(w - 1, Math.ceil((lx1 + pad - x0) * scale))
+      const ay = Math.max(0, Math.floor((ly0 - pad - y0) * scale))
+      const by = Math.min(h - 1, Math.ceil((ly1 + pad - y0) * scale))
+      for (let y = ay; y <= by; y++) {
+        for (let x = ax; x <= bx; x++) masked[y * w + x] = 1
+      }
+    }
+    const mx = Math.ceil(w * 0.04), my = Math.ceil(h * 0.04)
+    const hist = new Uint32Array(256)
+    let total = 0
+    for (let y = my; y < h - my; y++) {
+      const py = y0 + (y + 0.5) / scale
+      for (let x = mx; x < w - mx; x++) {
+        if (masked[y * w + x]) continue
+        if (!coverage.covers(x0 + (x + 0.5) / scale, py)) continue
+        hist[pixels[y * w + x]]++
+        total++
+      }
+    }
+    if (!total) return false
+    let acc = 0, bg = 255
+    for (let v = 0; v < 256; v++) {
+      acc += hist[v]
+      if (acc >= total * 0.85) { bg = v; break }
+    }
+    const thresh = Math.max(0, bg - 45)
+    let dark = 0, inkRows = 0, edges = 0
+    for (let y = my; y < h - my; y++) {
+      const py = y0 + (y + 0.5) / scale
+      let rowDark = 0, rowEdges = 0, prevDark = false
+      for (let x = mx; x < w - mx; x++) {
+        const active = !masked[y * w + x] && coverage.covers(x0 + (x + 0.5) / scale, py)
+        if (!active) { prevDark = false; continue }
+        const isDark = pixels[y * w + x] < thresh
+        if (isDark) { dark++; rowDark++ }
+        if (isDark !== prevDark) { rowEdges++; prevDark = isDark }
+      }
+      if (rowDark >= 3 && rowEdges >= 6) { inkRows++; edges += rowEdges }
+    }
+    return inkRows >= 2 && edges >= 32 && dark >= 40
+  } catch { return true }
+  finally { thumb?.destroy() }
+}
+
 async function inspectPages(data) {
   if (!hasPdfHeader(data)) throw new Error('Invalid PDF')
   const lib = await import('mupdf')
@@ -222,7 +297,11 @@ async function inspectPages(data) {
       try {
         const structured = page.toStructuredText('preserve-whitespace,clip=no')
         let text
-        try { text = structured.asText().trim() } finally { structured.destroy() }
+        const lineBoxes = []
+        try {
+          text = structured.asText().trim()
+          structured.walk({ beginLine(bbox) { lineBoxes.push(bbox) } })
+        } finally { structured.destroy() }
         const coverage = rasterCoverage(page.getBounds())
         const drawings = vectorInk(page.getBounds(), text)
         const device = new lib.Device({
@@ -230,9 +309,20 @@ async function inspectPages(data) {
           ...drawings.fields,
         })
         try { page.run(device, lib.Matrix.identity); device.close() } finally { device.destroy() }
-        const scan = drawings.requiresOcr() || (coverage.requiresOcr(text) && !blankRasterPage(lib, page, !!text && !sparseNative(text), !!text))
+        const denseNative = !!text && !sparseNative(text)
+        let unmappedRaster = false
+        let rasterScan = false
+        if (coverage.requiresOcr(text) && !blankRasterPage(lib, page, denseNative, !!text)) {
+          if (denseNative && coverage.fraction() >= 0.55) {
+            unmappedRaster = hasUnmaskedRasterInk(lib, page, lineBoxes, coverage)
+            rasterScan = unmappedRaster
+          } else {
+            rasterScan = true
+          }
+        }
+        const scan = drawings.requiresOcr() || rasterScan
         if (scan) scanned.push(i)
-        pages.push({ text, scan })
+        pages.push(unmappedRaster ? { text, scan, unmappedRaster: true } : { text, scan })
       } finally { page.destroy() }
     }
     // A scan-only PDF avoids spending GPU time on the surrounding native
@@ -297,7 +387,7 @@ async function legacyPages(data) {
         }
         else if (((op <= 21 && op >= 20 && stroke) || (op >= 22 && op <= 23 && fill) || (op >= 24 && op <= 27 && (stroke || fill)) || op === 62)) {
           if (!text) scan = true
-          else if (!scan) {
+          else if (!scan && sparseNative(text)) {
             for (const shape of shapes) letters.path(walker => {
               let j = 0
               for (const kind of shape.ops) {
@@ -324,11 +414,16 @@ async function legacyPages(data) {
   }
 }
 
+const DETERMINISTIC_PDF_ERRORS = new Set(['Invalid PDF', 'Password required', 'PDF contains no pages'])
+
 parentPort?.on('message', async message => {
   if (message?.type === 'shutdown') { process.exit(0); return }
   const { id, data } = message
   try {
-    const result = await inspectPages(data).catch(() => legacyPages(data))
+    const result = await inspectPages(data).catch(error => {
+      if (error instanceof Error && DETERMINISTIC_PDF_ERRORS.has(error.message)) throw error
+      return legacyPages(data)
+    })
     parentPort.postMessage({ id, ok: true, ...result }, result.scannedSubset ? [result.scannedSubset.buffer] : [])
   } catch (error) {
     parentPort.postMessage({ id, ok: false, error: error instanceof Error ? error.message : String(error) })

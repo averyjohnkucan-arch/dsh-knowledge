@@ -74,20 +74,45 @@ function normalizedLine(text: string): string {
   return foldCitationWhitespace(normalizeCitationGlyphs(text)).trim()
 }
 
+function isVerticalLine(line: PdfTextLine): boolean {
+  return line.h > line.w * 1.5 && normalizedLine(line.text).length >= 2
+}
+
 // OCR text layers can have taller glyph boxes than the spacing between
-// rows. Share the overlap with the row above so its commas and descenders
-// are not highlighted. Only consider nearby, horizontally overlapping runs.
+// rows. Share the overlap with the neighboring row so its commas and descenders
+// are not highlighted. Support both horizontal lines and 90°/270° vertical lines.
 function separateRows(box: CitationRect, lines: PageLine[], index: number, page: PdfPageText): CitationRect {
+  const vertical = isVerticalLine(lines[index]!.line)
   let inset = 0
+  let insetLeft = 0
+  let insetRight = 0
   // A printed row can be composed of several runs. Keep the work bounded
   // on pages containing thousands of cells or repeated search matches.
   for (let i = index - 1; i >= 0 && i >= index - 8; i--) {
+    if (isVerticalLine(lines[i]!.line) !== vertical) continue
     const previous = lineRect(lines[i]!.line, page)
-    if (!previous || previous.y >= box.y || previous.x >= box.x + box.w || previous.x + previous.w <= box.x) continue
+    if (!previous) continue
+    if (vertical) {
+      if (previous.y >= box.y + box.h || previous.y + previous.h <= box.y) continue
+      if (previous.x < box.x) {
+        const overlap = previous.x + previous.w - box.x
+        if (overlap > 0 && overlap < Math.min(previous.w, box.w) / 2) insetLeft = Math.max(insetLeft, overlap / 2)
+      } else {
+        const overlap = box.x + box.w - previous.x
+        if (overlap > 0 && overlap < Math.min(previous.w, box.w) / 2) insetRight = Math.max(insetRight, overlap / 2)
+      }
+      continue
+    }
+    if (previous.y >= box.y || previous.x >= box.x + box.w || previous.x + previous.w <= box.x) continue
     const overlap = previous.y + previous.h - box.y
     if (overlap > 0 && overlap < Math.min(previous.h, box.h) / 2) inset = Math.max(inset, overlap / 2)
   }
-  return inset ? { ...box, y: box.y + inset, h: box.h - inset } : box
+  if (vertical) {
+    if (!insetLeft && !insetRight) return box
+    return { ...box, x: box.x + insetLeft, w: Math.max(0, box.w - insetLeft - insetRight) }
+  }
+  if (!inset) return box
+  return { ...box, y: box.y + inset, h: box.h - inset }
 }
 
 // A citation often ends halfway across a printed line. Compute its union
@@ -178,13 +203,19 @@ export function matchCitation(page: PdfPageText, chunkText: string | undefined, 
     if (!text) continue
     if (previous) {
       // Native extractors may split a single printed row into several runs.
-      const overlap = Math.min(previous.y + previous.h, l.y + l.h) - Math.max(previous.y, l.y)
-      // The built-in extractor puts each PDF table cell on a line. Keep
-      // that boundary between widely separated columns, even on the same
-      // baseline. Nearby numeric runs may instead be a grouped amount.
-      const gap = Math.max(l.x - previous.x - previous.w, previous.x - l.x - l.w)
-      const sameRow = overlap > Math.min(previous.h, l.h) / 2
-      parts.push(sameRow && gap <= 1.5 * Math.max(previous.h, l.h) ? ' ' : '\n')
+      // Handle 90°/270° rotated vertical runs (stacked along x) separately from
+      // horizontal runs (stacked along y).
+      const vertical = isVerticalLine(previous) && isVerticalLine(l)
+      const overlap = vertical
+        ? Math.min(previous.x + previous.w, l.x + l.w) - Math.max(previous.x, l.x)
+        : Math.min(previous.y + previous.h, l.y + l.h) - Math.max(previous.y, l.y)
+      const gap = vertical
+        ? Math.max(l.y - previous.y - previous.h, previous.y - l.y - l.h)
+        : Math.max(l.x - previous.x - previous.w, previous.x - l.x - l.w)
+      const thicknessMin = vertical ? Math.min(previous.w, l.w) : Math.min(previous.h, l.h)
+      const thicknessMax = vertical ? Math.max(previous.w, l.w) : Math.max(previous.h, l.h)
+      const sameRow = overlap > thicknessMin / 2
+      parts.push(sameRow && gap <= 1.5 * thicknessMax ? ' ' : '\n')
     }
     parts.push(text)
     previous = l

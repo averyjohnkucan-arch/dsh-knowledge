@@ -40,45 +40,67 @@ async function verifyFile(path, asset, signal) {
   await pipeline(createReadStream(path), verify, { signal });
 }
 
+function waitForPending(promise, signal) {
+  signal?.throwIfAborted();
+  const settled = promise.then(() => {}, () => {});
+  if (!signal) return settled;
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    if (signal.aborted) { onAbort(); return; }
+    signal.addEventListener('abort', onAbort, { once: true });
+    settled.then(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    });
+  });
+}
+
 export function weightStore(stateDir) {
   const installed = join(stateDir, 'models');
   const pending = new Map();
   return async (asset, signal) => {
-    const previous = pending.get(asset.sha256);
-    if (previous) { await previous; }
-    const path = join(installed, asset.sha256);
-    const stage = async () => {
-      await mkdir(installed, { recursive: true, mode: 0o700 });
-      try {
-        await verifyFile(path, asset, signal);
-        return path;
-      } catch (err) {
-        if (err.code !== 'ENOENT') throw err;
+    while (true) {
+      signal?.throwIfAborted();
+      const previous = pending.get(asset.sha256);
+      if (previous) {
+        await waitForPending(previous, signal);
+        continue;
       }
-      const temporary = `${path}.${randomUUID()}.part`;
-      try {
-        let source;
-        if (asset.file) source = createReadStream(asset.file);
-        else {
-          const response = await fetch(asset.url, { signal, redirect: 'error' });
-          if (!response.ok || !response.body) {
-            await response.body?.cancel();
-            throw Error('Approved weight download failed');
-          }
-          source = Readable.fromWeb(response.body);
+      signal?.throwIfAborted();
+      const path = join(installed, asset.sha256);
+      const stage = async () => {
+        await mkdir(installed, { recursive: true, mode: 0o700 });
+        try {
+          await verifyFile(path, asset, signal);
+          return path;
+        } catch (err) {
+          if (err.code !== 'ENOENT') throw err;
         }
-        await pipeline(source, verifier(asset), createWriteStream(temporary, { flags: 'wx', mode: 0o600 }), { signal });
-        await chmod(temporary, 0o400);
-        await rename(temporary, path);
-        return path;
-      } finally {
-        await rm(temporary, { force: true });
+        const temporary = `${path}.${randomUUID()}.part`;
+        try {
+          let source;
+          if (asset.file) source = createReadStream(asset.file);
+          else {
+            const response = await fetch(asset.url, { signal, redirect: 'error' });
+            if (!response.ok || !response.body) {
+              await response.body?.cancel();
+              throw Error('Approved weight download failed');
+            }
+            source = Readable.fromWeb(response.body);
+          }
+          await pipeline(source, verifier(asset), createWriteStream(temporary, { flags: 'wx', mode: 0o600 }), { signal });
+          await chmod(temporary, 0o400);
+          await rename(temporary, path);
+          return path;
+        } finally {
+          await rm(temporary, { force: true });
+        }
+      };
+      const result = stage();
+      pending.set(asset.sha256, result);
+      try { return await result; } finally {
+        if (pending.get(asset.sha256) === result) pending.delete(asset.sha256);
       }
-    };
-    const result = stage();
-    pending.set(asset.sha256, result);
-    try { return await result; } finally {
-      if (pending.get(asset.sha256) === result) pending.delete(asset.sha256);
     }
   };
 }

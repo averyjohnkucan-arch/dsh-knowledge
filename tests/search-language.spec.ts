@@ -72,6 +72,20 @@ it.each([false, true])('finds separated Chinese terms within scope and respects 
   expect(result.total).toBe(1)
 })
 
+it.each([false, true])('excludes competing acronym comparisons only with evidence for both requested sides (SQLite %s)', async sqlite => {
+  const { search } = await fixture([
+    row('a', 'QA is approved.'), row('b', 'QC is denied.'),
+    row('other', 'QA vs HR training.'), row('reverse', 'HR versus QC dates.'),
+    row('both', 'QA vs HR also covers QC escalation.'),
+  ], sqlite)
+  for (const query of ['QA vs QC', 'qc vs. qa', 'QA versus QC']) {
+    const result = await search().search({ query, baseId: 'library', topK: 10 })
+    expect(result.hits.map(hit => hit.docId).sort(), query).toEqual(['a', 'b', 'both'])
+  }
+  const fallback = await fixture([row('only', 'QA vs HR training.')], sqlite)
+  expect((await fallback.search().search({ query: 'QA vs QC' })).hits.map(h => h.docId)).toEqual(['only'])
+})
+
 it.each([false, true])('requires a short priority code without capturing its longer variants (SQLite %s)', async sqlite => {
   const { search } = await fixture([
     row('target', '出现p2优先级的事件由负责人处理'), row('suffix', 'P20 事件'),

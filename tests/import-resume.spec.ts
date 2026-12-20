@@ -963,8 +963,10 @@ describe('directory import resume', () => {
     const recovery = internal.queueResumePass()
     try {
       await waitFor(() => first.service.directoryImportStatus(jobId)?.done === false)
+      const live = first.service.directoryImportStatus(jobId)!
       expect(await first.service.pipelineSnapshot(base.id)).toMatchObject({
-        scanning: { done: false, total: 0, unit: 'items' }, import: { total: 0, done: false },
+        scanning: { done: false, total: live.total, unit: 'items' },
+        import: { total: live.total, done: false },
       })
     } finally { release(); await recovery }
     expect(await first.service.pipelineSnapshot(base.id)).toMatchObject({ scanning: { done: false, unit: 'items' } })
@@ -2400,4 +2402,135 @@ describe('directory import resume', () => {
     expect(await pendingRecords()).not.toContain(`${slowJob.jobId}.json`)
     await waitFor(() => service.importJobs().every(job => job.done))
   }, 30_000)
+
+  it('admits async tree imports without blocking on an active library scan, deduplicates identical paths, and cancels queued jobs', async () => {
+    const dirA = join(home, 'async-a')
+    const dirB = join(home, 'async-b')
+    await writeSourceFile(dirA, 'one.md', '# A1')
+    await writeSourceFile(dirB, 'one.md', '# B1')
+    const { service } = await mountService({ importConcurrency: 1 } as Partial<Config>)
+    await waitForBootResumePass()
+    const base = await service.createBase({ name: 'async-queue' })
+    const internal = service as unknown as { ingestPathFile(...args: unknown[]): Promise<unknown> }
+    const origIngest = internal.ingestPathFile.bind(internal)
+    let releaseFirst!: () => void
+    let markFirstEntered!: () => void
+    const firstEntered = new Promise<void>(r => { markFirstEntered = r })
+    const holdFirst = new Promise<void>(r => { releaseFirst = r })
+    let held = false
+    const spy = vi.spyOn(internal, 'ingestPathFile').mockImplementation(async (...args: unknown[]) => {
+      if (!held) {
+        held = true
+        markFirstEntered()
+        await holdFirst
+      }
+      return origIngest(...args)
+    })
+    try {
+      const first = await service.startDirectoryTreeImport(base.id, dirA, 'operator')
+      await firstEntered
+      // Second distinct directory on the same library MUST admit immediately while first holds the scan lock.
+      const t0 = Date.now()
+      const second = await service.startDirectoryTreeImport(base.id, dirB, 'operator')
+      expect(Date.now() - t0).toBeLessThan(2000)
+      expect(second.jobId).not.toBe(first.jobId)
+      expect(service.directoryImportStatus(second.jobId)).toMatchObject({ done: false, status: 'queued' })
+      // Duplicate submission for the exact same (baseId, path) deduplicates to the queued job.
+      const dup = await service.startDirectoryTreeImport(base.id, dirB, 'operator')
+      expect(dup).toEqual(second)
+      // Cancelling the queued job retires it before it ever scans.
+      await service.cancelDirectoryImport(second.jobId)
+      expect(await pendingRecords()).not.toContain(`${second.jobId}.json`)
+      releaseFirst()
+      await waitFor(() => service.directoryImportStatus(first.jobId)?.done === true)
+      await waitFor(() => service.directoryImportStatus(second.jobId)?.done === true)
+      expect(service.directoryImportStatus(second.jobId)).toMatchObject({ done: true, cancelled: true })
+    } finally {
+      releaseFirst?.()
+      spy.mockRestore()
+    }
+  })
+
+  it('keeps live and cancelled tree import counters consistent across status, imports list, and pipeline snapshot', async () => {
+    const dir = join(home, 'tree-counters')
+    await writeSourceFile(dir, '01.md', '# First')
+    await writeSourceFile(dir, '02.md', '# Second')
+    await writeSourceFile(dir, '03.md', '# Third')
+    const { service } = await mountService({ importConcurrency: 1 } as Partial<Config>)
+    await waitForBootResumePass()
+    const base = await service.createBase({ name: 'tree-counters' })
+    const internal = service as unknown as { ingestPathFile(...args: unknown[]): Promise<unknown> }
+    const origIngest = internal.ingestPathFile.bind(internal)
+    let calls = 0
+    let markSecond!: () => void
+    let releaseSecond!: () => void
+    const secondReached = new Promise<void>(r => { markSecond = r })
+    const holdSecond = new Promise<void>(r => { releaseSecond = r })
+    const spy = vi.spyOn(internal, 'ingestPathFile').mockImplementation(async (...args: unknown[]) => {
+      calls++
+      if (calls === 2) {
+        markSecond()
+        await holdSecond
+      }
+      return origIngest(...args)
+    })
+    try {
+      const { jobId } = await service.startDirectoryTreeImport(base.id, dir, 'operator')
+      await secondReached
+      const status = service.directoryImportStatus(jobId)!
+      const listed = service.importJobs().find(j => j.jobId === jobId)!
+      const pipeline = await service.pipelineSnapshot(base.id) as { import: { total: number; imported: number } }
+      expect(status.total).toBeGreaterThan(0)
+      expect(listed.total).toBe(status.total)
+      expect(listed.imported).toBe(status.imported)
+      expect(pipeline.import.total).toBe(status.total)
+      expect(pipeline.import.imported).toBe(status.imported)
+      await service.cancelDirectoryImport(jobId)
+      releaseSecond()
+      await waitFor(() => service.directoryImportStatus(jobId)?.done === true)
+      // Final counts must NOT snap back to 0/0 after cancel!
+      const finalStatus = service.directoryImportStatus(jobId)!
+      expect(finalStatus.cancelled).toBe(true)
+      expect(finalStatus.total).toBeGreaterThanOrEqual(status.total)
+      expect(finalStatus.imported).toBeGreaterThanOrEqual(1)
+    } finally {
+      releaseSecond?.()
+      spy.mockRestore()
+    }
+  })
+
+  it('hydrates persisted jobs before HTTP opens (zero 404 window) and purges jobs/resume records on deleteBase', async () => {
+    const dir = join(home, 'hydrate-tree')
+    await writeSourceFile(dir, 'a.md', '# Hydrate')
+    const first = await mountService()
+    await waitForBootResumePass()
+    const base = await first.service.createBase({ name: 'hydrate' })
+    const { sourceId } = await first.service.importDirectoryTree(base.id, dir)
+    const jobId = randomUUID()
+    await records().remember({ jobId, baseId: base.id, kind: 'tree', path: await realpath(dir), sourceId })
+    await first.fiber.dispose()
+
+    // Pause recovery queue so we observe state immediately after whenReady() (before recovery starts).
+    const proto = KnowledgeService.prototype as unknown as { queueResumePass(): Promise<void> }
+    let releaseQueue!: () => void
+    const queueGate = new Promise<void>(r => { releaseQueue = r })
+    const origQueue = proto.queueResumePass
+    const spy = vi.spyOn(proto, 'queueResumePass').mockImplementation(function (this: KnowledgeService) {
+      return queueGate.then(() => origQueue.call(this))
+    })
+    try {
+      const second = await mountService()
+      // Immediately on ready (before queueResumePass has run), job is already visible (no 404 window)!
+      expect(second.service.directoryImportStatus(jobId)).toMatchObject({ baseId: base.id, done: false, status: 'queued' })
+      expect(second.service.importJobs().find(j => j.jobId === jobId)).toMatchObject({ jobId, done: false, status: 'queued' })
+      // Deleting the base marks jobs cancelled/prunable and deletes persisted resume records.
+      await second.service.deleteBase(base.id)
+      expect(second.service.directoryImportStatus(jobId)).toMatchObject({ cancelled: true, done: true, retainResumeRecord: false })
+      expect(await pendingRecords()).not.toContain(`${jobId}.json`)
+      releaseQueue()
+    } finally {
+      releaseQueue?.()
+      spy.mockRestore()
+    }
+  })
 })

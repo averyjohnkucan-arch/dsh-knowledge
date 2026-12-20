@@ -8,7 +8,7 @@
 import type { KnowledgeChunk, SearchMode } from './types.js'
 import { isShortCode, rankedQueryWords } from './lexical-query.js'
 import { refinePassages } from './han-relevance.js'
-import { coverComparison } from './comparison.js'
+import { comparisonSubjects, coverComparison } from './comparison.js'
 import { containsStrictIdentifier, extractStrictIdentifiers, identifierFragments, rankingIdentifiers } from './identifier.js'
 
 /** The search/embedding text of a chunk: context (title/heading path) + body. */
@@ -265,13 +265,18 @@ export function rankWithLanes(query: string, candidates: readonly RankableChunk[
     const identifiers = rankingIdentifiers(query, allIdentifiers)
     const fragments = identifierFragments(allIdentifiers)
     const codes = queryTokens.filter(term => isShortCode(term) && !fragments.has(term))
+    const subjects = comparisonSubjects(query)
     const scorer = buildBm25(candidates)
     for (const candidate of candidates) {
-      if (codes.length && !scorer.score(candidate.id, codes)) continue
+      if (codes.length && subjects.length > 1) {
+        if (!subjects.some(subject => subject.matches(candidate.text))) continue
+      } else if (codes.length && !scorer.score(candidate.id, codes)) {
+        continue
+      }
       const score = normalizeBm25(scorer.score(candidate.id, queryTokens))
       if (score > 0) lexical.set(candidate.id, score)
     }
-    if (lexical.size > 1 && (identifiers.length || codes.length > 1 || /[\p{Script=Han}_]/u.test(query))) {
+    if (lexical.size > 1 && (identifiers.length || codes.length > 1 || subjects.length > 1 || /[\p{Script=Han}_]/u.test(query))) {
       const ordered = candidates.filter(c => lexical.has(c.id))
         .map(c => ({ id: c.id, text: c.text, score: lexical.get(c.id)! }))
         .sort((a, b) => b.score - a.score)

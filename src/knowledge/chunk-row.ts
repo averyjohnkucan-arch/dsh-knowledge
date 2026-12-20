@@ -34,7 +34,8 @@ export function decodeEmbedding(blob: Buffer | null | undefined): number[] | und
 /** Decode an embedding BLOB straight into a Float32Array (cache path). */
 export function decodeEmbeddingFloat32(blob: Buffer | null | undefined): Float32Array | undefined {
   if (!blob?.byteLength || blob.byteLength % 4) return undefined
-  return new Float32Array(blob.buffer, blob.byteOffset, blob.byteLength / 4)
+  const aligned = blob.byteOffset % 4 ? Uint8Array.from(blob) : blob
+  return new Float32Array(aligned.buffer, aligned.byteOffset, aligned.byteLength / 4)
 }
 
 /**

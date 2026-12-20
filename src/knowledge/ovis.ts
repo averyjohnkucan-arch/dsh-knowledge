@@ -157,6 +157,7 @@ class OvisWorker {
       const error = new Error('OvisOCR3 worker exited')
       this.failed ??= error
       this.failAll(error)
+      if (this.rpcDirectory) void rm(this.rpcDirectory, { recursive: true, force: true }).catch(() => {})
     })
     this.child.on('error', (error) => {
       this.failed ??= error
@@ -242,7 +243,7 @@ class OvisWorker {
       clearTimeout(timer)
       signal?.removeEventListener('abort', cancel)
       this.pending.delete(id)
-      await rm(directory, { recursive: true, force: true })
+      await rm(directory, { recursive: true, force: true }).catch(() => {})
     }
   }
 
@@ -280,7 +281,7 @@ class OvisWorker {
       rows.some(row => !row || !Number.isInteger(row.page) || row.page! < 1 || row.page! > rows.length ||
         ((pending.force || pending.required.has(row.page!)) && !verified(row)) ||
         typeof row.text !== 'string' || (row.finish_reason !== undefined && row.finish_reason !== 'stop') ||
-        (!row.text.trim() && !(row.method === 'native_pdf' && row.finish_reason === 'stop'))) ||
+        (!row.text.trim() && !(row.finish_reason === 'stop' && (row.method === 'native_pdf' || (!pending.force && !pending.required.has(row.page!)))))) ||
       new Set(rows.map(row => row.page)).size !== rows.length) {
       throw new Error('OCR returned incomplete or invalid page results')
     }
@@ -431,6 +432,7 @@ export async function ovisOcrPdfPages(bytes: Uint8Array, signal?: AbortSignal, r
     // Keep certified blank pages until the parser checks the source page count.
     return result.pages.map(row => ({ ...row, text: row.text.trim() })).sort((a, b) => a.page - b.page)
   } catch (error) {
+    signal.throwIfAborted()
     // Do NOT dispose the shared worker here: a document-level failure (an
     // engine error result, a parse issue) leaves the child alive, and killing
     // it would fail every queued document too. Only a worker the retry helper
@@ -453,7 +455,7 @@ export async function ovisOcrPdfPages(bytes: Uint8Array, signal?: AbortSignal, r
       // Never pin an unverified allocation after an engine failure.
       const delay = currentAllocation() === 'unknown' ? 30_000 : ocrIdleMs()
       if (delay > 0) {
-        ownerState.idleRelease = setTimeout(() => { void disposeOvis().catch(reportOcrStopError) }, delay)
+        ownerState.idleRelease = setTimeout(() => { void retireIdleOvis().catch(reportOcrStopError) }, delay)
         ownerState.idleRelease.unref()
       }
     }
@@ -479,6 +481,16 @@ export async function releaseIdleOvisForEmbedding(stillNeeded: () => boolean): P
   } finally { unlock() }
 }
 
+async function retireIdleOvis(): Promise<void> {
+  const ownerState = nativeState(OvisWorkers)
+  if (ownerState.activeRequests || gpuRequests || gpuActive || ownerState.changing) return
+  const unlock = await gpuSlot.acquire(1)
+  try {
+    if (ownerState.activeRequests || gpuRequests || gpuActive || ownerState.changing) return
+    await releaseResidentEngine()
+  } finally { unlock() }
+}
+
 export async function disposeOvis(): Promise<void> {
   const ownerState = nativeState(OvisWorkers)
   ownerState.generation++
@@ -495,7 +507,7 @@ async function releaseResidentEngine(): Promise<void> {
   const current = ownerState.worker
   if (current) await retire(current)
   await drainOcr()
-  if (lease?.owner === ownerState && gpuEngine === lease && !ownerState.worker) {
+  if (lease?.owner === ownerState && gpuEngine === lease && !ownerState.worker && !gpuActive) {
     gpuEngine = undefined
     releaseIfCold()
     if (!gpuActive) publishActivity(false, 'cold')

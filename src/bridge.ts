@@ -455,9 +455,10 @@ export function registerBridge(ctx: Context, socket: IndexEndpoint, origin: stri
     return decision
   })
   if (grounded || splitChatReaderRequired()) {
+    const researchOnly = process.env.DSH_KNOWLEDGE_RESEARCH_ONLY === '1'
     ctx.systemPrompt.section({
       name: 'knowledge:usage', order: 110, interpolate: false,
-      text: grounded ? groundedInstructions : knowledgeInstructions(),
+      text: grounded ? groundedInstructions : knowledgeInstructions(undefined, { researchOnly }),
     })
   } else {
     // Legacy private profiles resolve the current selection on each assembly.
@@ -476,8 +477,15 @@ export function registerBridge(ctx: Context, socket: IndexEndpoint, origin: stri
       topK: { type: 'number', description: '1–8 passages.' } },
     output,
     async execute(args, exec) {
+      let topK: number | undefined
+      if (args.topK !== undefined) {
+        if (typeof args.topK !== 'number' || !Number.isFinite(args.topK)) {
+          return { text: 'Invalid topK: provide a number between 1 and 8.' }
+        }
+        topK = Math.max(1, Math.min(8, Math.trunc(args.topK)))
+      }
       return { text: String(await lookup(exec.agent?.id ?? '', exec.signal, { kind: 'search', query: args.query,
-        topK: args.topK, baseIds: modelSearchScope(args.baseId, args.baseIds) })) }
+        topK, baseIds: modelSearchScope(args.baseId, args.baseIds) })) }
     },
   }))
   ctx.tools.register(defineTool({

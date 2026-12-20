@@ -46,18 +46,22 @@ const unitPower = /(?:\d+|\s*(?:[⁺⁻]\s*)?[⁰¹²³⁴⁵⁶⁷⁸⁹]+|\s*(
 // together without treating the following prose as more of the same unit.
 const unsegmented = /[\p{Script=Han}\p{Script=Katakana}\p{Script=Hiragana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u.source
 // A multiplier and its following unit belong to the same quantity.
-const hanScale = /[十百千万萬亿億兆]{1,4}/u.source
-const simpleUnit = /(?:平方|立方)?(?:千米|厘米|毫米|微米|纳米|公里|公尺|米)|公斤|千克|毫克|微克|克|公吨|吨|噸|斤|磅|毫升|公升|升|小时|小時|分钟|分鐘|毫秒|秒|天|日|月|年|周|週|摄氏度|華氏度|攝氏度|华氏度|度|千瓦时|千瓦|瓦|毫安|安培|伏特|美元|港元|澳元|欧元|歐元|加元|日元|人民币|人民幣|元|倍|件|人|ミリ|キロ/u.source
-const countedDuration = /(?:个|個)?(?:工作日|工作天|工作小时|工作小時|自然日|日历日|日曆日|交易日|营业日|營業日|星期|月|季度|小时|小時|星期天)/u.source
-const unitName = '(?:' + countedDuration + '|' + hanScale + '\\s*(?:' + simpleUnit + ')?|' + simpleUnit + ')'
+const hanScale = /(?:(?!千瓦时)[十百千万萬亿億兆]){1,4}/u.source
+const simpleUnit = /(?:平方|立方)(?:千米|厘米|毫米|微米|纳米|公里|公尺|米)|厘米|毫米|微米|纳米|公里|公尺|米|公斤|毫克|微克|克|公吨|吨|噸|斤|磅|毫升|公升|升|小时|小時|分钟|分鐘|毫秒|秒|天|日|月|年|周|週|摄氏度|華氏度|攝氏度|华氏度|度|千瓦时|瓦|毫安|安培|伏特|美元|港元|澳元|欧元|歐元|加元|日元|人民币|人民幣|元|倍|件|人|ミリ|キロ/u.source
+const spacedHanUnit = /(?:千米|千克|千瓦)/u.source
+const countedDuration = /(?:(?:个|個)?(?:工作日|工作天|工作小时|工作小時|自然日|日历日|日曆日|交易日|营业日|營業日|星期天|星期|季度)|(?:个|個)(?:月|小时|小時))/u.source
+const unitName = '(?:' + countedDuration + '|' + hanScale + '(?:\\s+(?:' + simpleUnit + '|' + spacedHanUnit + ')|' + simpleUnit + ')?|' + simpleUnit + ')'
 const recognizedUnit = new RegExp('^' + unitName, 'u')
 // Separated symbols must be complete tokens. Do not consume the first
 // letter of ordinary prose such as "Page", "secondsLater" or "Section".
 const scaleWord = /(?:hundred|thousand|million|billion|trillion|quadrillion|lakh|crore)s?|mn|bn/iu.source
+const scaleWordEnd = new RegExp('(?:[\\p{N}\\s])(?:' + scaleWord + ')$', 'iu')
 // OCR can separate a currency prefix and symbol. Limit spaced forms
-// to known prefixes, since ordinary words like "is" can precede a price.
-const currencyPrefix = /(?:US|CA|AU|NZ|HK|SG|NT|MX|BR|CN|JP|IN|TW|USD|CAD|AUD|HKD|NZD|SGD|[ARS])\s+\p{Sc}/iu.source
-const currencyWord = '(?:' + currencyPrefix + '|' + /(?:[a-z]{1,3}\p{Sc}|USD|EUR|GBP|CAD|AUD|JPY|CNY|INR|RMB|CHF|HKD|SGD|NZD|KRW|BRL|ZAR|SEK|NOK|DKK|MXN|TWD|dollars?|euros?|pounds?|rupees?|yuan|yen)/iu.source + ')'
+// to multi-letter prefixes so ordinary articles like "a $500 deposit" stay intact.
+const currencyPrefix = /(?:US|CA|AU|NZ|HK|SG|NT|MX|BR|CN|JP|IN|TW|USD|CAD|AUD|HKD|NZD|SGD)\s+\p{Sc}/iu.source
+const currencySymbol = '(?:' + currencyPrefix + '|' + /[a-z]{1,3}\p{Sc}/iu.source + ')'
+const currencyCode = /(?:USD|EUR|GBP|CAD|AUD|JPY|CNY|INR|RMB|CHF|HKD|SGD|NZD|KRW|BRL|ZAR|SEK|NOK|DKK|MXN|TWD|dollars?|euros?|pounds?|rupees?|yuan|yen)/iu.source
+const currencyWord = '(?:' + currencySymbol + '|' + currencyCode + ')'
 const currencyEnd = new RegExp(currencyWord + '$', 'iu')
 const denomination = new RegExp('^' + currencyWord + /(?![\p{L}\p{M}])/u.source, 'iu')
 const denominationBefore = new RegExp(/(?:^|[^\p{L}\p{M}])/u.source + currencyWord + '$', 'iu')
@@ -66,32 +70,48 @@ const rangeOperator = new RegExp(/(?:±|\+ ?[/⁄∕] ?-|- ?[/⁄∕] ?\+|[~∼�
 const scaledCurrency = '(?:(?:' + scaleWord + ')\\s+' + currencyWord + '|' + currencyWord + '\\s+(?:' + scaleWord + '))(?![\\p{L}\\p{M}])'
 const magnitude = new RegExp('^(?:' + scaleWord + '|' + scaledCurrency + ')(?![\\p{L}\\p{M}])', 'iu')
 // A sign can precede a currency name or sit between the currency and
-// the digits. Treat the entire prefix as one unit, even across PDF runs.
-const currencyAmount = new RegExp('^' + currencyWord + /\s*[+±-]?\s*(?:[.,]\s*)?\p{N}/u.source, 'iu')
-const signedCurrencyEnd = new RegExp(/[+±(<>=~∼-≿⩦-⪯-]\s*/u.source + currencyWord + '$', 'iu')
+// the digits. Require whitespace between an alphabetic code and a sign so
+// hyphenated identifiers like "CAD-250" are not misread as negative currency.
+const currencySignedPrefix = '(?:' + currencySymbol + '\\s*[+±-]?\\s*|' + currencyCode + '(?:\\s+[+±-]\\s*|\\s+))'
+const currencyAmount = new RegExp('^' + currencySignedPrefix + /(?:[.,]\s*)?\p{N}/u.source, 'iu')
+const signedCurrencyEnd = new RegExp(/[+±<>=~∼-≿⩦-⪯-]\s*/u.source + currencyWord + '$', 'iu')
 const spacedUnit = /^(?:°(?:\s*[CFK])?|(?:[qryzafpnμumcdhkMGTPEZYRQ]|da)?(?:g|m|s|A|K|mol|cd|Hz|N|Pa|J|W|C|V|F|Ω|S|Wb|T|H|lm|lx|Bq|Gy|Sv|kat|L|l|Wh|Ah|eV)|min|hr|h|ft|lb[s]?|oz|yd|mi|mph|rpm|ppm|kph|bar|psi)(?![\p{L}\p{M}])/u
 const duration = /(?:business|working|calendar|banking|trading|school|fiscal)(?:\s+|\s*-\s*)(?:hours?|days?|weeks?|months?|quarters?|years?)(?![\p{L}\p{M}])/iu.source
-const percentage = /(?:per(?:\s*-\s*|\s*)cent(?:age)?(?:(?:\s+|\s*-\s*)points?)?|basis(?:\s+|\s*-\s*)points?|bps?)(?![\p{L}\p{M}])/iu.source
+const percentageMultiWord = /(?:per(?:\s*-\s*|\s+)cent(?:age)?(?:(?:\s+|\s*-\s*)points?)?|percent(?:age)?(?:\s+|\s*-\s*)points?|basis(?:\s+|\s*-\s*)points?)(?![\p{L}\p{M}])/iu.source
+const percentage = '(?:' + percentageMultiWord + '|(?:percent(?:age)?|bp)(?![\\p{L}\\p{M}]))'
 // Hours turn watts into energy and amperes into charge. Prefer the full unit over
 // the generic word matcher, including a hyphen split across OCR tokens.
+const electricalMultiWord = /(?:pico|nano|micro|milli|centi|deci|kilo|mega|giga|tera|peta|exa)?(?:watts?|amp(?:ere)?s?)(?:\s*-\s*|\s+)hours?(?![\p{L}\p{M}])/iu.source
 const electricalUnit = /(?:pico|nano|micro|milli|centi|deci|kilo|mega|giga|tera|peta|exa)?(?:watts?|amp(?:ere)?s?)(?:(?:\s*-\s*|\s+)hours?)?(?![\p{L}\p{M}])/iu.source
 // Recognize decimal and binary storage/rate symbols before the generic
 // word matcher. A unit may be a single token (Mbps) or start a ratio (Mb/s).
 const dataUnit = /(?:(?:[kmgtpezyrq]i?)?(?:bps|b|bits?|bytes?)|(?:kilo|mega|giga|tera|peta|exa|zetta|yotta|ronna|quetta|kibi|mebi|gibi|tebi|pebi|exbi|zebi|yobi|robi|quebi)(?:bits?|bytes?))(?![\p{L}\p{M}])/iu.source
 const geometricOrTemperatureUnit = /(?:degrees?(?:\s+|\s*-\s*)(?:fahrenheit|celsius|centigrade|kelvin|[CFK])|(?:square|cubic)(?:\s+|\s*-\s*)(?:(?:kilo|deci|centi|milli|micro|nano)?met(?:er|re)s?|inch(?:es)?|foot|feet|yards?|miles?|[kcdm]?m|in|ft|yd|mi))(?![\p{L}\p{M}])/iu.source
 const measurePhrase = '(?:' + electricalUnit + '|' + dataUnit + '|' + geometricOrTemperatureUnit + ')'
-const namedUnit = new RegExp('^(?:' + measurePhrase + '|' + percentage + '|' + duration + '|' + /(?:(?:kilo|milli|centi|micro)?(?:grams?|met(?:er|re)s?|lit(?:er|re)s?|seconds?)|pounds?|ounces?|(?:metric\s+)?tons?|tonnes?|hours?|minutes?|days?|weeks?|months?|quarters?|years?|inch(?:es)?|foot|feet|yards?|miles?|acres?|hectares?|degrees?|volts?|joules?|pascals?|hertz|bytes?|bits?|gallons?)(?![\p{L}\p{M}])/iu.source + ')', 'iu')
+const namedUnitBase = /(?:(?:kilo|milli|centi|micro)?(?:grams?|met(?:er|re)s?|lit(?:er|re)s?|seconds?)|ounces?|(?:metric\s+)?tons?|tonnes?|hours?|minutes?|days?|weeks?|months?|quarters?|years?|inch(?:es)?|foot|feet|yards?|miles?|acres?|hectares?|degrees?|volts?|joules?|pascals?|hertz|gallons?)(?![\p{L}\p{M}])/iu.source
+const namedUnit = new RegExp('^(?:' + measurePhrase + '|' + percentage + '|' + duration + '|pounds?(?![\\p{L}\\p{M}])|' + namedUnitBase + ')', 'iu')
+// Case-insensitive deduplicated copy of spacedUnit for use inside `scaledMeasure`
+// (which compiles with the `iu` flag). Eliminates `L`/`l`, `H`/`h`, `pA`/`Pa`,
+// `aH`/`Ah`, `eV`/`eV`, `fT`/`ft`, and `da`+`h`/`d`+`ah` collisions.
+const spacedUnitCI = /(?:°(?:\s*[cfk])?|(?:[acdefghkmnpqrtuyzμ]|da)(?:g|m|s|a|k|mol|cd|hz|n|j|w|c|v|f|Ω|wb|t|h|lm|lx|bq|gy|sv|kat|l|wh)|(?:da)(?:pa|ah|ev)|(?:[acdefghkmnpqrtuyzμ])(?:pa|ev)|(?:[acefghkmnpqrtuyzμ])ah|(?:g|m|s|a|k|mol|cd|hz|n|j|w|c|v|f|Ω|wb|t|h|lm|lx|bq|gy|sv|kat|l|wh|min|hr|lbs?|oz|yd|mi|mph|rpm|ppm|kph|bar|psi))(?![\p{L}\p{M}])/iu.source
 const wordUnit = '(?!' + unsegmented + ')' + /[°\p{L}]/u.source + '(?:(?!' + unsegmented + ')' + /[°\p{L}\p{M}]/u.source + ')*'
 // Magnitudes also qualify physical measures, not just currency. Only
 // consume a recognized unit so "5 million people" can still end at million.
-const scaledMeasure = '(?:' + scaleWord + ')\\s+(?:' + namedUnit.source.slice(1) + '|' + spacedUnit.source.slice(1) + ')'
-const unitFactor = '(?:' + scaledMeasure + '|[%‰‱٪]|°\\s*[CFK]|' + scaledCurrency + '|' + measurePhrase + '|' + duration + '|' + percentage + '|metric\\s+tons?\\b|' + unitName + '|' + wordUnit + ')' + unitPower
+// Exclude `pounds?` here because `scaledCurrency` already matches it.
+const scaledMeasure = '(?:' + scaleWord + ')\\s+(?:' + measurePhrase + '|' + percentage + '|' + duration + '|' + namedUnitBase + '|' + spacedUnitCI + ')'
+// Keep every branch of unitFactor pairwise disjoint from wordUnit so repeated
+// compound chains (`unitChain`) never backtrack exponentially. Single-token
+// Latin/Greek units (including `b`, `bps`, `watt`, `percent`, `°C`) are matched
+// once by `wordUnit`; only multi-word phrases requiring whitespace/hyphen,
+// symbol units, and unsegmented-script units sit alongside it.
+const multiWordMeasure = '(?:' + electricalMultiWord + '|' + geometricOrTemperatureUnit + '|' + duration + '|' + percentageMultiWord + '|metric\\s+tons?(?![\\p{L}\\p{M}]))'
+const unitFactor = '(?:' + scaledMeasure + '|[%‰‱٪]|°\\s+[CFK]|' + scaledCurrency + '|' + multiWordMeasure + '|' + unitName + '|' + wordUnit + ')' + unitPower
 // A denominator may include a scale, as in mg/100 mL or % per 30 days.
 // Keep the scale next to the unit, separate from ordinary numeric fractions.
 const denominatorScale = /(?:\p{N}+(?:[.,]\p{N}+)*\s*)?/u.source
 const unitOperator = /(?:\s*[/⁄∕·⋅×*]\s*|\s+per\s+)/u.source + denominatorScale
 /** @param {string} factor */
-const unitChain = (factor) => factor + '(?:' + unitOperator + factor + ')*'
+const unitChain = (factor) => factor + '(?:' + unitOperator + factor + '){0,8}'
 const groupedUnit = String.raw`(?:\(\s*${unitChain(unitFactor)}\s*\)|\[\s*${unitChain(unitFactor)}\s*\])` + unitPower
 const compoundUnit = unitChain('(?:' + unitFactor + '|' + groupedUnit + ')')
 // An amount can have a denominator without a named numerator ($50/month).
@@ -153,6 +173,29 @@ const namedDateEnd = /\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|
 
 // A literal substring can reverse the meaning of a number. Check both
 // edges against the original source, including signs split by PDF spacing.
+// Bookkeeping parentheses carry no sign: "(500)" means minus 500. Only the
+// amount, its sign and its currency belong inside such a pair.
+const bareAmount = new RegExp('^(?:\\(*\\s*)(?:[+±\\-]\\s*)?(?:(?:' + currencySignedPrefix + '|\\p{Sc}\\s*[+±\\-]?\\s*))?'
+  + '\\p{N}[\\p{N}\\s.,]*(?:\\s*(?:[%‰‱٪′″]|' + scaledCurrency + '|' + scaleWord + '|' + currencyWord + '))?$', 'iu')
+
+/** Whether the bracket closed at `end` holds an amount alone, on one row.
+ * @param {string} source @param {number} end */
+function enclosesAmount(source, end) {
+  const open = source.lastIndexOf('(', end)
+  if (open < 0) return false
+  const content = source.slice(open + 1, end)
+  return !/[\r\n\u2028\u2029]/u.test(content) && bareAmount.test(boundaryText(content.trim()))
+}
+
+/** Whether the bracket opened just before `start` holds an amount alone, on one row.
+ * @param {string} source @param {number} start */
+function enclosesAmountFrom(source, start) {
+  const close = source.indexOf(')', start)
+  if (close < 0) return false
+  const content = source.slice(start, close)
+  return !/[\r\n\u2028\u2029]/u.test(content) && bareAmount.test(boundaryText(content.trim()))
+}
+
 /** @param {string} source @param {number} at */
 export function splitsNumber(source, at) {
   if (!at || at === source.length) return false
@@ -207,15 +250,21 @@ export function splitsNumber(source, at) {
     if (prefix && currencyAmount.test(prefix + (left === right ? '' : ' ') + after)) return true
     if (/[+±-]\s*[a-z]{1,3}$/iu.test(context) && /^\p{Sc}\s*[+±-]?\s*(?:[.,]\s*)?\p{N}/u.test(after)) return true
   }
-  if (/[+±(<>=~∼-≿⩦-⪯-]$/u.test(before) && currencyAmount.test(after)) return true
+  if (/[+±<>=~∼-≿⩦-⪯-]$/u.test(before) && currencyAmount.test(after)) return true
   if (/^(?:[.,]\s*)?\p{N}/u.test(after) && signedCurrencyEnd.test(boundaryText(source.slice(Math.max(0, left - 96), left)))) return true
   if (/^[+±-]\s*(?:[.,]\s*)?\p{N}/u.test(after) && currencyEnd.test(boundaryText(source.slice(Math.max(0, left - 12), left)))) return true
-  // Parentheses can mark negative amounts. Comparisons and unit signs
-  // change the meaning even when a PDF puts them in separate text runs.
-  // Unicode has several families of comparison, equality and approximation
-  // operators. NFKC leaves both single-bar and double-bar variants intact.
-  if (/[!<>=~(∼-≿⩦-⪯]$/u.test(before) && /^(?:[+±-]|\p{Sc}|(?:[.,]\s*)?\p{N}|[=<>∼-≿⩦-⪯])/u.test(after)) return true
-  if (/[\p{N}%‰‱٪\p{Sc}]$/u.test(before) && /^\)/u.test(after)) return true
+  // Parentheses can mark negative amounts, but only around the amount
+  // itself. Both opening and closing brackets around an aside or identifier,
+  // as in "(2026 audit report)", "(SN-9941-K8)", or "(CAD-250)", split nothing.
+  // Comparisons and unit signs change the meaning even when a PDF puts them
+  // in separate text runs. Unicode has several families of comparison,
+  // equality and approximation operators. NFKC leaves both single-bar and
+  // double-bar variants intact.
+  if (before.endsWith('(') && enclosesAmountFrom(source, right)) return true
+  if (/[!<>=~∼-≿⩦-⪯]$/u.test(before) && /^(?:[+±-]|\p{Sc}|(?:[.,]\s*)?\p{N}|[=<>∼-≿⩦-⪯])/u.test(after)) return true
+  const closeTail = boundaryText(source.slice(Math.max(0, left - 24), left))
+  if ((/[\p{N}%‰‱٪\p{Sc}]$/u.test(before) || currencyEnd.test(closeTail) || scaleWordEnd.test(closeTail))
+    && /^\)/u.test(after) && enclosesAmount(source, left)) return true
   // A mixed fraction can span distinct words, lines or PDF runs.
   if (/\p{N}$/u.test(before) && /^\p{N}+\s*[/⁄∕]\s*\p{N}/u.test(after)) return true
   // PDF and OCR normalization can turn thin digit-group separators into
@@ -227,9 +276,11 @@ export function splitsNumber(source, at) {
   if (/\p{N}$/u.test(before) && /^['’ʼ٬٫/⁄∕:∶]\s*\p{N}/u.test(after)) return true
   if (/^['’ʼ٬٫/⁄∕:∶]$/u.test(before.slice(-1)) && /^\p{N}/u.test(after)
     && /\p{N}$/u.test(source.slice(0, left - 1).trimEnd())) return true
-  // Some ledgers put the debit sign after the amount. A multiplication
-  // by a power of ten is also part of the value, even in separate runs.
-  if (/^[+±-](?=$|[\s.,;:)\]])/u.test(after) && quantityEnd.test(
+  // Some ledgers put the debit sign after the amount, on the same row. A
+  // sign that starts a later line is a list marker or a hyphenated clause.
+  // A multiplication by a power of ten is also part of the value, even in
+  // separate runs.
+  if (/^[+±-](?=$|[\s.,;:)\]])/u.test(after) && !/[\r\n\u2028\u2029]/u.test(gap) && quantityEnd.test(
     boundarySigns(normalizeCitationGlyphs(source.slice(Math.max(0, left - 96), left)))
   )) return true
   const scale = /^10\s*(?:(?:[⁺⁻]\s*)?[⁰¹²³⁴⁵⁶⁷⁸⁹]|(?:\^|\*\*)\s*[({]?\s*[+±-]?\s*\p{N})/u

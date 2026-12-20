@@ -12,6 +12,7 @@ import {
   tokenize,
 } from '../src/knowledge/retrieval.js'
 import { normalize } from '../src/knowledge/embed.js'
+import { comparisonSubjects } from '../src/knowledge/comparison.js'
 
 it('keeps complete reference numbers distinct from similar codes and free text', () => {
   const matches = referenceMatcher('XR-472')!
@@ -180,4 +181,43 @@ it('ignores stale same-width embeddings from the lexical lane when diversifying 
   ])
   const ranked = maximalMarginalRelevance(hits, rows, [1, 0], 0.2, 3, 'current')
   expect(ranked.map(hit => hit.id)).toEqual(['a', 'b', 'c'])
+})
+
+describe('comparison subjects and in-memory parity', () => {
+  it('extracts mixed-width versions, shared versions, and 4-way codes without weakening single-code precision', () => {
+    expect(comparisonSubjects('Compare Atlas v2 and Hermes v10').map(s => s.text)).toEqual(['Atlas v2', 'Hermes v10'])
+    expect(comparisonSubjects('Compare Atlas v2, Hermes v2 and Zephyr v3').map(s => s.text))
+      .toEqual(['Atlas v2', 'Hermes v2', 'Zephyr v3'])
+    expect(comparisonSubjects('Compare M1, M2, M3 and M4').map(s => s.text)).toEqual(['M1', 'M2', 'M3', 'M4'])
+    expect(comparisonSubjects('What is v2 vs v3?').map(s => s.text)).toEqual(['v2', 'v3'])
+    expect(comparisonSubjects('Compare EC2 v2 and S3 v2').map(s => s.text)).toEqual(['EC2 v2', 'S3 v2'])
+    expect(comparisonSubjects('M1 throughput')).toEqual([])
+    expect(comparisonSubjects('What is the P2 budget?')).toEqual([])
+  })
+
+  it('retrieves all subjects in mixed-width, shared-version, and 4-way in-memory BM25 comparisons while preserving M1 vs M10 precision', () => {
+    const chunks = [
+      { id: 'atlas2', text: 'Atlas v2 throughput is 120 req/s.' },
+      { id: 'hermes2', text: 'Hermes v2 throughput is 200 req/s.' },
+      { id: 'hermes10', text: 'Hermes v10 throughput is 950 req/s.' },
+      { id: 'zephyr3', text: 'Zephyr v3 throughput is 410 req/s.' },
+      { id: 'm1', text: 'M1 milestone completed in January.' },
+      { id: 'm2', text: 'M2 milestone completed in February.' },
+      { id: 'm3', text: 'M3 milestone completed in March.' },
+      { id: 'm4', text: 'M4 milestone completed in April.' },
+      { id: 'm10', text: 'M10 milestone completed in October.' },
+    ]
+    const opts = { mode: 'lexical' as const, topK: 4, threshold: 0, mmr: false, mmrLambda: 0.5 }
+    const mixed = rank('Compare Atlas v2 and Hermes v10 throughput', chunks, opts)
+    expect(mixed.map(h => h.id)).toEqual(expect.arrayContaining(['atlas2', 'hermes10']))
+
+    const shared = rank('Compare Atlas v2, Hermes v2 and Zephyr v3 throughput', chunks, opts)
+    expect(shared.map(h => h.id)).toEqual(expect.arrayContaining(['atlas2', 'hermes2', 'zephyr3']))
+
+    const fourWay = rank('Compare M1, M2, M3 and M4 milestone', chunks, opts)
+    expect(fourWay.map(h => h.id)).toEqual(expect.arrayContaining(['m1', 'm2', 'm3', 'm4']))
+
+    const single = rank('M1 milestone', chunks, { ...opts, topK: 5 })
+    expect(single.map(h => h.id)).toEqual(['m1'])
+  })
 })

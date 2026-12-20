@@ -1,7 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { supportsDocument } from './parse.js'
 import { readJsonResponse, readResponseBytes } from './response-body.js'
-import { SHAREPOINT_MAX_FILE_BYTES as MAX_FILE_BYTES } from './sharepoint.js'
+import { parseRetryAfterMs, SHAREPOINT_MAX_FILE_BYTES as MAX_FILE_BYTES } from './sharepoint.js'
 import { oneDriveEndpoints, type OneDriveEndpoints } from './onedrive-endpoints.js'
 
 const itemFields = 'id,name,eTag,file,folder,deleted,root,remoteItem,package,size,parentReference'
@@ -86,10 +86,10 @@ export class OneDriveGraph implements DelegatedOneDriveReader {
     const get = () => this.transport(url, { headers: { authorization: `Bearer ${token}` }, redirect, signal })
     let response = await get()
     if (response.status === 429 || response.status === 503) {
-      const seconds = Number(response.headers.get('retry-after') ?? 1)
+      const waitMs = parseRetryAfterMs(response.headers.get('retry-after'), 1000)
       await response.body?.cancel().catch(() => {})
-      if (!Number.isFinite(seconds) || seconds < 0 || seconds > 5) throw new OneDriveError(503, 'Microsoft Graph is busy. Try again shortly.')
-      await delay(seconds * 1000, undefined, { signal })
+      if (waitMs === undefined || waitMs > 5_000) throw new OneDriveError(503, 'Microsoft Graph is busy. Try again shortly.')
+      await delay(waitMs, undefined, { signal })
       response = await get()
     }
     if (!response.ok && !(redirect === 'manual' && response.status === 302)) {

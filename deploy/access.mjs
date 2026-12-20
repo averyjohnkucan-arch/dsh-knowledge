@@ -5,20 +5,26 @@ function send(res, code, value) {
   res.end(JSON.stringify(value))
 }
 
+function cookieValues(req, name) {
+  const prefix = name + '='
+  return (req.headers.cookie ?? '')
+    .split(/;\s*/)
+    .filter((pair) => pair.startsWith(prefix))
+    .map((pair) => pair.slice(prefix.length))
+}
+
 // A short separate web session lets the gateway ask the KB for the current
 // principal without giving the chat application the KB session cookie.
 export function gatewayAccess(service, origin) {
   const sessions = new Map()
   const cookie = '__Host-kb-workspace'
   const access = (req, res) => {
-    const id = req.headers.cookie
-      ?.split(/;\s*/)
-      .find((pair) => pair.startsWith(cookie + '='))
-      ?.slice(cookie.length + 1)
+    const ids = cookieValues(req, cookie)
     if (service.authMode === 'none') return send(res, 403, {})
     if (req.method === 'POST') {
       if (req.headers.origin !== origin || req.headers['x-dsh-knowledge-management'] !== '1')
         return send(res, 403, {})
+      if (ids.length > 1) return send(res, 403, {})
       let user
       try {
         user = service.requirePermission(req, 'read')
@@ -28,7 +34,7 @@ export function gatewayAccess(service, origin) {
       const lifetime = service.auth.requestSignal(req)
       const until = service.auth.requestExpiry(req)
       if (!until || !lifetime || lifetime.aborted) return send(res, 401, {})
-      if (id) sessions.delete(id)
+      for (const id of ids) sessions.delete(id)
       for (const [key, record] of sessions)
         if (record.until <= Date.now() || record.lifetime.aborted) sessions.delete(key)
       if (sessions.size >= 4096) return send(res, 503, {})
@@ -44,6 +50,8 @@ export function gatewayAccess(service, origin) {
       )
       return send(res, 200, { id: user.id, name: user.name })
     }
+    if (ids.length !== 1) return send(res, 401, {})
+    const id = ids[0]
     const record = sessions.get(id)
     if (
       req.method !== 'GET' ||
@@ -56,22 +64,15 @@ export function gatewayAccess(service, origin) {
       return send(res, 401, {})
     }
     if (req.headers['x-kb-check-reader'] === '1') {
-      const token = req.headers.cookie
-        ?.split(/;\s*/)
-        .find((pair) => pair.startsWith('dsh_kb_chat_reader='))
-        ?.split('=')[1]
-      if (!token || service.auth.chatReaders.get(token)?.signal !== record.lifetime)
+      const tokens = cookieValues(req, 'dsh_kb_chat_reader')
+      if (tokens.length !== 1 || !tokens[0] || service.auth.chatReaders.get(tokens[0])?.signal !== record.lifetime)
         return send(res, 401, {})
     }
     return send(res, 200, { id: record.user.id, name: record.user.name })
   }
 
   access.forget = (req) => {
-    const id = req.headers.cookie
-      ?.split(/;\s*/)
-      .find((pair) => pair.startsWith(cookie + '='))
-      ?.slice(cookie.length + 1)
-    if (id) sessions.delete(id)
+    for (const id of cookieValues(req, cookie)) sessions.delete(id)
   }
   return access
 }

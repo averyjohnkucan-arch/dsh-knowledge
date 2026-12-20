@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { spawnSync } from 'node:child_process'
+import { npmInvocation } from './npm-cli.mjs'
 
 function executable(name) {
   return process.platform === 'win32' && (name === 'npm' || name === 'pnpm') ? `${name}.cmd` : name
@@ -8,12 +9,10 @@ function executable(name) {
 
 function run(command, args) {
   console.log(`\n> ${command} ${args.join(' ')}`)
-  const useNpmCli = command === 'npm' && process.env.npm_execpath !== undefined
-  const target = useNpmCli ? process.execPath : executable(command)
-  const targetArgs = useNpmCli ? [process.env.npm_execpath, ...args] : args
+  const [target, targetArgs] = command === 'npm' ? npmInvocation(args) : [executable(command), args]
   const result = spawnSync(target, targetArgs, {
     stdio: 'inherit',
-    shell: process.platform === 'win32' && !useNpmCli && (command === 'npm' || command === 'pnpm'),
+    shell: process.platform === 'win32' && command === 'pnpm',
   })
   if (result.error !== undefined) throw result.error
   if (result.status !== 0) throw new Error(`${command} ${args.join(' ')} exited ${result.status}`)

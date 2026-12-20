@@ -17,19 +17,37 @@ export interface ClientMode {
   bridge?: { publicOrigin: string; chatReaders: boolean }
 }
 
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  if (signal.aborted) return Promise.reject(signal.reason)
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal.reason)
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 // Resolve once per plugin activation, before any management components mount.
 // Only a reader profile behind the shared gateway has both APIs on this origin.
-export async function clientMode(): Promise<ClientMode> {
-  // Registration can briefly race the tools plugin during a host reload.
-  // Keep one overall deadline and avoid probing combined-only routes.
-  const signal = AbortSignal.timeout(12_000)
+export async function clientMode(callerSignal?: AbortSignal): Promise<ClientMode> {
+  // Registration can briefly race the tools plugin during a host reload or
+  // server restart. Use bounded exponential backoff with cancellable timers.
+  const timeout = AbortSignal.timeout(20_000)
+  const signal = callerSignal ? AbortSignal.any([callerSignal, timeout]) : timeout
   let mode: Response | undefined
-  for (const delay of [0, 250, 750]) {
-    if (delay) await new Promise(resolve => setTimeout(resolve, delay))
+  for (const delay of [0, 250, 500, 1000, 2000, 4000, 4000, 4000]) {
+    if (delay) await sleep(delay, signal)
     signal.throwIfAborted()
     mode = await fetch('/api/knowledge/research-mode', {
       cache: 'no-store', credentials: 'same-origin', signal,
     }).catch(() => undefined)
+    if (signal.aborted) signal.throwIfAborted()
     if (mode && mode.status !== 404 && mode.status < 500) break
   }
   if (!mode?.ok) throw Error('Knowledge profile unavailable')

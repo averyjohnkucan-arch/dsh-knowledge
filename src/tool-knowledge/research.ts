@@ -6,7 +6,8 @@ import { citationCells, locateCitationText } from '../knowledge/citation-text.js
 import { untilAbort } from '../knowledge/shared-work.js'
 import { ensureWellFormed, snapSliceEnd } from '../knowledge/text-safety.js'
 import type { SearchHit } from '../knowledge/types.js'
-import { citationOf, clipRange } from './render.js'
+import { citationOf, clipRange, searchDiagnostics } from './render.js'
+import { readerSearchPolicy } from './reader-policy.js'
 import type { ResearchCheckpoint } from './research-checkpoint.js'
 import { passageOnPage, researchRead, ResearchReadTimeout } from './research-read.js'
 import { ResearchContextLimit } from './research-context.js'
@@ -403,24 +404,29 @@ export async function runResearch(service: KnowledgeService, input: {
     feedback = !plan.length
       ? 'Return ONE search_library call. Include query (a string) and plan (an array of strings). Put extra searches in followUps in that same call.'
       : 'Return exactly one supplied tool call with JSON arguments. Keep extra searches in followUps in that call.'
-    if (++invalidDecisions > 2 && (!action || !object(action.args))) {
-      return incomplete('The chat model did not return a valid tool call. Try a model with tool support or run separate ordinary searches.')
+    if (!action || !object(action.args)) {
+      if (++invalidDecisions > 2) {
+        return incomplete('The chat model did not return a valid tool call. Try a model with tool support or run separate ordinary searches.')
+      }
+      continue
     }
-    if (!action || !object(action.args)) continue
     const { name, args } = action
     if (name === 'finish_research' && plan.length) {
       const gaps = strings(args.gaps, 6)
       if (!gaps) {
         feedback = 'Use gaps: [] when complete. Otherwise give at most six short strings of 320 characters each.'
+        if (++invalidDecisions > 5) return incomplete('The chat model repeatedly returned invalid finish_research arguments.')
         continue
       }
       const plannerGapCount = gaps.length
       if (!Array.isArray(args.findings) || args.findings.length > 8) {
         feedback = 'Use a findings array with at most eight entries. Prioritize one verified passage for each required subject.'
+        if (++invalidDecisions > 5) return incomplete('The chat model repeatedly returned invalid finish_research arguments.')
         continue
       }
       if (!args.findings.length && !gaps.length) {
         feedback = 'A report needs a verified finding or a specific missing fact in gaps.'
+        if (++invalidDecisions > 5) return incomplete('The chat model repeatedly returned empty finish_research reports.')
         continue
       }
       invalidDecisions = 0
@@ -511,7 +517,13 @@ export async function runResearch(service: KnowledgeService, input: {
       if (answer && !gaps.length && !supported) {
         matchedQuotes = matched
         feedback = 'Omit the draft answer. Submit only findings with verified quotations and any essential gaps.'
-        if (step < limit - 1) continue
+        // This hint supplies no new evidence. Charge it to the same bounded
+        // repair budget as other finish-correction loops so a planner cannot
+        // spend every remaining step repeating an unsupported answer.
+        if (step < limit - 1 && finishCorrections < 2) {
+          finishCorrections++
+          continue
+        }
         gaps.push('The summary did not reference the verified findings.')
       }
       for (const row of findings) {
@@ -531,7 +543,11 @@ export async function runResearch(service: KnowledgeService, input: {
       if (!query || !extra) {
         feedback = !query ? 'Supply one nonempty query string up to 500 characters.'
           : 'followUps must be an array of at most two additional query strings, each up to 320 characters.'
-        if (!plan.length && invalidDecisions >= 3) return stopped('The chat model could not create a search plan. Try separate ordinary searches.')
+        if (!plan.length ? ++invalidDecisions > 2 : ++invalidDecisions > 5) {
+          return !plan.length
+            ? stopped('The chat model could not create a search plan. Try separate ordinary searches.')
+            : incomplete('The chat model repeatedly returned invalid search_library arguments.')
+        }
         continue
       }
       const queries = [...new Set([query, ...extra])].filter(q => !seen.has(q)).slice(0, 12 - seen.size)
@@ -546,6 +562,7 @@ export async function runResearch(service: KnowledgeService, input: {
         const questions = strings(args.plan, 5)
         if (!questions?.length) {
           feedback = 'The first search needs a plan of one to five short questions, each up to 320 characters.'
+          if (++invalidDecisions > 2) return stopped('The chat model could not create a search plan. Try separate ordinary searches.')
           continue
         }
         plan.push(...questions)
@@ -568,7 +585,7 @@ export async function runResearch(service: KnowledgeService, input: {
             const checked = [...scans.values()].reduce((n, value) => n + value, 0)
             status(`Searching “${query}” · ${checked.toLocaleString('en')} vector comparisons across ${queries.length === 1 ? 'this search' : 'these searches'}`)
           },
-          ...(input.reader && { freshPermissions: true, rerank: 'skip' as const }),
+          ...readerSearchPolicy(input.reader),
           signal: active, omitted: service.omittedFor(input.agentId),
           accepts: id => {
             if (!guards.has(id)) guards.set(id, service.documentReadGuard(id))
@@ -603,16 +620,17 @@ export async function runResearch(service: KnowledgeService, input: {
           if (match && guard?.() && match.current()) passages.push(passage(match))
           return id ? [id] : []
         })
-        const diagnostics = result.retrieval
-        const failed = diagnostics && !diagnostics.emptyScope && !diagnostics.lexical.succeeded && !diagnostics.vector.succeeded
-        const warnings: string[] = []
-        for (const lane of ['lexical', 'vector'] as const) {
-          const status = diagnostics?.[lane]
-          if (status?.errorCode || (status?.attempted && !status.succeeded)) warnings.push(lane + ' failed')
-        }
-        const rerank = result.rerank?.status
-        if (rerank === 'skipped' || rerank === 'degraded') warnings.push('rerank ' + rerank)
-        if (failed || warnings.length) retrievalGap = true
+        // One health definition for render and research. A deliberately
+        // skipped reranker is not an availability failure; degraded rerank
+        // and failed or partially covered lanes are.
+        const health = searchDiagnostics(result)
+        const warnings: string[] = [
+          ...health.failedLanes.map(lane => lane + ' failed'),
+          ...health.partialLanes.map(lane => lane + ' partially unavailable'),
+          ...(health.rerankDegraded ? ['rerank degraded'] : []),
+        ]
+        if (health.unavailable || warnings.length) retrievalGap = true
+        const failed = health.unavailable
         const count = passages.length
         const response = failed ? 'Search unavailable.' : !count ? 'No matching passages.'
           : `${count} matching passage${count === 1 ? '' : 's'}${ids.length === count ? '' : ` · ${ids.length} new`}`
@@ -627,12 +645,14 @@ export async function runResearch(service: KnowledgeService, input: {
       if (!source || typeof offset !== 'number' || !Number.isInteger(offset) || Math.abs(offset) > 2) {
         feedback = !source ? 'Use the exact source handle from the returned evidence, such as S1.'
           : 'Use an integer offset from -2 to 2. Zero expands this passage, 1 reads the next passage.'
+        if (++invalidDecisions > 5) return incomplete('The chat model repeatedly returned invalid read_source arguments.')
         continue
       }
       const page = args.page
       if (page !== undefined && (args.offset !== undefined || typeof page !== 'number' || !Number.isSafeInteger(page) ||
           (page < 1 && page !== -1))) {
         feedback = 'Use a PDF page starting at 1 or -1 for the last indexed passage. Omit offset when using page.'
+        if (++invalidDecisions > 5) return incomplete('The chat model repeatedly returned invalid read_source arguments.')
         continue
       }
       const focus = text(args.focus, 200) ?? question
@@ -659,6 +679,13 @@ export async function runResearch(service: KnowledgeService, input: {
       const location = page === undefined ? 'offset ' + offset : page === -1 ? 'last indexed passage' : 'PDF page ' + page
       steps.push(`Read ${source.id} at ${location} — ${id || 'unavailable'}${suffix}`)
       feedback = undefined
+    } else {
+      feedback = !plan.length && name === 'finish_research'
+        ? 'Run search_library with a plan before calling finish_research.'
+        : `Unknown tool "${String(name)}". Call search_library, read_source, or finish_research.`
+      if (++invalidDecisions > 2) {
+        return incomplete('The chat model repeatedly called an unsupported or premature tool during research.')
+      }
     }
   }
   await recheck()

@@ -4,6 +4,7 @@ import { decodeText } from './text-encoding.js'
 import { sourceBufferBudget } from './source-files.js'
 import { OneDriveError, OneDriveGraph, type DelegatedOneDriveReader, type OneDriveFile, type OneDriveFolder } from './onedrive-graph.js'
 import type { SessionUser } from './auth/session.js'
+import { AuthError } from './auth/service.js'
 import type { KnowledgeDocument } from './types.js'
 import { DEFAULT_GRAPH_BASE_URL, type SharePointSyncHost } from './sharepoint.js'
 import { oneDriveEndpoints, type OneDriveEndpoints, type OneDriveSettings } from './onedrive-endpoints.js'
@@ -23,13 +24,14 @@ export function oneDriveConfig(): OAuthConfig | undefined {
 interface SourceHost {
   settings?(): OneDriveSettings
   bind(user: SessionUser, fingerprint: string, name: string, signal: AbortSignal): Promise<{ baseId: string; sourceId: string }>
-  open(baseId: string, sourceId: string): {
+  open(baseId: string, sourceId: string, user: SessionUser): Promise<{
     rows: readonly KnowledgeDocument[]
     healthy(doc: KnowledgeDocument, signal: AbortSignal): Promise<boolean>
+    checkQuota?(additionalBytes: number): void
     ingest: SharePointSyncHost['ingest']
     remove: SharePointSyncHost['remove']
     restrict: NonNullable<SharePointSyncHost['restrict']>
-  }
+  }>
 }
 
 interface Pending {
@@ -261,7 +263,7 @@ export class OneDriveConnector {
     return this.track(connection, async () => {
       const started = Date.now()
       const signal = AbortSignal.any([connection.controller.signal, request, AbortSignal.timeout(15 * 60_000)])
-      const host = this.host.open(binding.baseId, binding.sourceId)
+      const host = await this.host.open(binding.baseId, binding.sourceId, user)
       let scan
       try {
         const drive = await connection.graph.drive(signal)
@@ -296,6 +298,8 @@ export class OneDriveConnector {
         signal.throwIfAborted()
         const old = byId.get(file.id)
         if (old && sameFile(file, localFile(old)) && await host.healthy(old, signal)) { result.unchanged++; continue }
+        const estimatedDelta = Math.max(0, file.size - (old?.fileSize ?? 0))
+        host.checkQuota?.(estimatedDelta)
         const release = await sourceBufferBudget.acquire(file.size, signal)
         try {
           const bytes = await connection.graph.download(binding.folder, file, signal)
@@ -312,6 +316,7 @@ export class OneDriveConnector {
           result[indexed.action]++
         } catch (error) {
           signal.throwIfAborted()
+          if (error instanceof AuthError && error.code === 'storage_quota_exceeded') throw error
           if (error instanceof OneDriveError && error.status === 401) { this.close(connection); throw error }
           result.failed++
         } finally { release() }

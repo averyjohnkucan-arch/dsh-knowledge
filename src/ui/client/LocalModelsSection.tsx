@@ -618,7 +618,7 @@ export function LocalModelsControls(props: LocalModelsSectionProps & { canModels
               >
                 <span style={{ color: C.muted, display: 'inline-flex' }}><IconBox size={14} /></span>
                 <span
-                  style={{ flex: 1, fontSize: 12, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', cursor: 'pointer' }}
+                  style={{ flex: 1, minWidth: 0, fontSize: 12, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', cursor: 'pointer' }}
                   title={t('ollamaEmbeddingHint')}
                   onClick={() => setOllamaModel(item.name)}
                 >
@@ -693,7 +693,7 @@ export function LocalModelsControls(props: LocalModelsSectionProps & { canModels
           <div key={pull.jobId} style={{ marginTop: 10, padding: 10, borderRadius: 10, border: `1px solid ${C.border}`, background: C.surface2 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, fontWeight: 600, color: C.text }}>
               <span style={{ color: pull.status === 'error' ? C.danger : C.accent, display: 'inline-flex' }}><IconDownload size={13} /></span>
-              <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{pull.model} · {pull.endpoint}</span>
+              <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{pull.model} · {pull.endpoint}</span>
               <button
                 style={{ border: 0, padding: '2px 8px', borderRadius: 6, background: C.surface, color: C.text, cursor: 'pointer', fontSize: 11 }}
                 onClick={() => void cancelOllama(pull.model, pull.jobId)}

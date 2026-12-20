@@ -7,6 +7,7 @@ import type { ChunkDatabase } from '../src/knowledge/chunkdb.js'
 import type { LexicalReader } from '../src/knowledge/lexical-reader.js'
 import { cosineFloat32, magnitude } from '../src/knowledge/vector-cache.js'
 import { collectCandidates, packPage } from '../src/knowledge/vector-quantization.js'
+import { rowToChunk } from '../src/knowledge/chunk-row.js'
 
 afterEach(() => {
   vi.restoreAllMocks()
@@ -77,11 +78,17 @@ describe('bounded int8 pages', () => {
       const wide = new Array(8_193).fill(1)
       db.putChunkBatch([...Array.from({ length: 1_025 }, (_, i) => chunk(i, [0, 1])), chunk(1025, wide)])
       await db.vector([1, 0], ['b'], 1)
-      const pending = db.vector([1, 0], ['b'], 1, { encoder: 'model' })
+      const scans: number[] = []
+      const pending = db.vector([1, 0], ['b'], 1, { encoder: 'model', onVectorScan: n => scans.push(n) })
       await new Promise(resolve => setImmediate(resolve))
       db.putChunkBatch([chunk(0, [1, 0])])
       expect(await pending).toMatchObject({ total: 1_025, hits: [{ id: '0', score: 1 }] })
-      expect(await db.vector(wide, ['b'], 1, { encoder: 'model' })).toMatchObject({ total: 1, hits: [{ id: '1025' }] })
+      // The exact snapshot fallback must not silently drop progress work.
+      expect(Math.max(...scans)).toBe(1_025)
+      const wideScans: number[] = []
+      expect(await db.vector(wide, ['b'], 1, { encoder: 'model', onVectorScan: n => wideScans.push(n) }))
+        .toMatchObject({ total: 1, hits: [{ id: '1025' }] })
+      expect(Math.max(...wideScans)).toBe(1)
       expect(fallback).toHaveBeenCalledTimes(2)
     } finally { db.close() }
   })
@@ -129,5 +136,25 @@ describe('bounded int8 pages', () => {
       db.close()
       await rm(dir, { recursive: true, force: true, maxRetries: 4 })
     }
+  })
+
+  it('safely decodes float32 embeddings from unaligned Uint8Array slices (byteOffset % 4 !== 0)', () => {
+    const raw = new Float32Array([0.5, -0.25, 1.0])
+    const padded = new Uint8Array(raw.byteLength + 1)
+    padded.set(new Uint8Array(raw.buffer), 1)
+    const unaligned = Buffer.from(padded.buffer, 1)
+    expect(unaligned.byteOffset % 4).toBe(1)
+
+    const parsed = rowToChunk({
+      chunk_id: 'c1', doc_id: 'd1', base_id: 'b1', idx: 0, text: 'hello',
+      heading: null, heading_separator: null, context: null,
+      embedding: unaligned, embedding_model: 'model',
+      source_spans: null, processing_revision: null,
+    })
+    expect(parsed.embedding).toEqual([0.5, -0.25, 1])
+
+    // Also verify packPage handles unaligned blobs without throwing RangeError.
+    const packed = packPage([{ seq: 1, blob: unaligned }], 3)
+    expect(packed.byteLength).toBeGreaterThan(0)
   })
 })

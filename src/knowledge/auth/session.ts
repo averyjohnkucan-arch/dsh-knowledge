@@ -196,6 +196,26 @@ export function sessionCookie(token: string, maxAgeSeconds: number, options: { s
   return attributes.join('; ')
 }
 
+/** Extract a security cookie only when it appears exactly once in the header. */
+export function singleCookieValue(header: string | undefined, target: string): string | undefined {
+  let found: string | undefined
+  let count = 0
+  for (const part of (header ?? '').split(';')) {
+    const index = part.indexOf('=')
+    if (index <= 0) continue
+    const name = part.slice(0, index).trim()
+    if (name !== target) continue
+    count += 1
+    if (count > 1) return undefined
+    try {
+      found = decodeURIComponent(part.slice(index + 1).trim())
+    } catch {
+      return undefined
+    }
+  }
+  return count === 1 ? found : undefined
+}
+
 export function tokenFromCookie(header: string | undefined): string | undefined {
-  return parseCookies(header)[SESSION_COOKIE]
+  return singleCookieValue(header, SESSION_COOKIE)
 }

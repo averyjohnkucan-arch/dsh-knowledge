@@ -5,13 +5,16 @@ import { pipeline } from 'node:stream/promises'
 // A private Harness can serve chat on a different origin from its anonymous
 // KB. Relay only the three read-only viewer resources from the configured
 // public endpoint. Authenticated deployments use the shared gateway instead.
-const viewerPath = /^\/api\/knowledge\/viewer\/(documents\/[\w-]+\/(citation-view|text-window|page-image))$/
+const viewerPath = /^\/api\/knowledge\/viewer\/(documents\/[\w-]+\/(citation-view|text-window|page-image|raw))$/
 
 export function registerPublicViewer(ctx: Context, origin: string) {
   ctx.on('connection/request', async (req, res, next) => {
     if (req.method !== 'GET' || !req.url?.startsWith('/api/knowledge/viewer/')) return next()
-    const match = viewerPath.exec(req.url.split('?')[0]!)
+    const parsedUrl = new URL(req.url, origin)
+    const match = viewerPath.exec(parsedUrl.pathname)
     if (!match) return next()
+    const isInlineHtml = match[2] === 'raw'
+    if (isInlineHtml && parsedUrl.searchParams.get('inline') !== '1') return next()
     // An anonymous KB is loopback-only. Keep that boundary on both ends
     // even when the Harness itself also accepts network connections.
     const peer = req.socket.remoteAddress?.replace(/^::ffff:/, '')
@@ -22,7 +25,7 @@ export function registerPublicViewer(ctx: Context, origin: string) {
       return
     }
     const target = new URL('/knowledge/' + match[1], origin)
-    target.search = new URL(req.url, origin).search
+    target.search = parsedUrl.search
     const closed = new AbortController()
     const cancel = () => closed.abort()
     res.once('close', cancel)
@@ -34,12 +37,22 @@ export function registerPublicViewer(ctx: Context, origin: string) {
       })
       const type = upstream.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase()
       const image = match[2] === 'page-image' && upstream.ok
-      if (!upstream.body || (image ? !/^image\/(png|jpeg|webp)$/.test(type ?? '') : type !== 'application/json')) {
+      const html = isInlineHtml && upstream.ok
+      const allowed = image
+        ? /^image\/(png|jpeg|webp)$/.test(type ?? '')
+        : html
+          ? type === 'text/html'
+          : type === 'application/json'
+      if (!upstream.body || !allowed) {
         await upstream.body?.cancel()
         throw Error('Unexpected viewer response')
       }
+      const upstreamType = upstream.headers.get('content-type')?.trim()
       res.writeHead(upstream.status, {
-        'content-type': type!, 'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff',
+        'content-type': html ? (upstreamType || 'text/html') : type!,
+        'cache-control': 'private, no-store',
+        'x-content-type-options': 'nosniff',
+        ...(html ? { 'content-security-policy': "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'" } : {}),
       })
       await pipeline(upstream.body as ReadableStream<Uint8Array>, res)
     } catch {

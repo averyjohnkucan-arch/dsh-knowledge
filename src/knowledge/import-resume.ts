@@ -420,7 +420,7 @@ export class DirectoryImportResumeStore {
       try {
         guard.exec('PRAGMA busy_timeout=0; BEGIN IMMEDIATE')
       } catch (error) {
-        if ((error as { errcode?: number }).errcode === 5) return undefined // SQLITE_BUSY
+        if ((((error as { errcode?: number }).errcode ?? 0) & 0xff) === 5) return undefined // SQLITE_BUSY / extended busy
         throw error
       }
       const lease = await this.claimLease(file)

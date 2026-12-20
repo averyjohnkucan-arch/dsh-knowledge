@@ -67,10 +67,21 @@ const MIME_BY_EXTENSION: Readonly<Record<string, string>> = {
   svg: 'image/svg+xml',
 }
 
+const SAFE_MEDIA_TYPE_RE = /^[a-z0-9!#$&^_.+-]{1,64}\/[a-z0-9!#$&^_.+-]{1,128}(?:[ \t]*;[ \t]*[a-z0-9!#$&^_.+-]{1,64}=(?:[a-z0-9!#$&^_.+-]{1,128}|"[\t\x20\x21\x23-\x5b\x5d-\x7e]{0,128}"))*$/i
+
+/** Strict RFC 9110 media-type syntax check (OWS is SP/HTAB only; rejects CR/LF/NUL/Unicode whitespace). */
+export function isValidMimeType(value: string): boolean {
+  if (/[\x00-\x08\x0a-\x1f\x7f\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]/.test(value)) return false
+  const trimmed = value.replace(/^[ \t]+|[ \t]+$/g, '')
+  return trimmed.length > 0 && trimmed.length <= 255 && SAFE_MEDIA_TYPE_RE.test(trimmed)
+}
+
 /** Keep a specific declared type. Browsers also send octet-stream for files whose type they cannot determine. */
 export function mimeTypeForFileName(fileName: string, declared?: string): string | undefined {
-  const type = declared?.split(';', 1)[0]?.trim().toLowerCase()
-  if (type && type !== 'application/octet-stream') return declared
+  const trimmed = typeof declared === 'string' ? declared.trim() : undefined
+  const valid = trimmed !== undefined && isValidMimeType(trimmed)
+  const type = valid ? trimmed.split(';', 1)[0]!.trim().toLowerCase() : undefined
+  if (valid && type && type !== 'application/octet-stream') return trimmed
   const extension = extensionOf(fileName)
   return Object.hasOwn(MIME_BY_EXTENSION, extension) ? MIME_BY_EXTENSION[extension] : type || undefined
 }
@@ -281,9 +292,9 @@ async function ocrFallback(bytes: Uint8Array, signal?: AbortSignal, fragmented?:
 }
 
 // Never accept a blank insert, a repeated stamp, or just a selectable
-// footer as evidence for a page whose visible content needs recognition.
+// header/footer as evidence for a page whose visible content needs recognition.
 function canUseNativePages(pages: NonNullable<PdfParseResult['pages']>): boolean {
-  return pages.every(({ scan, text }) => !scan || (text.trim().length >= 200 &&
+  return pages.every(({ scan, text, unmappedRaster }) => !scan || (!unmappedRaster && text.trim().length >= 200 &&
     new Set(text.split(/\r?\n/).map(line => line.trim()).filter(Boolean)).size >= 4))
 }
 
@@ -332,7 +343,8 @@ async function parsePdf(buffer: Uint8Array, signal?: AbortSignal, words?: PageWo
         if (!canUseNativePages(pages)) throw error
       }
     }
-    if (!canUseNativePages(pages)) throw ocrError('ocr_incomplete', 'PDF contains pages with no extractable text. Install OCR or use MinerU.')
+    if (!canUseNativePages(pages)) throw ocrError('ocr_incomplete',
+      'PDF contains pages with no extractable text layer usable without OCR (only isolated selectable fragments remain). Install OCR or use MinerU.')
     console.warn('[dsh-knowledge] OCR unavailable. Indexed the selectable PDF text only. Outlined or embedded content may be missing.')
     return markNativePages(pages.map(page => page.text))
   }
@@ -353,8 +365,10 @@ async function parsePdf(buffer: Uint8Array, signal?: AbortSignal, words?: PageWo
       recognized = await ocrFallback(buffer, signal, pages, undefined, words)
     } catch (error) {
       signal?.throwIfAborted()
-      if (['ocr_incomplete', 'ocr_gpu_busy', 'ocr_busy'].includes((error as { code?: string })?.code ?? '')) throw error
-      // continue to anydoc
+      const code = String((error as { code?: string })?.code ?? '')
+      // On pure native pages undergoing optional fragmentation repair, an
+      // unavailable/busy OCR engine should not reject readable native text.
+      if (code.startsWith('ocr_') && !['ocr_unavailable', 'ocr_gpu_busy'].includes(code)) throw error
     }
     if (recognized.trim().length > 0) return recognized
     if (pages && pages.length > 1) return native()
@@ -538,7 +552,7 @@ const PDF_PARSE_WORKER_TIMEOUT_MS = 120_000
 
 interface PdfParseResult {
   text: string
-  pages?: Array<{ text: string; scan: boolean }>
+  pages?: Array<{ text: string; scan: boolean; unmappedRaster?: boolean }>
   scannedSubset?: Uint8Array
 }
 

@@ -1104,16 +1104,24 @@ class DomainStore implements Store {
     this.chunkDb.putChunkBatch(chunks)
   }
 
+  private readonly activeChunkOps = new Set<Promise<unknown>>()
+
+  private async trackChunkOp<T>(work: () => Promise<T>): Promise<T> {
+    const op = work()
+    this.activeChunkOps.add(op)
+    try { return await op } finally { this.activeChunkOps.delete(op) }
+  }
+
   async deleteChunks(docId: string, baseId?: string): Promise<void> {
     // `await`, not a bare call: the lane batches its sweep and yields to the
     // event loop, so returning early would let the caller delete the document
     // row while chunk rows are still present (they keep matching search), and
     // would turn any later failure into an unhandled rejection.
-    await this.chunkDb.deleteChunks(docId, baseId)
+    await this.trackChunkOp(() => this.chunkDb.deleteChunks(docId, baseId))
   }
 
   async deleteChunksByBase(baseId: string): Promise<void> {
-    await this.chunkDb.deleteChunksByBase(baseId)
+    await this.trackChunkOp(() => this.chunkDb.deleteChunksByBase(baseId))
   }
 
   migrateEncoderTag(previous: string, next: string): Promise<void> {
@@ -1292,42 +1300,44 @@ class DomainStore implements Store {
   }
 
   async reconcileOrphanChunks(): Promise<number> {
-    if (this.startupGuard || this.inventoryProblem()) {
-      console.warn('dsh-knowledge: refusing orphan cleanup: base inventory is incomplete')
-      return 0
-    }
-    const documents = this.chunkDb.listDocumentHeaders()
-    const known = new Set<string>()
-    for (const doc of documents) {
-      if (this.getBase(doc.baseId) !== undefined) known.add(doc.id)
-    }
-    const orphaned: string[] = []
-    for (const docId of this.chunkDb.docIdsWithChunks()) {
-      if (!known.has(docId)) orphaned.push(docId)
-    }
-    // Startup cleanup must never be the largest deleter in the database. If the
-    // document or base metadata did not load (for example a transient read
-    // failure), every chunk looks orphaned; deleting them would turn a metadata
-    // hiccup into a full index loss. Require documents to exist, and cap one
-    // cleanup pass at max(50, 10% of documents); anything larger is reported for
-    // an explicit operator decision instead.
-    if (documents.length === 0 && orphaned.length > 0) {
-      console.warn(`dsh-knowledge: refusing to remove ${orphaned.length} chunk set(s): document metadata is empty`)
-      return 0
-    }
-    const cap = Math.max(50, Math.floor(documents.length * 0.1))
-    if (orphaned.length > cap) {
-      console.warn(`dsh-knowledge: refusing to remove ${orphaned.length} orphaned chunk set(s) in one pass (limit ${cap}). See docs/it-runbook.md#when-orphan-cleanup-stops`)
-      return 0
-    }
-    let removed = 0
-    for (const docId of orphaned) {
-      // deleteChunks batches the sweep, fires the FTS tombstones, and drops the
-      // doc from the vector cache — the same path a normal delete takes.
-      await this.chunkDb.deleteChunks(docId)
-      removed += 1
-    }
-    return removed
+    return this.trackChunkOp(async () => {
+      if (this.startupGuard || this.inventoryProblem()) {
+        console.warn('dsh-knowledge: refusing orphan cleanup: base inventory is incomplete')
+        return 0
+      }
+      const documents = this.chunkDb.listDocumentHeaders()
+      const known = new Set<string>()
+      for (const doc of documents) {
+        if (this.getBase(doc.baseId) !== undefined) known.add(doc.id)
+      }
+      const orphaned: string[] = []
+      for (const docId of this.chunkDb.docIdsWithChunks()) {
+        if (!known.has(docId)) orphaned.push(docId)
+      }
+      // Startup cleanup must never be the largest deleter in the database. If the
+      // document or base metadata did not load (for example a transient read
+      // failure), every chunk looks orphaned; deleting them would turn a metadata
+      // hiccup into a full index loss. Require documents to exist, and cap one
+      // cleanup pass at max(50, 10% of documents); anything larger is reported for
+      // an explicit operator decision instead.
+      if (documents.length === 0 && orphaned.length > 0) {
+        console.warn(`dsh-knowledge: refusing to remove ${orphaned.length} chunk set(s): document metadata is empty`)
+        return 0
+      }
+      const cap = Math.max(50, Math.floor(documents.length * 0.1))
+      if (orphaned.length > cap) {
+        console.warn(`dsh-knowledge: refusing to remove ${orphaned.length} orphaned chunk set(s) in one pass (limit ${cap}). See docs/it-runbook.md#when-orphan-cleanup-stops`)
+        return 0
+      }
+      let removed = 0
+      for (const docId of orphaned) {
+        // deleteChunks batches the sweep, fires the FTS tombstones, and drops the
+        // doc from the vector cache — the same path a normal delete takes.
+        await this.chunkDb.deleteChunks(docId)
+        removed += 1
+      }
+      return removed
+    })
   }
 
   get retrievalLane(): RetrievalLane {
@@ -1480,10 +1490,15 @@ class DomainStore implements Store {
   drainCheckpoint(): Promise<void> { return this.chunkDb.waitForCheckpoint() }
 
   async close(): Promise<void> {
-    await this.documentWriteChain
-    await this.globalWriteChain
-    await this.metadata.drain()
-    this.chunkDb.close()
+    for (;;) {
+      const pending = [...this.activeChunkOps]
+      await this.documentWriteChain
+      await this.globalWriteChain
+      await this.metadata.drain()
+      if (!pending.length && !this.activeChunkOps.size) break
+      await Promise.allSettled(pending)
+    }
+    await this.chunkDb.closeAsync()
     await this.domain.close()
   }
 }

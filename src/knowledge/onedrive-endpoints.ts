@@ -1,16 +1,12 @@
 import type { AuthorizationServer } from 'oauth4webapi'
+import { GRAPH_CLOUDS, PUBLIC_GRAPH_LOGIN } from './graph-clouds.js'
 import { DEFAULT_GRAPH_BASE_URL } from './sharepoint.js'
 import type { KnowledgeConfig } from './types.js'
 
-export type OneDriveSettings = Pick<KnowledgeConfig, 'sharepointBaseUrl' | 'sharepointTokenUrl'>
-
-// https://learn.microsoft.com/en-us/graph/deployments
-const clouds = new Map([
-  ['https://graph.microsoft.com', { login: 'https://login.microsoftonline.com', downloads: ['1drv.com', 'onedrive.live.com', 'sharepoint.com'] }],
-  ['https://graph.microsoft.us', { login: 'https://login.microsoftonline.us', downloads: ['sharepoint.us'] }],
-  ['https://dod-graph.microsoft.us', { login: 'https://login.microsoftonline.us', downloads: ['sharepoint-mil.us'] }],
-  ['https://microsoftgraph.chinacloudapi.cn', { login: 'https://login.chinacloudapi.cn', downloads: ['sharepoint.cn'] }],
-])
+/** Both endpoints are optional: an omitted value means the public-cloud
+ * default. Callers may supply a partial snapshot and still get a valid
+ * endpoint set. */
+export type OneDriveSettings = Partial<Pick<KnowledgeConfig, 'sharepointBaseUrl' | 'sharepointTokenUrl' | 'sharepointTenantId'>>
 
 function endpoint(value: string) {
   const url = URL.parse(value.replace(/\/+$/, ''))
@@ -19,15 +15,19 @@ function endpoint(value: string) {
 }
 
 /** Pin both sides of the PKCE exchange and the delegated scope to the same
- * configuration snapshot. A malformed override must never fall back silently. */
+ * configuration snapshot. A malformed override or a custom Graph host without
+ * an explicit token URL must never fall back silently to the public cloud. */
 export function oneDriveEndpoints(settings?: OneDriveSettings) {
-  const base = endpoint(settings?.sharepointBaseUrl.trim() || DEFAULT_GRAPH_BASE_URL)
+  const base = endpoint(settings?.sharepointBaseUrl?.trim() || DEFAULT_GRAPH_BASE_URL)
   if (!base) return
-  const cloud = clouds.get(base.origin)
-  const login = cloud?.login ?? 'https://login.microsoftonline.com'
-  const token = endpoint(settings?.sharepointTokenUrl.trim() || login + '/common/oauth2/v2.0/token')
+  const cloud = GRAPH_CLOUDS.get(base.origin)
+  const explicitToken = settings?.sharepointTokenUrl?.trim()
+  if (!cloud && !explicitToken) return
+  const login = cloud?.login ?? PUBLIC_GRAPH_LOGIN
+  const tenant = settings?.sharepointTenantId?.trim() || 'common'
+  const token = endpoint(explicitToken || `${login}/${encodeURIComponent(tenant)}/oauth2/v2.0/token`)
   if (!token || !token.pathname.endsWith('/token')) return
-  if (cloud && [...clouds.values()].some(other => other.login === token.origin && other.login !== login)) return
+  if (cloud && [...GRAPH_CLOUDS.values()].some(other => other.login === token.origin && other.login !== login)) return
   const server: AuthorizationServer = {
     issuer: token.href.replace(/\/oauth2\/v2\.0\/token$/, '/v2.0').replace(/\/token$/, ''),
     authorization_endpoint: new URL('authorize', token).href,

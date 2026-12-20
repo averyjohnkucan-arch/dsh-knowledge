@@ -2,7 +2,7 @@
 
 Search a document library, follow a claim back to its source, and inspect the exact passage on the original page. Run Knowledge inside DeepSeek Harness, open it as a standalone service, or connect multiple Harness profiles to a shared index.
 
-[Review branch](https://github.com/averyjohnkucan-arch/dsh-knowledge/tree/fix/v3.0.0-rc.2) · [Review guide](./docs/REVIEW-GUIDE.md) · [中文](./README.zh-CN.md)
+[Release notes](./docs/releases/v3.0.0-rc.2.md) · [Architecture](./docs/architecture.md) · [Search guide](./docs/search-guide.md) · [Operator runbook](./docs/it-runbook.md) · [中文](./README.zh-CN.md)
 
 ## Try it with three PDFs
 
@@ -54,9 +54,9 @@ Restart Harness and open **Knowledge** in the sidebar. For the split setup, use 
 - **Deep Research.** Follow searches across documents, inspect evidence, and see progress, gaps and credit usage. [Research contract](https://github.com/averyjohnkucan-arch/dsh-knowledge/blob/fix/v3.0.0-rc.2/deploy/RESEARCH.md)
 - **Operations.** Configure identity, permitted libraries, scheduling, recovery and backup. [Operator runbook](./docs/it-runbook.md) · [Worker scheduling](./docs/SCHEDULER.md)
 
-## Review status
+## Release notes
 
-**v3.0.0-rc.2 is a release candidate for independent review.** Start with the [review guide](./docs/REVIEW-GUIDE.md) for the build, paths to inspect, and outstanding field checks. Record the commit with `git rev-parse HEAD` for repeatable results. Published packages from other branches may have different storage layouts and install steps.
+See [v3.0.0-rc.2 release notes](./docs/releases/v3.0.0-rc.2.md) and [CHANGELOG.md](./CHANGELOG.md) for full details on PDF/OCR ingestion, large-library retrieval, Deep Research, async imports, packaging, and standalone deployment.
 
 [Architecture](./docs/architecture.md) · [Build and test](./CONTRIBUTING.md) · [Changes](./CHANGELOG.md) · [License](./LICENSE)
 

@@ -29,7 +29,7 @@ parentPort.on('message', ({ id, flag, plan }) => {
       }
       check(plan.deadline)
     } finally {
-      db.exec('ROLLBACK')
+      if (db.isTransaction) db.exec('ROLLBACK')
     }
     parentPort.postMessage({ id, total, rows })
   } catch (error) { parentPort.postMessage({ id, error: String(error.message) }) }

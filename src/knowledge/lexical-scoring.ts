@@ -1,4 +1,5 @@
 import { type ChunkRow, rowToChunk } from './chunk-row.js'
+import { comparisonSubjects } from './comparison.js'
 import type { LaneHit, LaneResult, RetrievalDocumentFilter } from './retrieval-lane.js'
 import { extractStrictIdentifiers, identifierFragments } from './identifier.js'
 import { isShortCode, MAX_MATCH_TERMS } from './lexical-query.js'
@@ -45,7 +46,7 @@ function lexicalTerms(query: string) {
   const fragments = identifierFragments(identifiers)
   const compounds = identifiers.filter(id => id.kind === 'compound' && /[.:/-]/.test(id.value)).map(id => id.value)
   const short = [...new Set(words.filter(word => [...word].length < 3 && !fragments.has(word.toLowerCase()) &&
-    !(firstPerson && /^[iI]$/.test(word)) && !isShortFunctionWord(word)))]
+    !(firstPerson && /^[iI]$/.test(word)) && !(words.length > 1 && /^vs$/i.test(word)) && !isShortFunctionWord(word)))]
   const long = words.filter(word => [...word].length >= 3)
   const distinct = [...new Set([...compounds, ...queryTerms(cleaned, long, short), ...trigrams])]
   if (distinct.length > MAX_MATCH_TERMS) {
@@ -58,16 +59,20 @@ function lexicalTerms(query: string) {
     (cleaned.includes('?') && /(?:\band\b|,\s+(?:The\s+)?[A-Z])/u.test(cleaned))
   const names = new Set(words.filter(word => /^[A-Z][a-z]+$/.test(word) && !QUESTION_WORDS.has(word.toLowerCase())))
   const multiTerm = !UNSEGMENTED_SCRIPT.test(cleaned) && (comparison || wordTerms(distinct).length > 1)
-  const multiCode = short.filter(isShortCode).length > 1
+  const multiCode = short.filter(isShortCode).length > 1 || comparisonSubjects(cleaned).length > 1
   const location = cleaned.match(/\bin\s+([A-Z]{2})[?.!\s]*$/i)?.[1]
+  const acronymShort = short.filter(word => /^[A-Z]{2}$/.test(word) || (/^[a-z]{2}$/.test(word) && !SHORT_FUNCTION_WORDS.has(word)))
   const rankedShort = short.filter(word => {
     if (isShortCode(word)) return multiCode
     if (comparison && names.size >= 3 && names.has(word)) return true
     if (!multiTerm) return false
     if (/^\d{1,2}$/.test(word)) return true
-    return /^[A-Z]{2}$/.test(word) && !SHORT_FUNCTION_WORDS.has(word.toLowerCase()) && word !== location
+    const isAcronym = /^[A-Z]{2}$/.test(word) || (/^[a-z]{2}$/.test(word) && !SHORT_FUNCTION_WORDS.has(word))
+    if (!isAcronym || word.toLowerCase() === location?.toLowerCase()) return false
+    if (!SHORT_FUNCTION_WORDS.has(word.toLowerCase())) return true
+    return comparison && acronymShort.length >= 2
   })
-  const mandatory = short.filter(word => !rankedShort.includes(word) && !(multiCode && /^vs$/i.test(word)))
+  const mandatory = short.filter(word => !rankedShort.includes(word))
   return { matchTerms: distinct.slice(0, MAX_MATCH_TERMS), shortTerms: mandatory, rankedShort }
 }
 
@@ -82,7 +87,7 @@ function isShortFunctionWord(word: string): boolean {
 
 const SHORT_FUNCTION_WORDS = new Set([
   'a', 'an', 'am', 'as', 'at', 'be', 'by', 'do', 'go', 'if', 'in', 'is', 'it',
-  'he', 'me', 'my', 'of', 'on', 'or', 'so', 'to', 'uh', 'um', 'up', 'us', 'we',
+  'he', 'me', 'my', 'no', 'of', 'on', 'or', 'so', 'to', 'uh', 'um', 'up', 'us', 'we',
 ])
 
 // The substring lane is OR-based. Searching for "please" or "you" there
@@ -152,7 +157,8 @@ export function rankRows(
       // complete tokens once per passage, without excluding sibling facts
       // or allowing a table of repeated numbers to dominate the result.
       if (boosts.size) {
-        const found = new Set(extractFtsTokens(row.text.toLowerCase()).filter(term => keywords.has(term)))
+        const searchBody = (row.context ? row.context + '\n' + row.text : row.text).toLowerCase()
+        const found = new Set(extractFtsTokens(searchBody).filter(term => keywords.has(term)))
         let short = 0
         for (const word of found) if (boosts.has(word)) short++
         const supporting = found.size - short

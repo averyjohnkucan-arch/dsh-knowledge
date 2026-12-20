@@ -15,6 +15,7 @@ import { indexerRoute, modelDecisions } from './research-tool.js'
 import { estimateContextTokens } from '../knowledge/context-protocol.js'
 import { clipRange, portableEvidence, searchNotices, sourceLabel, CITATION_GUIDANCE, SEARCH_RENDER_MAX_TOKENS } from './render.js'
 import { requireDocumentEnabled, knowledgeUsage } from './tool-access.js'
+import { readerSearchPolicy } from './reader-policy.js'
 import { retrieveForTurn } from './auto-retrieve.js'
 import { IndexResearchJobs } from './index-research-jobs.js'
 
@@ -67,9 +68,7 @@ async function excerpts(service: KnowledgeService, req: Extract<Request, {kind: 
   const result = req.kind === 'search'
     ? await search({ query, baseIds: bases, topK: req.topK ?? 4 }, {
       focus: true,
-      // Reader passages can be reranked locally after authorization. Do
-      // not forward them to a remote reranker on behalf of a reader.
-      ...(reader && { freshPermissions: true, rerank: 'local-only' as const }),
+      ...readerSearchPolicy(reader),
       signal: AbortSignal.any([signal, AbortSignal.timeout(SEARCH_TIMEOUT_MS)]),
       deadlineAt: Date.now() + SEARCH_TIMEOUT_MS, accepts, omitted,
     })
@@ -112,7 +111,7 @@ function harnessDecisions(connection: Channel): Decide {
   let seq = 0
   // Keep exactly one outstanding read even when a viewer leaves mid-step.
   // An interrupted response cannot be used for a later attempt.
-  let pending: Promise<any> | undefined
+  let pending: Promise<Record<string, unknown>> | undefined
   return async (state, signal) => {
     const attempt = ++seq
     connection.send({ kind: 'decide', attempt, state })
@@ -122,14 +121,14 @@ function harnessDecisions(connection: Channel): Decide {
     signal.addEventListener('abort', pause, { once: true })
     try {
       for (;;) {
-        pending ??= connection.read()
+        pending ??= connection.read() as Promise<Record<string, unknown>>
         const next = await untilAbort(pending, signal)
         pending = undefined
         if (next.kind !== 'decision') throw new Error('Unexpected research response.')
         if (next.attempt !== attempt) continue
         if (next.truncated) throw new ResearchOutputLimit()
         if (next.failed) throw new Error('Harness model unavailable.')
-        return next.action
+        return next.action as Awaited<ReturnType<Decide>>
       }
     } finally { signal.removeEventListener('abort', pause) }
   }
@@ -140,10 +139,15 @@ export function indexHandler(ctx: Context) {
   const presence = service.chatPresence
   const durable = new IndexResearchJobs(service)
   const slots = new Capacity(2, 0, () => new Error('Research at capacity.'))
-  const watchers = new Map<string, { run: string; presenceRun: string | undefined; signal: AbortSignal; reader?: ChatReader }>()
+  const watchers = new Map<string, { run: string; presenceRun: string | undefined; signal: AbortSignal; reader?: ChatReader; supersede: () => void }>()
   return async (connection: Channel) => {
     let signal = AbortSignal.any([connection.signal, service.serviceSignal])
-    const req = request.parse(await untilAbort(connection.read(), AbortSignal.any([signal, AbortSignal.timeout(5000)])))
+    const parsed = request.safeParse(await untilAbort(connection.read(), AbortSignal.any([signal, AbortSignal.timeout(5000)])))
+    if (!parsed.success) {
+      connection.send({ kind: 'error', code: 'invalid_request', message: parsed.error.issues[0]?.message ?? 'Invalid request.' })
+      return
+    }
+    const req = parsed.data
     await untilAbort(service.whenReady(), signal)
     if (req.kind === 'health') return connection.send({ kind: 'health', version: 1 })
     if (req.kind === 'stopResearch') {
@@ -156,25 +160,34 @@ export function indexHandler(ctx: Context) {
     }
     if (req.kind === 'watch') {
       if (req.origin !== service.citationOrigin()) throw new Error('Public origins must match.')
-      if (watchers.has(req.session)) throw new Error('Turn already running.')
       const reader = req.reader === undefined ? undefined : verifyChatReader(service.auth, req.reader)
       if (!reader && (req.reader !== undefined || splitChatReaderRequired())) throw new Error('Chat reader session unavailable.')
-      if (reader) signal = AbortSignal.any([signal, reader.signal])
+      const prior = watchers.get(req.session)
+      if (prior) {
+        if (prior.reader?.user.id !== reader?.user.id) throw new Error('Turn already running.')
+        prior.supersede()
+      }
+      const own = new AbortController()
+      signal = AbortSignal.any([signal, own.signal, ...(reader ? [reader.signal] : [])])
       const run = randomBytes(32).toString('hex')
       const sharedHardware = process.env.DSH_KNOWLEDGE_SHARED_HARDWARE === '1'
       let reservation: string | undefined
+      let presenceRun: string | undefined
+      let entry: { run: string; presenceRun: string | undefined; signal: AbortSignal; reader?: ChatReader; supersede: () => void } | undefined
       try {
         presence.begin(req.session, req.message, req.rpc, () => {
-          if (!connection.signal.aborted) connection.send({ kind: 'cancel' })
+          if (!connection.signal.aborted && !own.signal.aborted) connection.send({ kind: 'cancel' })
         }, reader?.user.id)
-        const presenceRun = presence.currentRun(req.session)
+        presenceRun = presence.currentRun(req.session)
         if (req.resumeJob && (!reader || !presenceRun || !durable.canResume(req.resumeJob, presenceRun, reader))) {
           return connection.send({ kind: 'error' })
         }
-        watchers.set(req.session, { run, presenceRun, signal, reader })
+        entry = { run, presenceRun, signal, reader, supersede: () => own.abort() }
+        watchers.set(req.session, entry)
         connection.send({ kind: 'watching', run, sharedHardware })
         for (;;) {
-          const frame = await untilAbort(connection.read(), signal)
+          // Client sends keepalive pings every 60s; reclaim half-open sockets after 150s of silence.
+          const frame = await untilAbort(connection.read(), AbortSignal.any([signal, AbortSignal.timeout(150_000)]))
           if (frame.kind === 'interactive' && sharedHardware) {
             if (!reservation) {
               reservation = 'bridge:' + run
@@ -186,6 +199,7 @@ export function indexHandler(ctx: Context) {
           connection.send({ kind: 'pong' })
         }
       } catch (error) {
+        if (own.signal.aborted) return
         if (!connection.signal.aborted && reader?.signal.aborted) {
           connection.send({ kind: 'cancel' })
           return
@@ -193,8 +207,12 @@ export function indexHandler(ctx: Context) {
         throw error
       } finally {
         if (reservation) service.endInteractiveEmbedding(reservation)
-        watchers.delete(req.session)
-        presence.end(req.session)
+        if (entry && watchers.get(req.session) === entry) {
+          watchers.delete(req.session)
+          if (presence.currentRun(req.session) === presenceRun) presence.end(req.session)
+        } else if (!entry && presenceRun !== undefined && presence.currentRun(req.session) === presenceRun) {
+          presence.end(req.session)
+        }
       }
       return
     }

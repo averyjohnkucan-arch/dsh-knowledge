@@ -32,6 +32,11 @@ export interface RetrievalLaneStatus {
 export interface RetrievalStatus {
   /** The candidate set was empty before any retrieval lane was needed. */
   readonly emptyScope?: boolean
+  /** Some nonempty groups could not use an encoder that other groups used.
+   * An error code may remain on a successful lane for compatibility; this
+   * field states unambiguously that the returned lanes cover only part of
+   * the requested scope. */
+  readonly partialCoverage?: boolean
   readonly requestedMode: SearchMode
   readonly effectiveMode: SearchMode
   readonly lexical: RetrievalLaneStatus

@@ -22,7 +22,9 @@ it('keeps a dense searchable layer on a full-page facsimile', async () => {
   await expect(parseDocumentBuffer(makePdf(body, false, 790), 'opinion.pdf')).resolves.toContain('Line 7')
 })
 
-it('warns before retaining substantial native evidence when optional OCR is unavailable', async () => {
+it('keeps dense native text beside decorative outlines without a false OCR warning', async () => {
+  // Glyph-sized vector decoration beside a complete text layer must not be
+  // mistaken for outlined lettering (the original 29/29 PDF rejection).
   const triangles = Array.from({ length: 12 }, (_, i) => {
     const x = 30 + 20 * i
     return x + ' 90 m ' + (x + 5) + ' 105 l ' + (x + 10) + ' 90 l h'
@@ -30,7 +32,7 @@ it('warns before retaining substantial native evidence when optional OCR is unav
   const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
   try {
     await expect(parseDocumentBuffer(makePdf(body, false, 0, 1, triangles), 'report.pdf')).resolves.toContain('Line 7')
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('OCR unavailable'))
+    expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('OCR unavailable'))
   } finally { warn.mockRestore() }
 })
 

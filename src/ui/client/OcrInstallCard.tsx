@@ -119,9 +119,10 @@ export function OcrInstallCard(props: OcrInstallCardProps): JSX.Element {
     try {
       const config = await api.getConfig()
       if (!current()) return
-      if (!('ocrInstallDir' in config)) throw new Error(t('pipelineUnavailable'))
-      const path = config.ocrInstallDir ?? ''
-      const settings = { fallback: config.ocrCpuFallback ?? false, reserve: String(config.ocrMinFreeGpuMiB ?? 4096) }
+      if (!('ocrInstallDir' in config) && !('ocrCpuFallback' in config)) throw new Error(t('pipelineUnavailable'))
+      const admin = config as { ocrInstallDir?: string; ocrCpuFallback?: boolean; ocrMinFreeGpuMiB?: number }
+      const path = admin.ocrInstallDir ?? ''
+      const settings = { fallback: admin.ocrCpuFallback ?? false, reserve: String(admin.ocrMinFreeGpuMiB ?? 4096) }
       setSavedOcr(settings)
       setFallback(settings.fallback)
       setReserve(settings.reserve)
@@ -133,7 +134,6 @@ export function OcrInstallCard(props: OcrInstallCardProps): JSX.Element {
   }
 
   useEffect(() => {
-    if (compact) return
     let cancelled = false
     void loadDirectory(() => !cancelled)
     return () => { cancelled = true }
@@ -197,19 +197,27 @@ export function OcrInstallCard(props: OcrInstallCardProps): JSX.Element {
   }
 
   const saveDir = async (): Promise<void> => {
-    if (savedDir === null || !valid || (!changed && dir.trim() === savedDir) || busy || active) return
+    const dirChanged = !compact && dir.trim() !== savedDir
+    if (savedDir === null || !valid || (!changed && !dirChanged) || busy || active) return
     setBusy(true)
     setError(null)
     try {
       review(null)
       directoryEdit.current++
       const config = await api.setConfig({
-        ...(dir.trim() !== savedDir && { ocrInstallDir: dir.trim() }),
+        ...(dirChanged && { ocrInstallDir: dir.trim() }),
         ...(changed && { ocrCpuFallback: fallback, ocrMinFreeGpuMiB: Number(reserve) }),
       })
-      setSavedOcr({ fallback, reserve })
-      setDir(config.ocrInstallDir ?? '')
-      setSavedDir(config.ocrInstallDir ?? '')
+      const nextOcr = {
+        fallback: typeof config?.ocrCpuFallback === 'boolean' ? config.ocrCpuFallback : fallback,
+        reserve: typeof config?.ocrMinFreeGpuMiB === 'number' ? String(config.ocrMinFreeGpuMiB) : reserve,
+      }
+      setSavedOcr(nextOcr)
+      setFallback(nextOcr.fallback)
+      setReserve(nextOcr.reserve)
+      const nextDir = config?.ocrInstallDir ?? (dirChanged ? dir.trim() : savedDir)
+      setDir(nextDir)
+      setSavedDir(nextDir)
       setStatus(null)
       await refresh()
     } catch (err) {
@@ -238,6 +246,11 @@ export function OcrInstallCard(props: OcrInstallCardProps): JSX.Element {
             {status !== null && (
               <span style={{ ...badge, color: tone, borderColor: tone }}>
                 {legacy ? t('ocrStateDetected') : t(STATUS_LABEL[status.state])}
+              </span>
+            )}
+            {savedOcr.fallback && !ready && (
+              <span style={{ ...badge, color: C.accent, borderColor: C.accent }}>
+                CPU OCR
               </span>
             )}
           </div>
@@ -300,41 +313,63 @@ export function OcrInstallCard(props: OcrInstallCardProps): JSX.Element {
         )}
       </div>
 
-      {!compact && (
-        <div style={{ marginTop: 12, borderTop: `1px solid ${C.border}`, paddingTop: 10 }}>
-          <fieldset disabled={active || busy || savedDir === null} style={{ border: 0, padding: 0, margin: '0 0 12px', display: 'grid', gap: 8, minWidth: 0 }}>
-            <label><input type="checkbox" checked={fallback} onChange={e => setFallback(e.currentTarget.checked)} /> {t('ocrCpuFallback')}</label>
-            <label>{t('ocrReserve')} <input type="number" min={0} max={1048576} value={reserve}
-              aria-invalid={!valid} onChange={e => setReserve(e.currentTarget.value)} /></label>
-          </fieldset>
-          <label style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 6 }}>{t('ocrInstallDir')}</label>
-          {directoryError !== null && (
-            <div style={style.error}>
-              {directoryError}{' '}
-              <button style={style.button} disabled={busy} onClick={() => loadDirectory()}>{t('localModelRetry')}</button>
-            </div>
-          )}
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <input
-              style={{ ...style.input, flex: '1 1 260px', minWidth: 0 }}
-              placeholder={DEFAULT_ROOT}
-              value={dir}
-              disabled={active || busy || savedDir === null}
-              spellCheck={false}
-              onChange={event => { directoryEdit.current++; review(null); setDir(event.target.value) }}
-            />
-            {pickDirectory !== undefined && (
-              <button className="kb-btn" style={style.button} disabled={active || busy || savedDir === null} onClick={() => void browse()}>
-                <IconFolderSearch size={13} />
+      <div style={{ marginTop: 12, borderTop: `1px solid ${C.border}`, paddingTop: 10 }}>
+        {directoryError !== null && (
+          <div style={{ ...style.error, marginBottom: 8 }}>
+            {directoryError}{' '}
+            <button style={style.button} disabled={busy} onClick={() => void loadDirectory()}>{t('localModelRetry')}</button>
+          </div>
+        )}
+        <fieldset disabled={active || busy || savedDir === null} style={{ border: 0, padding: 0, margin: compact ? 0 : '0 0 12px', display: 'grid', gap: 8, minWidth: 0 }}>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' }}>
+            <input type="checkbox" checked={fallback} onChange={e => setFallback(e.currentTarget.checked)} />
+            <span>{t('ocrCpuFallback')}</span>
+          </label>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 12 }}>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <span>{t('ocrReserve')}</span>
+              <input
+                style={{ ...style.input, width: 96 }}
+                type="number"
+                min={0}
+                max={1048576}
+                value={reserve}
+                aria-invalid={!valid}
+                onChange={e => setReserve(e.currentTarget.value)}
+              />
+            </label>
+            {compact && (
+              <button className="kb-btn" style={style.button} disabled={active || busy || savedDir === null || !valid || !changed} onClick={() => void saveDir()}>
+                {t('save')}
               </button>
             )}
-            <button className="kb-btn" style={style.button} disabled={active || busy || savedDir === null || !valid || (!changed && dir.trim() === savedDir)} onClick={() => void saveDir()}>
-              {t('save')}
-            </button>
           </div>
-          <p style={style.hint}>{t('ocrInstallDirHint')}</p>
-        </div>
-      )}
+        </fieldset>
+        {!compact && (
+          <>
+            <label style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 6 }}>{t('ocrInstallDir')}</label>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <input
+                style={{ ...style.input, flex: '1 1 260px', minWidth: 0 }}
+                placeholder={DEFAULT_ROOT}
+                value={dir}
+                disabled={active || busy || savedDir === null}
+                spellCheck={false}
+                onChange={event => { directoryEdit.current++; review(null); setDir(event.target.value) }}
+              />
+              {pickDirectory !== undefined && (
+                <button className="kb-btn" style={style.button} disabled={active || busy || savedDir === null} onClick={() => void browse()}>
+                  <IconFolderSearch size={13} />
+                </button>
+              )}
+              <button className="kb-btn" style={style.button} disabled={active || busy || savedDir === null || !valid || (!changed && dir.trim() === savedDir)} onClick={() => void saveDir()}>
+                {t('save')}
+              </button>
+            </div>
+            <p style={style.hint}>{t('ocrInstallDirHint')}</p>
+          </>
+        )}
+      </div>
     </div>
   )
 }

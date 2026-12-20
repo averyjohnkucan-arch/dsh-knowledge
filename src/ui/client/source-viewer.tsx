@@ -197,7 +197,13 @@ async function fetchJson<T>(path: string, signal?: AbortSignal): Promise<T> {
   })
   signal?.throwIfAborted()
   checkSession(response)
-  const body = await response.json() as { ok?: boolean; value?: T; error?: { message?: string; reason?: string; code?: string } }
+  let body: { ok?: boolean; value?: T; error?: { message?: string; reason?: string; code?: string } }
+  try {
+    body = await response.json() as typeof body
+  } catch (err) {
+    if (signal?.aborted || (err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError'))) throw err
+    throw new Error(`HTTP ${response.status}`)
+  }
   if ((response.status === 429 || response.status === 503) && body.error?.code === 'ocr_busy') throw new HighlightBusy(body.error.message)
   if (response.status === 409 && body.error?.reason === 'superseded_citation') {
     throw new SupersededCitation()
@@ -947,9 +953,17 @@ function CitationDocument({ params }: { params: OriginalParams }): React.ReactEl
   const web = view.original?.kind === 'web' ? view.original : undefined
   const website = webLink(web?.webUrl)
   if (!showText && target && view.publication && (view.original?.kind === 'html-file' || web?.text?.trim())) {
-    const url = new URL(publishedOriginal(target, view.publication))
-    url.searchParams.set('inline', '1')
-    const destination = web ? website : url.href
+    const externalUrl = new URL(publishedOriginal(target, view.publication))
+    externalUrl.searchParams.set('inline', '1')
+    const relayHtml = bridge && bridge.publicOrigin !== window.location.origin && !bridge.chatReaders
+    const frameUrl = relayHtml
+      ? new URL(`/api/knowledge/viewer/documents/${encodeURIComponent(target.docId)}/raw`, window.location.origin)
+      : externalUrl
+    if (relayHtml) {
+      frameUrl.searchParams.set('publication', view.publication)
+      frameUrl.searchParams.set('inline', '1')
+    }
+    const destination = web ? website : externalUrl.href
     return (
       <section style={{ height: '100%', display: 'flex', flexDirection: 'column', minHeight: 0 }}>
         <header className="kb-original-bar">
@@ -962,7 +976,7 @@ function CitationDocument({ params }: { params: OriginalParams }): React.ReactEl
           ? <pre style={{ overflow: 'auto', whiteSpace: 'pre-wrap', padding: 18 }}>{web.text}</pre>
           : <iframe title={t('viewerOriginal')} sandbox="" referrerPolicy="no-referrer"
               style={{ border: 0, flex: 1, width: '100%', background: '#fff' }}
-              src={web ? undefined : url.href} srcDoc={web ? webFrame(web.text!) : undefined} />}
+              src={web ? undefined : frameUrl.href} srcDoc={web ? webFrame(web.text!) : undefined} />}
       </section>
     )
   }

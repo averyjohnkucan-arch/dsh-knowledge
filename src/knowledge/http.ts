@@ -12,11 +12,13 @@ import { pipeline } from 'node:stream/promises'
 
 import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { isIP } from 'node:net'
 import { lookup } from 'node:dns/promises'
 import { assertSearchScope } from './search-scope.js'
 import { failedItems } from './import-resume.js'
 import type { ImportQuota, KnowledgeService } from './index.js'
 import { ConflictError, DirectorySourceError, DocumentChangedError, ExportCancelledError, InvalidRequestError, NotFoundError } from './service-errors.js'
+import { MetadataWriteError } from './metadata-write.js'
 import { PdfViewBusyError } from './pdf-view-workers.js'
 import { ProcessingPausedError } from './processing-gate.js'
 import { StorageUnavailableError } from './store.js'
@@ -25,7 +27,7 @@ import { displayUrl, redactBaseConfig, visibleDrive } from './base-summary.js'
 export { InvalidRequestError } from './service-errors.js'
 import { estimateFileStorageBytes, estimatePathImportBytes } from './storage-estimate.js'
 import { originalContentType } from './text-encoding.js'
-import { mimeTypeForFileName } from './parse.js'
+import { isValidMimeType, mimeTypeForFileName } from './parse.js'
 import { baseConfigSchema, clearsBaseSetting, configOverridesSchema } from './domain.js'
 import { EvidenceRequestError } from './evidence.js'
 import { DeploymentError } from './mineru-deployment-plan.js'
@@ -149,6 +151,13 @@ async function handleRequest(service: KnowledgeService, req: IncomingMessage, re
       return
     }
     if (segments[0] === 'auth') {
+      // Auth routes have fixed ASCII names. Reject percent-encoding, dot-segments,
+      // fragments, or trailing slashes so gateway and server policy checks always agree.
+      const rawPath = (req.url ?? '').split('?')[0]
+      if (url.hash !== '' || rawPath !== '/knowledge/' + segments.join('/')) {
+        writeJson(res, 404, { ok: false, error: { code: 'not-found', message: `no route for ${method} ${pathname}` } })
+        return
+      }
       const body = method === 'GET' ? undefined : await readJson(req, AUTH_BODY_BYTES)
       await handleAuth(service, req, res, method, segments, body ?? {})
       return
@@ -227,7 +236,8 @@ async function handleRequest(service: KnowledgeService, req: IncomingMessage, re
     if (isRawDownload(value)) {
       const { fileName, mimeType, inline } = value
       const mime = mimeTypeForFileName(fileName, mimeType) ?? 'application/octet-stream'
-      const contentType = 'stream' in value ? value.contentType : originalContentType(mime, value.bytes)
+      const rawContentType = 'stream' in value ? value.contentType : originalContentType(mime, value.bytes)
+      const contentType = isValidMimeType(rawContentType) ? rawContentType : mime
       res.writeHead(200, {
         'content-type': contentType,
         'content-disposition': inline === true
@@ -327,12 +337,43 @@ async function handleRequest(service: KnowledgeService, req: IncomingMessage, re
       writeJson(res, 503, { ok: false, error: { code: 'storage_unavailable', message: error.message } })
       return
     }
+    if (error instanceof MetadataWriteError) {
+      const noSpace = (() => {
+        let cur: unknown = error
+        for (let depth = 0; cur && depth < 8; depth++) {
+          if ((cur as NodeJS.ErrnoException).code === 'ENOSPC') return true
+          cur = (cur as { cause?: unknown }).cause
+        }
+        return false
+      })()
+      writeJson(res, noSpace ? 507 : 503, {
+        ok: false,
+        error: {
+          code: noSpace ? 'insufficient_storage' : 'storage_unavailable',
+          message: noSpace
+            ? 'Disk full: could not save metadata changes.'
+            : 'Could not save metadata changes. Check disk space and permissions.',
+        },
+      })
+      return
+    }
+    if (error instanceof Error && error.name === 'AbortError') {
+      const stopping = service.serviceSignal.aborted
+      writeJson(res, stopping ? 503 : 409, {
+        ok: false,
+        error: {
+          code: stopping ? 'service_unavailable' : 'cancelled',
+          message: stopping ? 'Knowledge service is stopping' : 'Request was cancelled',
+        },
+      })
+      return
+    }
     if (error instanceof InvalidRequestError) {
       writeJson(res, 400, { ok: false, error: { code: 'invalid_request', message: error.message } })
       return
     }
-    const message = error instanceof Error ? error.message : String(error)
-    writeJson(res, 500, { ok: false, error: { code: 'error', message } })
+    console.error('[dsh-knowledge] unhandled HTTP error:', error)
+    writeJson(res, 500, { ok: false, error: { code: 'error', message: 'Internal server error' } })
   } finally { detach?.(); await release?.() }
 }
 
@@ -406,7 +447,7 @@ async function handleAuth(
     const result = await service.login(
       typeof body.username === 'string' ? body.username : '',
       password,
-      req.socket.remoteAddress ?? '',
+      loginPeerAddress(req),
     )
     setSession(result.token, result.maxAgeSeconds)
     const status: AuthStatus = {
@@ -767,7 +808,7 @@ async function route(
         case 'disconnect': return await connector.disconnect(user)
       }
     } catch (error) {
-      if (error instanceof OneDriveError || error instanceof ProcessingPausedError) throw error
+      if (error instanceof OneDriveError || error instanceof ProcessingPausedError || error instanceof AuthError) throw error
       if (error instanceof Error && error.name === 'TimeoutError') throw new OneDriveError(504, 'The OneDrive request timed out.')
       if (error instanceof Error && error.name === 'AbortError') throw new OneDriveError(409, 'The OneDrive request was cancelled.')
       throw new OneDriveError(502, 'OneDrive could not complete the operation. Check access and try again.')
@@ -1563,11 +1604,12 @@ async function dispatchRoute(
           const quotaApplies = !user.permissions.includes('settings') && service.baseOwnedBy(user, baseId)
           if (typeof body.contentBase64 === 'string') {
             if (typeof body.fileName !== 'string' || !body.fileName.trim()) throw new InvalidRequestError('fileName is required for an upload')
+            const mimeType = readOptionalMimeType(body.mimeType)
             const conflict = readUploadConflict(body.conflict)
             return service.addFileDocument({
               baseId,
               fileName: body.fileName,
-              ...(typeof body.mimeType === 'string' ? { mimeType: body.mimeType } : {}),
+              ...(mimeType !== undefined ? { mimeType } : {}),
               ...(typeof body.title === 'string' ? { title: body.title } : {}),
               conflict,
               parentDirectoryId: destinationId(body, 'parentDirectoryId'),
@@ -1877,6 +1919,32 @@ function bodyLimitFor(segments: string[]): number {
  * a loopback peer may be a TLS-terminating reverse proxy, so its
  * `X-Forwarded-Proto` is trusted (a remote peer's is not).
  */
+function normalizeIpAddress(address: string | undefined): string {
+  const trimmed = (address ?? '').trim()
+  return trimmed.startsWith('::ffff:') ? trimmed.slice('::ffff:'.length) : trimmed
+}
+
+function isTrustedLoginProxy(remoteAddress: string | undefined): boolean {
+  const remote = normalizeIpAddress(remoteAddress)
+  if (!remote) return false
+  const configured = process.env.DSH_KNOWLEDGE_TRUSTED_PROXIES?.trim()
+  if (configured) {
+    const allowed = configured.split(',').map(entry => normalizeIpAddress(entry)).filter(Boolean)
+    return allowed.includes(remote)
+  }
+  return Boolean(process.env.DSH_KNOWLEDGE_PUBLIC_ORIGIN?.startsWith('https://')) && isLoopbackAddress(remote)
+}
+
+function loginPeerAddress(req: IncomingMessage): string {
+  const remote = req.socket?.remoteAddress ?? ''
+  if (!isTrustedLoginProxy(remote)) return remote
+  const header = req.headers['x-forwarded-for']
+  const raw = Array.isArray(header) ? header.join(',') : header ?? ''
+  const parts = raw.split(',').map(part => normalizeIpAddress(part)).filter(Boolean)
+  const forwarded = parts.at(-1)
+  return forwarded && isIP(forwarded) !== 0 ? forwarded : remote
+}
+
 function isLoopbackAddress(address: string | undefined): boolean {
   if (address === undefined) return false
   const normalized = address.startsWith('::ffff:') ? address.slice('::ffff:'.length) : address
@@ -2000,6 +2068,15 @@ function readUploadConflict(value: unknown): AddFilesRequest['conflict'] {
   throw new InvalidRequestError('conflict must be keep, rename, replace or detect')
 }
 
+function readOptionalMimeType(value: unknown): string | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'string') throw new InvalidRequestError('mimeType must be a valid media type')
+  const trimmed = value.trim()
+  if (trimmed === '') return undefined
+  if (!isValidMimeType(trimmed)) throw new InvalidRequestError('mimeType must be a valid media type')
+  return trimmed
+}
+
 function readUploadItems(rawFiles: readonly unknown[], conflict: AddFilesRequest['conflict'], route: string): AddFilesItem[] {
   if (!rawFiles.length) throw new InvalidRequestError(`${route} requires at least one file`)
   return rawFiles.map((file, index) => {
@@ -2010,9 +2087,10 @@ function readUploadItems(rawFiles: readonly unknown[], conflict: AddFilesRequest
     if (typeof entry.contentBase64 !== 'string' && (conflict !== 'detect' || entry.contentBase64 !== undefined)) {
       throw new InvalidRequestError(`${route} entry ${index} requires contentBase64 unless conflict is "detect"`)
     }
+    const mimeType = readOptionalMimeType(entry.mimeType)
     return {
       fileName: entry.fileName,
-      ...(typeof entry.mimeType === 'string' ? { mimeType: entry.mimeType } : {}),
+      ...(mimeType !== undefined ? { mimeType } : {}),
       ...(typeof entry.contentBase64 === 'string' ? { contentBase64: entry.contentBase64 } : {}),
     }
   })

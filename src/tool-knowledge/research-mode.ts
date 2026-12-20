@@ -1,14 +1,19 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { splitChatReaderEnabled } from '../knowledge/auth/chat-reader.js'
 import { registerMath } from './research-math.js'
+import { COMBINED_ONLY_READER_TOOLS, SHARED_READER_TOOLS } from './reader-tools.js'
 
 // Profile opt-in. Do not turn on any web provider or alter its permission
 // policy. The research confirmation is handled by the host, not an LLM tool.
-const readerTools = new Set([
-  'knowledge_search', 'knowledge_list_bases', 'knowledge_list_documents',
-  'knowledge_read_document', 'knowledge_read_evidence', 'knowledge_research',
-  'web_search', 'web_fetch', 'knowledge_math',
-])
+// The Knowledge names come from one shared contract; a split bridge must not
+// advertise a combined-only tool that its channel never registers.
+function readerToolSet(bridge: boolean): Set<string> {
+  return new Set([
+    ...SHARED_READER_TOOLS,
+    ...(bridge ? [] : COMBINED_ONLY_READER_TOOLS),
+    'web_search', 'web_fetch', 'knowledge_math',
+  ])
+}
 const optionalContext = new Set(['time-context', 'skill-catalog'])
 const workspaceSections = new Set(['context:file-reference', 'ui:deliverable-file-references', 'harness:source'])
 const defaultCodingRole = /^You are a coding agent powered by [^\r\n]+ model\.$/
@@ -35,6 +40,7 @@ export function registerResearchMode(ctx: Context, bridge?: { publicOrigin: stri
     res.end(JSON.stringify({ error: 'File uploads are disabled in research mode.' }))
   })
   if (!researchOnly) return
+  const readerTools = readerToolSet(!!bridge)
   registerMath(ctx)
   ctx.systemPrompt.section({ name: 'knowledge:role', order: 5, text: researchRole, interpolate: false })
   ctx.on('agent/created', async ({ agent }) => {

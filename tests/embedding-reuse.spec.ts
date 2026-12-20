@@ -234,6 +234,7 @@ describe('embedding hash reuse (Cherry decision A4)', () => {
     for (const mode of ['hybrid', 'vector'] as const) {
       const mixed = await service.search({ query: 'identical bytes', baseIds: [first.id, words.id], mode })
       expect(mixed.retrieval?.vector).toMatchObject({ succeeded: true, errorCode: 'embedding_unconfigured' })
+      expect(mixed.retrieval?.partialCoverage).toBe(true)
       embedTextsMock.mockRejectedValueOnce(new Error('provider offline'))
       const degraded = await service.search({ query: 'identical ' + mode, baseIds: [first.id, second.id], mode })
       expect(degraded.retrieval?.vector).toMatchObject({ succeeded: true, errorCode: 'embedding_unavailable' })

@@ -120,14 +120,16 @@ describe('parseDocumentBuffer — PDF', () => {
     for (const line of lines) expect(native).toContain(line)
   })
 
-  it('does not publish only the selectable footer when the page body is outlined', async () => {
+  it('requires OCR only when sparse native text sits beside outlined content', async () => {
     const outlines = Array.from({ length: 36 }, (_, i) => {
       const x = 50 + (i % 12) * 31, y = 320 + Math.floor(i / 12) * 50
       return `${x} ${y} m ${x + 6} ${y + 17} l ${x + 12} ${y} l h`
     }).join(' ') + ' f'
+    // A short footer alone cannot stand in for an outlined body.
     await expect(parseDocumentBuffer(makePdf('Page 2', false, 0, 1, outlines), 'outlined.pdf')).rejects.toMatchObject({ code: 'ocr_incomplete' })
+    // A complete native text layer is authoritative over the same decoration.
     const headers = ['Confidential report header text', 'Department reporting designation', 'Document reporting period line', 'Additional native document label'].join(') Tj 0 -30 Td (')
-    await expect(parseDocumentBuffer(makePdf(headers, false, 0, 1, outlines), 'outlined-with-headers.pdf')).rejects.toMatchObject({ code: 'ocr_incomplete' })
+    await expect(parseDocumentBuffer(makePdf(headers, false, 0, 1, outlines), 'outlined-with-headers.pdf')).resolves.toContain('Confidential report header')
     const rules = Array.from({ length: 12 }, (_, i) => '40 ' + (60+i*40) + ' 420 1 re f').join(' ')
     await expect(parseDocumentBuffer(makePdf(headers, false, 0, 1, 'q .8 g 0 0 612 792 re f Q ' + rules), 'native-with-rules.pdf')).resolves.toContain('Confidential report header')
     const logo = await parseDocumentBuffer(makePdf('Short selectable page', false, 0, 1, '20 30 12 10 re f'), 'small-logo.pdf')
@@ -208,6 +210,98 @@ describe('parseDocumentBuffer — PDF', () => {
     await expect(parseDocumentBuffer(pdf, 'scanned.pdf', 'application/pdf'))
       .rejects.toThrow(/no extractable text|PDF parsing failed/)
   })
+
+  it('requires OCR and recovers full-page nonuniform scan bodies even under 0, 3, or 4 selectable header lines', async () => {
+    const lib = await import('mupdf')
+    const { ocrSettings, probeCpuOcrTools } = await import('../src/knowledge/ocr-fallback.js')
+    const { withNativeOwner } = await import('../src/knowledge/native-scope.js')
+    const bodyDoc = new lib.PDFDocument()
+    const bodyRes = bodyDoc.newDictionary()
+    const bodyFont = bodyDoc.newDictionary()
+    bodyFont.put('F1', bodyDoc.addSimpleFont(new lib.Font('Helvetica')))
+    bodyRes.put('Font', bodyFont)
+    bodyDoc.insertPage(-1, bodyDoc.addPage([0, 0, 612, 792], 0, bodyRes,
+      'BT /F1 14 Tf 72 480 Td (The audit sample contains 753 units of red fabric) Tj ET'))
+    const bodyPage = bodyDoc.loadPage(0)
+    const bodyPix = bodyPage.toPixmap(lib.Matrix.scale(2, 2), lib.ColorSpace.DeviceGray, false)
+    const rasterPng = bodyPix.asPNG()
+    bodyPix.destroy(); bodyPage.destroy(); bodyDoc.destroy()
+
+    const headerLines = [
+      'District 09 Regional Archive Record Copy',
+      'Filing Series R-400 Inspection Control Batch',
+      'Document Classification: Internal Audit File',
+      'Received Date: 2026-12-18 Verified Submission',
+    ]
+
+    const makeHeaderScan = (headerCount: number): Uint8Array => {
+      const doc = new lib.PDFDocument()
+      const img = new lib.Image(rasterPng)
+      const xobj = doc.newDictionary()
+      xobj.put('Im0', doc.addImage(img))
+      const res = doc.newDictionary()
+      const font = doc.newDictionary()
+      font.put('F1', doc.addSimpleFont(new lib.Font('Helvetica')))
+      res.put('Font', font)
+      res.put('XObject', xobj)
+      const lines = headerLines.slice(0, headerCount)
+      const textOps = lines.length
+        ? ['BT /F1 11 Tf 72 750 Td', ...lines.map((line, i) => `${i ? '0 -16 Td ' : ''}(${line}) Tj`), 'ET'].join('\n')
+        : ''
+      doc.insertPage(-1, doc.addPage([0, 0, 612, 792], 0, res, `q 612 0 0 792 0 0 cm /Im0 Do Q\n${textOps}`))
+      const out = doc.saveToBuffer()
+      try { return Uint8Array.from(out.asUint8Array()) }
+      finally { out.destroy(); img.destroy(); doc.destroy() }
+    }
+
+    for (const count of [0, 3, 4]) {
+      const pdf = makeHeaderScan(count)
+      // Without OCR: must refuse header-only fallback so raster body is never silently lost.
+      await expect(parseDocumentBuffer(pdf, `scan-${count}-headers.pdf`)).rejects.toMatchObject({ code: 'ocr_incomplete' })
+      // With CPU OCR enabled: must recover the 753-unit raster body.
+      if (probeCpuOcrTools().available) {
+        const extracted = await withNativeOwner(new Map(), async () => {
+          ocrSettings().ocrCpuFallback = true
+          return parseDocumentBuffer(pdf, `scan-${count}-headers.pdf`)
+        })
+        expect(extracted, `headerCount=${count}`).toContain('753 units')
+      }
+    }
+  }, 60_000)
+
+  it('preserves native text and page numbers across blank separators with CPU OCR off and on', async () => {
+    const lib = await import('mupdf')
+    const { ocrSettings, probeCpuOcrTools } = await import('../src/knowledge/ocr-fallback.js')
+    const { withNativeOwner } = await import('../src/knowledge/native-scope.js')
+    const buildMultiPage = (pageTexts: string[]): Uint8Array => {
+      const doc = new lib.PDFDocument()
+      try {
+        for (const body of pageTexts) {
+          const src = lib.Document.openDocument(makePdf(body), 'application/pdf').asPDF()!
+          try { doc.graftPage(-1, src, 0) } finally { src.destroy() }
+        }
+        const out = doc.saveToBuffer()
+        try { return Uint8Array.from(out.asUint8Array()) } finally { out.destroy() }
+      } finally { doc.destroy() }
+    }
+    const cases = [
+      { name: 'ALFA/blank/BETA', pages: ['ALFA', '', 'BETA'], expected: [{ pageIndex: 0, text: 'ALFA' }, { pageIndex: 2, text: 'BETA' }] },
+      { name: 'A/blank/B', pages: ['A', '', 'B'], expected: [{ pageIndex: 0, text: 'A' }, { pageIndex: 2, text: 'B' }] },
+      { name: 'GAMMA/ZETA', pages: ['GAMMA', 'ZETA'], expected: [{ pageIndex: 0, text: 'GAMMA' }, { pageIndex: 1, text: 'ZETA' }] },
+    ]
+    for (const tc of cases) {
+      const pdf = buildMultiPage(tc.pages)
+      const off = await parseDocumentBuffer(pdf, `${tc.name}.pdf`)
+      expect(splitMarkedPages(off), `${tc.name} cpu=off`).toMatchObject(tc.expected)
+      if (probeCpuOcrTools().available) {
+        const on = await withNativeOwner(new Map(), async () => {
+          ocrSettings().ocrCpuFallback = true
+          return parseDocumentBuffer(pdf, `${tc.name}.pdf`)
+        })
+        expect(splitMarkedPages(on), `${tc.name} cpu=on`).toMatchObject(tc.expected)
+      }
+    }
+  }, 60_000)
 })
 
 describe('archive inflation guard', () => {

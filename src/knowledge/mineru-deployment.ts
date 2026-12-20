@@ -38,6 +38,7 @@ export class MineruDeployment {
   private plans = new Map<string, MineruDeploymentPlan>()
   private state: MineruDeploymentStatus = { phase: 'absent', service: 'stopped', active: false }
   private task?: Promise<void>
+  private stopping?: Promise<MineruDeploymentStatus>
   private service?: ManagedService
   private environmentId?: string
   private releaseLock?: () => Promise<void>
@@ -86,7 +87,8 @@ export class MineruDeployment {
 
   private async persist(inactive = false): Promise<void> {
     if (!this.state.root) return
-    await atomicJson(join(this.state.root, 'deployment.json'), { schemaVersion: 1, runtimeVersion: MINERU_RUNTIME_VERSION, revision: MINERU_MODEL_REVISION, environmentId: this.environmentId, status: { ...this.state, active: inactive ? false : this.state.active, endpoint: undefined } } satisfies SavedState)
+    const persistedService = !this.service && !this.releaseLock && this.state.service === 'error' ? 'stopped' : this.state.service
+    await atomicJson(join(this.state.root, 'deployment.json'), { schemaVersion: 1, runtimeVersion: MINERU_RUNTIME_VERSION, revision: MINERU_MODEL_REVISION, environmentId: this.environmentId, status: { ...this.state, service: persistedService, active: inactive ? false : this.state.active, endpoint: undefined } } satisfies SavedState)
   }
 
   async pythonEnvironments(executable?: string) {
@@ -115,7 +117,7 @@ export class MineruDeployment {
   private assertIdle(): void {
     if (this.paused) throw new DeploymentError('processing_paused', 'Resume processing first.', 409)
     if (this.disposed) throw new DeploymentError('disposed', 'Deployment management is closing.', 409)
-    if (this.checking || this.state.active) throw new DeploymentError('busy', 'A MinerU operation is already running.', 409)
+    if (this.checking || this.state.active || this.stopping) throw new DeploymentError('busy', 'A MinerU operation is already running.', 409)
   }
 
   private async unlock(): Promise<void> { await this.releaseLock?.() }
@@ -132,7 +134,25 @@ export class MineruDeployment {
     let handle
     try { handle = await open(lockPath, 'wx', 0o600) }
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new DeploymentError('installation_locked', 'Another process or interrupted operation owns this installation. Do not delete its lock until its processes have been checked.', 409); throw error }
-    this.releaseLock = async () => { await handle.close(); await unlink(lockPath); this.releaseLock = undefined }
+    let releasing: Promise<void> | undefined
+    const release = () => {
+      if (!releasing) {
+        releasing = (async () => {
+          try { await handle.close() } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'EBADF') throw error
+          }
+          try { await unlink(lockPath) } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+          }
+          if (this.releaseLock === release) this.releaseLock = undefined
+        })().catch(error => {
+          releasing = undefined
+          throw error
+        })
+      }
+      return releasing
+    }
+    this.releaseLock = release
     await handle.writeFile(JSON.stringify({ pid: process.pid, createdAt: Date.now() }))
   }
 
@@ -262,10 +282,19 @@ export class MineruDeployment {
     this.state.active = true; this.state.service = 'starting'; this.controller = new AbortController()
     const signal = this.controller.signal
     try { await this.lock(root); await this.persist() } catch (error) {
-      this.state.active = false; this.state.service = 'error'; this.failure(error, signal)
-      if (this.releaseLock) await this.unlock().catch(() => {})
-      else if (error instanceof DeploymentError && error.code === 'installation_locked') this.state.phase = 'interrupted'
-      this.controller = undefined
+      this.failure(error, signal)
+      if (this.releaseLock) {
+        this.state.phase = 'ready'
+        let unlocked = false
+        try { await this.unlock(); unlocked = true } catch {}
+        this.state.service = unlocked && signal.aborted ? 'stopped' : 'error'
+        await this.persist(true).catch(() => {})
+      } else if (error instanceof DeploymentError && error.code === 'installation_locked') {
+        this.state.phase = 'interrupted'; this.state.service = 'error'
+      } else {
+        this.state.phase = 'ready'; this.state.service = signal.aborted ? 'stopped' : 'error'
+      }
+      this.state.active = false; this.controller = undefined
       throw error
     }
     this.task = (async () => {
@@ -283,10 +312,13 @@ export class MineruDeployment {
       } catch (error) {
         this.failure(error, signal)
         if (this.state.error?.code !== 'model_changed') this.state.phase = 'ready'
-        this.state.service = 'error'
-        if (this.state.error?.code !== 'shutdown_failed') await this.releaseLock?.().catch(() => {})
+        let unlocked = false
+        if (this.state.error?.code !== 'shutdown_failed') {
+          try { await this.unlock(); unlocked = true } catch {}
+        }
+        this.state.service = unlocked && signal.aborted ? 'stopped' : 'error'
       }
-      finally { this.state.active = false; this.controller = undefined; await this.persist().catch(() => {}) }
+      finally { await this.persist(true).catch(() => {}); this.state.active = false; this.controller = undefined }
     })()
     return structuredClone(this.state)
   }
@@ -316,18 +348,35 @@ export class MineruDeployment {
     return this.stopOwned()
   }
 
-  private async stopOwned(): Promise<MineruDeploymentStatus> {
-    this.controller?.abort()
-    await Promise.allSettled([...this.starting])
-    this.controller?.abort()
-    await this.task
-    const service = this.service
-    if (service) {
-      this.state.service = 'stopping'; this.state.active = true
-      try { await service.stop(); this.service = undefined; this.state.service = 'stopped'; this.state.endpoint = undefined; await this.releaseLock?.() }
-      finally { this.state.active = false; await this.persist() }
-    }
-    return structuredClone(this.state)
+  private stopOwned(): Promise<MineruDeploymentStatus> {
+    if (this.stopping) return this.stopping
+    const run = (async () => {
+      this.controller?.abort()
+      await Promise.allSettled([...this.starting])
+      this.controller?.abort()
+      await this.task
+      const service = this.service
+      if (service) {
+        this.state.service = 'stopping'; this.state.active = true
+        try {
+          await service.stop()
+          this.service = undefined; this.state.service = 'stopped'; this.state.endpoint = undefined
+          await this.unlock()
+        } catch (error) {
+          this.state.service = 'error'
+          this.state.error = error instanceof DeploymentError
+            ? { code: error.code, message: error.message }
+            : { code: 'shutdown_failed', message: 'Owned process may still be running; installation remains locked.' }
+          throw error
+        } finally {
+          this.state.active = false
+          await this.persist().catch(() => {})
+        }
+      }
+      return structuredClone(this.state)
+    })()
+    this.stopping = run
+    return run.finally(() => { if (this.stopping === run) this.stopping = undefined })
   }
 
   connection(): { mineruLocalUrl: string; mineruLocalApiKey: string } {

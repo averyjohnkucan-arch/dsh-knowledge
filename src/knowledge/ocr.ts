@@ -8,7 +8,7 @@ import { deflateSync } from 'node:zlib'
 import { dirname } from 'node:path'
 import { createRequire } from 'node:module'
 import type { OcrPage } from './citation-ocr.js'
-import { cpuOcrPages, ocrSettings } from './ocr-fallback.js'
+import { cpuOcrPages, ocrSettings, probeCpuOcrTools } from './ocr-fallback.js'
 import { isOvisAvailable, ovisOcrPdfPages } from './ovis.js'
 import { createPageToken, pageMarker } from './page-markers.js'
 import { lineBreaks } from './line-breaks.mjs'
@@ -36,7 +36,12 @@ export interface OcrModelStatus {
 
 export function getOcrModelStatus(): OcrModelStatus {
   if (isOvisAvailable()) return { status: 'ready', progress: 100, message: 'OvisOCR3 detected' }
-  if (ocrSettings().ocrCpuFallback) return { status: 'ready', progress: 100, message: 'CPU OCR enabled (system Tesseract)' }
+  if (ocrSettings().ocrCpuFallback) {
+    const tools = probeCpuOcrTools()
+    if (tools.available) return { status: 'ready', progress: 100, message: 'CPU OCR ready (pdftoppm + tesseract)' }
+    const missing = [!tools.pdftoppm && 'pdftoppm', !tools.tesseract && 'tesseract'].filter(Boolean).join(' and ')
+    return { status: 'error', progress: 0, message: `CPU OCR enabled, but ${missing} not found on PATH` }
+  }
   return { status: 'idle', progress: 0, message: '' }
 }
 
@@ -445,6 +450,28 @@ function mergeScanText(recognized: string, native: string): string {
   return merged.concat(lines.slice(cursor), pending).join('\n')
 }
 
+function avgLineLen(text: string): number {
+  const lines = text.split(lineBreaks).map(line => line.trim()).filter(Boolean)
+  if (!lines.length) return 0
+  return lines.reduce((sum, line) => sum + line.length, 0) / lines.length
+}
+
+function shouldReplaceNativeRepair(original: string, recognized: string): boolean {
+  const before = original.trim()
+  const after = recognized.trim()
+  if (!after) return false
+  if (!before) return true
+  if (before.includes('\uFFFD')) return true
+  if (before.includes('\n') && avgLineLen(before) < 5) {
+    const compactBefore = before.replace(/\s+/g, '').length
+    const compactAfter = after.replace(/\s+/g, '').length
+    return avgLineLen(after) > avgLineLen(before) && compactAfter >= compactBefore * 0.6
+  }
+  // Never overwrite a clean single-token native word (e.g. "GAMMA") with a
+  // single-token OCR misread ("GANIMA", "4"). Accept longer multi-word repairs.
+  return /\s/.test(after) && after.length > before.length
+}
+
 /** Run OvisOCR3 on the full PDF or on a prepared subset of scanned pages.
  * Merge recognized text in source order and reject incomplete page coverage. */
 export async function ocrPdfText(
@@ -455,13 +482,18 @@ export async function ocrPdfText(
   const required = new Set(indices.map((page, i) => (scannedSubset ? i : page) + 1))
   // Without a trusted native page map every page needs OCR evidence.
   const force = !!scannedSubset || !native?.length || indices.length === native.length
+  const skipPages = !scannedSubset && options.repair && native?.length
+    ? new Set(native.flatMap((page, i) => !page.scan && !page.text.trim() ? [i + 1] : []))
+    : undefined
   const input = scannedSubset ?? bytes
   const recognized = new Map<number, OcrPage>()
   let pages = await ovisOcrPdfPages(input, signal, required, force).catch(async error => {
     signal?.throwIfAborted()
     if (!ocrSettings().ocrCpuFallback || !['ocr_unavailable', 'ocr_gpu_busy'].includes(error?.code)) throw error
     const count = scannedSubset ? indices.length : native?.length ?? options.pageCount
-    const cpu = await cpuOcrPages(input, count, signal)
+    const cpu = force && !skipPages?.size
+      ? await cpuOcrPages(input, count, signal)
+      : await cpuOcrPages(input, count, signal, { required, force, skipPages })
     for (const { page, boxes } of cpu) {
       const index = scannedSubset ? indices[page - 1] : page - 1
       if (boxes && index !== undefined) recognized.set(index, boxes)
@@ -486,8 +518,9 @@ export async function ocrPdfText(
     // its footer if it was absent from the recognized text.
     if (original?.text) {
       if (!original.scan) {
-        // A legacy or native-only reply cannot certify a repair.
-        if (!options.repair || !verifiedOcr || !text.trim()) text = original.text
+        // A legacy or native-only reply cannot certify a repair, and an
+        // unfragmented native line should not be overwritten by OCR noise.
+        if (!options.repair || !verifiedOcr || !shouldReplaceNativeRepair(original.text, text)) text = original.text
       } else text = mergeScanText(text, original.text)
     }
     return text.trim() ? `${pageMarker(page, token)}\n${text}` : ''

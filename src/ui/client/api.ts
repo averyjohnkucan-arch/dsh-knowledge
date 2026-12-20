@@ -1088,18 +1088,6 @@ export class KnowledgeApi {
     return this.call('POST', `/bases/${encodeURIComponent(baseId)}/import-directory`, { baseId, path })
   }
 
-  importDirectoryTree(baseId: string, path: string): Promise<{
-    imported: number
-    directories: number
-    errors: Array<{ file: string; error: string }>
-    jobId?: string
-    sourceId: string
-    mode: 'created' | 'synced'
-    sync: DirectorySyncResult
-  }> {
-    return this.call('POST', `/bases/${encodeURIComponent(baseId)}/import-directory-tree`, { baseId, path }, DOCUMENT_INDEX_TIMEOUT_MS)
-  }
-
   /** Import a local directory or single file by its absolute path (validated server-side). */
   importFromPath(baseId: string, path: string): Promise<{
     kind: 'directory' | 'file'

@@ -271,4 +271,28 @@ describe('managed OCR settings card', () => {
     await settle()
     expect(api.setConfig).toHaveBeenCalledWith({ ocrInstallDir: '/data/ocr3' })
   })
+
+  it('exposes and saves CPU OCR fallback and VRAM reserve in standalone compact mode', async () => {
+    const api = apiFixture(status(), {
+      getConfig: vi.fn(async () => ({ ocrInstallDir: '', ocrCpuFallback: false, ocrMinFreeGpuMiB: 4096 })),
+      setConfig: vi.fn(async (patch: Record<string, unknown>) => ({ ocrInstallDir: '', ocrCpuFallback: false, ocrMinFreeGpuMiB: 4096, ...patch })),
+    })
+    const panel = renderer(api, { compact: true })
+    panel.render()
+    await settle()
+    expect(api.getConfig).toHaveBeenCalledTimes(1)
+    const tree = panel.render()
+    const checkbox = elements(tree).find(el => el.type === 'input' && el.props.type === 'checkbox')
+    const reserveInput = elements(tree).find(el => el.type === 'input' && el.props.type === 'number')
+    expect(checkbox).toBeDefined()
+    expect(reserveInput).toBeDefined()
+    ;(checkbox!.props.onChange as (e: { currentTarget: { checked: boolean } }) => void)({ currentTarget: { checked: true } })
+    ;(reserveInput!.props.onChange as (e: { currentTarget: { value: string } }) => void)({ currentTarget: { value: '2048' } })
+    const save = button(panel.render(), t('save'))
+    expect(save).toBeDefined()
+    expect(save!.props.disabled).toBe(false)
+    ;(save!.props.onClick as () => void)()
+    await settle()
+    expect(api.setConfig).toHaveBeenCalledWith({ ocrCpuFallback: true, ocrMinFreeGpuMiB: 2048 })
+  })
 })

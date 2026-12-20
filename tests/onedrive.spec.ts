@@ -362,6 +362,17 @@ it('rejects a Files.Read grant for another cloud before requesting Graph data', 
   expect(m.requests).toHaveLength(0)
 })
 
+it('defaults safely when endpoint settings are partially provided', () => {
+  // Both fields are optional in KnowledgeConfig. An absent field must fall
+  // back to the public cloud instead of throwing on .trim().
+  expect(oneDriveEndpoints()?.graph).toBe('https://graph.microsoft.com/v1.0')
+  expect(oneDriveEndpoints({})?.server.token_endpoint).toBe('https://login.microsoftonline.com/common/oauth2/v2.0/token')
+  expect(oneDriveEndpoints({ sharepointBaseUrl: undefined })?.server.token_endpoint)
+    .toBe('https://login.microsoftonline.com/common/oauth2/v2.0/token')
+  expect(oneDriveEndpoints({ sharepointBaseUrl: 'https://graph.microsoft.us/v1.0' })?.server.token_endpoint)
+    .toBe('https://login.microsoftonline.us/common/oauth2/v2.0/token')
+})
+
 it('derives login and download origins from the selected Graph root', () => {
   const endpoints = (sharepointBaseUrl: string, sharepointTokenUrl = '') => oneDriveEndpoints({ sharepointBaseUrl, sharepointTokenUrl })
   const dod = endpoints('https://dod-graph.microsoft.us/v1.0')
@@ -378,4 +389,11 @@ it('derives login and download origins from the selected Graph root', () => {
   expect(endpoints('http://fixture.invalid')).toBeUndefined()
   expect(endpoints('https://fixture.invalid/v1.0?option=1')).toBeUndefined()
   expect(endpoints('', 'https://identity.invalid/authorize')).toBeUndefined()
+  // Custom Graph hosts must never silently fall back to the public login host.
+  expect(endpoints('https://custom-graph.corp/v1.0')).toBeUndefined()
+  // Explicit tenant ID pins the delegated token endpoint.
+  expect(oneDriveEndpoints({
+    sharepointBaseUrl: 'https://graph.microsoft.us/v1.0',
+    sharepointTenantId: 'contoso-gov',
+  })?.server.token_endpoint).toBe('https://login.microsoftonline.us/contoso-gov/oauth2/v2.0/token')
 })

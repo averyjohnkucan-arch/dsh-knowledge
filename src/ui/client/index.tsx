@@ -8,7 +8,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { ChatView } from './ChatView.js'
-import { clientMode, installReaderLayout } from './reader-layout.js'
+import { clientMode, installReaderLayout, type ClientMode } from './reader-layout.js'
 import { ResearchConfirmation, selectCredit } from './ResearchConfirmation.js'
 import { ResearchRow } from './ResearchRow.js'
 import { KnowledgeApi } from './api.js'
@@ -42,65 +42,113 @@ export async function apply(ctx: Context): Promise<void> {
   const locale = ctx.get('locale') as LocaleService | undefined
   if (locale) ctx.effect(() => locale.register(NS, { zh, en }), 'ui-knowledge: dictionaries')
   const t = locale?.bind(NS)
-  const { researchOnly, bridge, chatReaders } = typeof document === 'undefined' ? { researchOnly: false } : await clientMode()
-  const hasManagement = !bridge || (bridge.chatReaders && bridge.publicOrigin === window.location.origin)
-  installKnowledgeSource(ctx, t, bridge)
-  if (hasManagement) installWorkingCollapse(ctx, t)
-  if (researchOnly) ctx.effect(() => installReaderLayout(hasManagement), 'knowledge: reader composer')
-  if (!slots || !t) return
-  const store = createKnowledgePanelStore()
-  const api = new KnowledgeApi()
 
-  slots.inject('sidebar.footer.action', () => slots.register({
-    name: 'sidebar.footer.action',
-    id: 'knowledge',
-    order: 10,
-    label: () => t('nav'),
-    inject: () => hasManagement ? { store, t, api } : { store, t, publicOrigin: bridge!.publicOrigin },
-  }, SidebarKnowledgeAction))
+  const lifecycle = typeof AbortController === 'function' ? new AbortController() : undefined
+  let disposed = false
+  let registered = false
+  let retryTimer: ReturnType<typeof setTimeout> | undefined
+  const isDisposed = () => disposed || lifecycle?.signal.aborted === true
+  ctx.effect(() => () => {
+    disposed = true
+    lifecycle?.abort()
+    if (retryTimer !== undefined) clearTimeout(retryTimer)
+  }, 'knowledge: client lifecycle')
 
-  if (hasManagement) slots.inject('conversation.input.dock', () => slots.register({
-    name: 'conversation.input.dock', id: 'knowledge-chat-view', order: 90, inject: () => ({ chatReaders: bridge?.chatReaders ?? chatReaders === true }),
-  }, ChatView))
+  const registerMode = ({ researchOnly, bridge, chatReaders }: ClientMode): void => {
+    if (isDisposed() || registered) return
+    registered = true
+    const hasManagement = !bridge || (bridge.chatReaders && bridge.publicOrigin === window.location.origin)
+    installKnowledgeSource(ctx, t, bridge)
+    if (hasManagement) installWorkingCollapse(ctx, t)
+    if (researchOnly) ctx.effect(() => installReaderLayout(hasManagement), 'knowledge: reader composer')
+    if (!slots || !t) return
+    const store = createKnowledgePanelStore()
+    const api = new KnowledgeApi()
 
-  slots.inject('conversation.composer', () => slots.register({
-    name: 'conversation.composer', order: -100, select: selectCredit, inject: () => ({ t }),
-  }, ResearchConfirmation))
+    slots.inject('sidebar.footer.action', () => slots.register({
+      name: 'sidebar.footer.action',
+      id: 'knowledge',
+      order: 10,
+      label: () => t('nav'),
+      inject: () => hasManagement ? { store, t, api } : { store, t, publicOrigin: bridge!.publicOrigin },
+    }, SidebarKnowledgeAction))
 
-  slots.inject('tool.call.toolview', () => slots.register({
-    name: 'tool.call.toolview', key: 'knowledge_research', inject: () => ({ t }),
-  }, ResearchRow))
+    if (hasManagement) slots.inject('conversation.input.dock', () => slots.register({
+      name: 'conversation.input.dock', id: 'knowledge-chat-view', order: 90, inject: () => ({ chatReaders: bridge?.chatReaders ?? chatReaders === true }),
+    }, ChatView))
 
-  if (!hasManagement) return
-  slots.inject('shell.overlay', () => slots.register({
-    name: 'shell.overlay',
-    id: 'knowledge',
-    order: 10,
-    inject: () => ({ store, api, t }),
-  }, KnowledgePanel))
+    slots.inject('conversation.composer', () => slots.register({
+      name: 'conversation.composer', order: -100, select: selectCredit, inject: () => ({ t }),
+    }, ResearchConfirmation))
 
-  slots.inject('settings.section', () => slots.register({
-    name: 'settings.section',
-    id: 'local-models',
-    order: 60,
-    label: () => t('localModelsNav'),
-    inject: () => ({
-      api,
-      t,
-      // Root slot props are cached. Resolve optional services again on each
-      // capability read and action so late registration/HMR stays usable.
-      directoryActions: createDirectoryActions(() => ({
-        nativePicker: (globalThis as typeof globalThis & { __DSH_DIRECTORY_PICKER__?: unknown }).__DSH_DIRECTORY_PICKER__,
-        uiWorkspace: ctx.get('uiWorkspace'),
-        // `remote.session` is a scoped Remote service: reading `.session` off
-        // the `remote` service object is gated by the fiber's inject
-        // declaration and throws `cannot get property "remote.session"
-        // without inject`, crashing this whole slot (issue #47). The optional
-        // `ctx.get('remote.session')` lookup resolves the namespace directly
-        // and stays undefined on DSH generations that do not provide it.
-        remote: { session: ctx.get('remote.session') },
-        workspaces: ctx.get('workspaces'),
-      })),
-    }),
-  }, LocalModelsSection))
+    slots.inject('tool.call.toolview', () => slots.register({
+      name: 'tool.call.toolview', key: 'knowledge_research', inject: () => ({ t }),
+    }, ResearchRow))
+
+    if (!hasManagement) return
+    slots.inject('shell.overlay', () => slots.register({
+      name: 'shell.overlay',
+      id: 'knowledge',
+      order: 10,
+      inject: () => ({ store, api, t }),
+    }, KnowledgePanel))
+
+    slots.inject('settings.section', () => slots.register({
+      name: 'settings.section',
+      id: 'local-models',
+      order: 60,
+      label: () => t('localModelsNav'),
+      inject: () => ({
+        api,
+        t,
+        // Root slot props are cached. Resolve optional services again on each
+        // capability read and action so late registration/HMR stays usable.
+        directoryActions: createDirectoryActions(() => ({
+          nativePicker: (globalThis as typeof globalThis & { __DSH_DIRECTORY_PICKER__?: unknown }).__DSH_DIRECTORY_PICKER__,
+          uiWorkspace: ctx.get('uiWorkspace'),
+          // `remote.session` is a scoped Remote service: reading `.session` off
+          // the `remote` service object is gated by the fiber's inject
+          // declaration and throws `cannot get property "remote.session"
+          // without inject`, crashing this whole slot (issue #47). The optional
+          // `ctx.get('remote.session')` lookup resolves the namespace directly
+          // and stays undefined on DSH generations that do not provide it.
+          remote: { session: ctx.get('remote.session') },
+          workspaces: ctx.get('workspaces'),
+        })),
+      }),
+    }, LocalModelsSection))
+  }
+
+  if (typeof document === 'undefined') {
+    registerMode({ researchOnly: false })
+    return
+  }
+
+  try {
+    registerMode(await clientMode(lifecycle?.signal))
+  } catch (error) {
+    if (isDisposed()) return
+    // Never guess deployment mode on startup unavailability. Keep a bounded
+    // cancellable recovery retry so the UI mounts once the backend returns.
+    console.warn('[dsh-knowledge] knowledge profile unavailable at startup; retrying in background:', error)
+    const retryDelays = [5_000, 10_000, 15_000]
+    let attempt = 0
+    const retry = () => {
+      if (isDisposed() || registered || attempt >= retryDelays.length) return
+      const delay = retryDelays[attempt++]!
+      retryTimer = setTimeout(() => {
+        if (isDisposed() || registered) return
+        void clientMode(lifecycle?.signal).then(
+          mode => registerMode(mode),
+          err => {
+            if (!isDisposed()) {
+              console.warn('[dsh-knowledge] knowledge profile retry failed:', err)
+              retry()
+            }
+          },
+        )
+      }, delay)
+    }
+    retry()
+  }
 }

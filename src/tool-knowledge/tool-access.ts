@@ -80,10 +80,11 @@ export function knowledgeUsage(knowledge: KnowledgeService): string {
       : ''
   const profile = knowledge.getConfig()
   const manual = !profile.autoRetrieve || profile.autoRetrieveMode === 'manual'
+  const researchOnly = process.env.DSH_KNOWLEDGE_RESEARCH_ONLY === '1'
   return ensureWellFormed(
     acknowledge
     + (manual ? 'Automatic retrieval is off for this profile. Call knowledge_search for internal evidence. ' : '')
-    + knowledgeInstructions(names),
+    + knowledgeInstructions(names, { researchOnly }),
   )
 }
 
@@ -95,7 +96,8 @@ export const lookupGuidance = 'Search all available libraries unless the user sp
 export const researchOffer = 'After an ordinary library answer, ask once whether the user wants a more thorough investigation for one research credit. '
   + 'When requested or accepted, use knowledge_research first with the original question. It asks for confirmation. Do not repeat the offer after research or a decline.'
 
-export function knowledgeInstructions(names?: string): string {
+export function knowledgeInstructions(names?: string, options?: { researchOnly?: boolean }): string {
+  const researchOnly = options?.researchOnly === true
   return 'When the user requests deep research, asks for obscure information or accepts your offer, call knowledge_research first with the original question. It asks for confirmation. If canceled, continue with ordinary search and skip the offer. '
     + 'If a user hints a search is unusually difficult, important or exhaustive, ask whether to use one research credit before starting deep research. '
     + 'After an ordinary knowledge answer, offer deep research for one research credit unless declined. One completed investigation counts as one credit, with no charge or limit. '
@@ -103,7 +105,7 @@ export function knowledgeInstructions(names?: string): string {
     + 'If a required fact remains missing, use additional authorized tools within the requested scope. Keep external sources distinct from library citations. '
     + (names ? 'Selected internal knowledge bases: ' + names + '. ' : 'Use only the libraries available to the signed-in reader. ')
     + 'For other factual questions, search these bases with knowledge_search before using the web; use the web only when the internal passages are missing, incomplete, or the user needs current information. '
-    + 'Do not search the knowledge bases when the request clearly does not need stored knowledge (for example editing a file) — use the matching skill or tool instead. '
+    + (researchOnly ? '' : 'Do not search the knowledge bases when the request clearly does not need stored knowledge (for example editing a file) — use the matching skill or tool instead. ')
     + 'Use them for questions about policies, reports, contracts, transcripts or notes. Use knowledge_list_bases for the full current list. '
     + lookupGuidance + ' '
     + 'Cite library evidence inline. The interface shows matched passages as Markdown blockquotes. Avoid repeating them. If quoting, copy the exact words and put the citation immediately after them. '
@@ -114,10 +116,10 @@ export function knowledgeInstructions(names?: string): string {
     + 'Start the final reply with the direct answer, or say what is unknown. Explain briefly below. Give the conclusion only once, without a heading. Ignore request timestamps and time zones unless relevant to the question. '
     + 'Link sources inline beside the claims they support. The interface adds the source list automatically. Do not append a bibliography. '
     + 'A linked title opens the passage. The optional original link opens the stored file. '
-    + 'Use fenced code blocks for code and tables for comparisons. '
-    + 'Exception: when the user asks for help producing, editing, converting or formatting a file/dataset rather than a factual '
-    + 'question, use the matching skill or tool instead of searching the knowledge bases. If no file path or attachment is given, '
-    + 'ask for it directly instead of scanning unrelated workspace folders.'
+    + 'Use fenced code blocks for code and tables for comparisons.'
+    + (researchOnly ? '' : ' Exception: when the user asks for help producing, editing, converting or formatting a file/dataset rather than a factual '
+      + 'question, use the matching skill or tool instead of searching the knowledge bases. If no file path or attachment is given, '
+      + 'ask for it directly instead of scanning unrelated workspace folders.')
 }
 
 export function registerToolAccess(ctx: Context): void {

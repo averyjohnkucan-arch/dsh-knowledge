@@ -3,7 +3,7 @@ import { documentHeaderById, documentHeaders, documentHeadersByIds, type Documen
 import { clampInt } from './bounds.js'
 import { preferNeighbors } from './folder-rank.js'
 import type { LaneResult, RetrievalDocumentFilter } from './chunkdb.js'
-import { comparisonSubjects, coverComparison } from './comparison.js'
+import { comparisonSubjects, coverComparison, focusLabelPair } from './comparison.js'
 import { refinePassages } from './han-relevance.js'
 import { containsStrictIdentifier, rankingIdentifiers } from './identifier.js'
 import { compileLexicalQuery, isShortCode, MAX_MATCH_TERMS } from './lexical-query.js'
@@ -83,16 +83,17 @@ async function lexicalCandidates(
   if (!result.total) return result
   const codes = short.filter(isShortCode)
   const subjects = comparisonSubjects(query)
-  const accepts = (body: string) => subjects.length && codes.length > 1
+  const accepts = (body: string) => codes.length > 0 && subjects.length > 1
     ? subjects.some(subject => subject.matches(body))
     : codes.every(value => containsStrictIdentifier(body, { value, kind: 'compound' }))
   const pool = new Map(result.hits.filter(hit => accepts(searchTextOf(hit))).map(hit => [hit.id, hit]))
-  async function supplement(term: string, matches: (body: string) => boolean) {
-    if ([...pool.values()].some(hit => matches(searchTextOf(hit)))) return
+  async function supplement(term: string, matches: (body: string) => boolean): Promise<boolean> {
+    if ([...pool.values()].some(hit => matches(searchTextOf(hit)))) return false
     const extra = await lookup(term, Math.min(32, limit))
     for (const hit of extra.hits) {
       if (matches(searchTextOf(hit))) pool.set(hit.id, hit)
     }
+    return true
   }
   // Two-character LIKE searches scan the scoped rows. Restrict additional
   // scans to small scopes, and require two distinct pairs as evidence.
@@ -104,8 +105,13 @@ async function lexicalCandidates(
       await supplement(first + ' ' + last, body => body.includes(first) && body.includes(last))
     }
   }
+  // Cap extra derived lookups separately from admissible comparison subjects so
+  // 4-way+ comparisons never exclude already-retrieved subjects from the pool.
+  const maxSubjectLookups = Math.max(limit, 6)
+  let lookups = 0
   for (const subject of subjects) {
-    await supplement(subject.text, subject.matches)
+    if (lookups >= maxSubjectLookups) break
+    if (await supplement(subject.text, subject.matches)) lookups++
   }
   const refined = refinePassages(query, [...pool.values()], pool.size)
   return { ...result, hits: coverComparison(query, refined, limit).slice(0, limit) }
@@ -163,7 +169,7 @@ export class KnowledgeSearch {
       // partial coverage without discarding results from responsive providers.
       const partial = skippedEncoder && (vector.succeeded || skippedVectorBase && result.retrieval.lexical.succeeded)
       if (result.retrieval.requestedMode === requestedMode && !unavailableLocal && !partial) return result
-      return { ...result, retrieval: { ...result.retrieval, requestedMode, vector: unavailableLocal || partial
+      return { ...result, retrieval: { ...result.retrieval, requestedMode, ...(partial && { partialCoverage: true }), vector: unavailableLocal || partial
         ? { ...vector, attempted: true, errorCode: vector.errorCode ?? (unavailableLocal ? 'embedding_unavailable' : 'embedding_unconfigured') }
         : vector } }
     }
@@ -593,8 +599,9 @@ export class KnowledgeSearch {
       })
       .map(hit => searchHitOf(store, byId.get(hit.id), hit))
       .filter((hit): hit is SearchHit => hit !== undefined)
+    const focused = retrieval.effectiveMode === 'vector' ? candidates : focusLabelPair(query, candidates)
     const ordered = retrieval.effectiveMode === 'hybrid'
-      ? preferNeighbors(candidates, id => documentHeaderById(store, id)) : candidates
+      ? preferNeighbors(focused, id => documentHeaderById(store, id)) : focused
     const applied = await this.reranker.apply(store, config, query, ordered, topK, allowRerank, signal,
       this.rerankAllowed(store, config, accepts), observed, omitted, deadlineAt, resultPolicy)
 
@@ -818,7 +825,10 @@ export function combineRetrievalStatus(requestedMode: SearchMode, results: reado
     ...(vectorError !== undefined ? { errorCode: vectorError } : {}),
   })
   const emptyScope = results.length > 0 && results.every(result => result.retrieval?.emptyScope)
-  return { ...combined, requestedMode, ...(emptyScope && { emptyScope }) }
+  const partialCoverage = results.some(result => result.retrieval?.partialCoverage)
+    || (vectorSucceeded && results.some(result => result.retrieval?.vector.attempted === true && result.retrieval?.vector.succeeded === false))
+    || (lexicalSucceeded && results.some(result => result.retrieval?.lexical.attempted === true && result.retrieval?.lexical.succeeded === false))
+  return { ...combined, requestedMode, ...(emptyScope && { emptyScope }), ...(partialCoverage && { partialCoverage }) }
 }
 
 function scoreKindForMode(mode: SearchMode): SearchScoreKind {

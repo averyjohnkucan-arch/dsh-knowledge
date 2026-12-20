@@ -13,7 +13,7 @@ function harness() {
     systemPrompt: { section: (value: typeof sections[number]) => sections.push(value) },
     effect() {}, inject() {},
     on(name: string, fn: Function) { hooks.set(name, fn) },
-    tools: { register(tool: { name: string; execute: Function }) { tools.set(tool.name, tool.execute) } },
+    tools: { register(tool: { name: string; execute: Function }) { tools.set(tool.name, tool.execute) }, guard() {} },
   } as never)
   const signal = new AbortController().signal
   const agent = { id: 'agent' }
@@ -74,5 +74,12 @@ describe('signed-in chat bridge', () => {
     })
     const controller = new AbortController()
     await expect(harness().turn(controller.signal)).rejects.toThrow('cancelled')
+  })
+
+  it('omits file-editing workspace instructions when DSH_KNOWLEDGE_RESEARCH_ONLY=1', async () => {
+    vi.stubEnv('DSH_KNOWLEDGE_RESEARCH_ONLY', '1')
+    const { sections } = await harness().prompt()
+    expect(sections[0]!.text).not.toContain('editing a file')
+    expect(sections[0]!.text).not.toContain('scanning unrelated workspace folders')
   })
 })

@@ -188,14 +188,15 @@ async function processWithWriter(input: ProcessFileInput): Promise<ProcessedFile
     job = { ...job, ...(retainedId ? { errorCode: undefined } : {}), progress: { ...value, ...(retainedId !== undefined ? { jobId: retainedId } : {}) }, updatedAt: Date.now() }
     // Keep the external id even after download/normalization stage events.
     const snapshot = job
-    progressWrite = progressWrite.then(() => checkpoint(snapshot))
-    void progressWrite.catch(() => {})
+    const next = progressWrite.catch(() => {}).then(() => checkpoint(snapshot))
+    progressWrite = next
+    void next.catch(() => {})
     input.onProgress?.(value)
   }
   // A process can die after the provider accepts a POST and before its
   // reply is checkpointed. Refuse automatic resubmission throughout that gap.
   const beforeSubmit = async (): Promise<void> => {
-    await progressWrite
+    await progressWrite.catch(() => {})
     job = { ...job, errorCode: 'submission_unknown', updatedAt: Date.now() }
     try {
       if (input.sourceIdentity) {
@@ -314,7 +315,7 @@ async function processWithWriter(input: ProcessFileInput): Promise<ProcessedFile
     input.signal?.throwIfAborted()
     output = { ...output, document: { ...output.document, optionsFingerprint: fingerprint } }
     progress({ stage: 'normalizing' })
-    await progressWrite
+    await progressWrite.catch(() => {})
     await input.gate?.wait(baseId, input.signal)
     const result = output
     // A failed replacement discards its candidate ID. Finish the receipt
@@ -336,7 +337,7 @@ async function processWithWriter(input: ProcessFileInput): Promise<ProcessedFile
     if (canceled && input.shutdown?.aborted && (job.progress.jobId || job.errorCode === 'submission_unknown')) {
       // Keep the known job (or unknown submission barrier) even if the last
       // progress write raced teardown. Only an operator can authorize a retry.
-      await checkpoint({ ...job, state: 'running', progress: { ...job.progress, stage: 'parsing' }, updatedAt: Date.now() })
+      await checkpoint({ ...job, state: 'running', progress: { ...job.progress, stage: 'parsing' }, updatedAt: Date.now() }).catch(() => {})
       throw error
     }
     if (receivedResult) {

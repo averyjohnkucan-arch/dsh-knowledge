@@ -137,6 +137,16 @@ export function BasePipelinePanel({ t, baseId, canManage = false, compact = fals
     if (paused !== undefined) onPauseChange?.(paused)
   }, [paused, onPauseChange])
 
+  const unmountRef = useRef<AbortController | null>(null)
+  useEffect(() => {
+    const controller = new AbortController()
+    unmountRef.current = controller
+    return () => {
+      controller.abort()
+      unmountRef.current = null
+    }
+  }, [])
+
   const lastJobs = useRef<string | undefined>(undefined)
   useEffect(() => {
     if (!base.value) return
@@ -231,7 +241,9 @@ export function BasePipelinePanel({ t, baseId, canManage = false, compact = fals
   const setProcessing = async (action: 'pause' | 'resume'): Promise<void> => {
     setPausing(true)
     setProcessingError(null)
-    const signal = AbortSignal.timeout(30_000)
+    const timeout = AbortSignal.timeout(30_000)
+    const mountSignal = unmountRef.current?.signal
+    const signal = mountSignal ? AbortSignal.any([mountSignal, timeout]) : timeout
     try {
       const response = await fetch(`/knowledge/processing/${action}`, {
         signal,
@@ -240,7 +252,9 @@ export function BasePipelinePanel({ t, baseId, canManage = false, compact = fals
         headers: { 'x-dsh-knowledge-management': '1' },
       })
       checkSession(response)
-      const envelope = await response.json() as { ok: boolean; value?: { paused?: boolean }; error?: { message?: string } }
+      let envelope: { ok?: boolean; value?: { paused?: boolean }; error?: { message?: string } } = {}
+      try { envelope = await response.json() as typeof envelope } catch { /* non-JSON proxy error */ }
+      if (mountSignal?.aborted) return
       if (!response.ok || !envelope.ok) {
         setProcessingError(envelope.error?.message ?? `${t(action === 'pause' ? 'pipelinePauseError' : 'pipelineResumeError')} (HTTP ${response.status})`)
         return
@@ -253,18 +267,21 @@ export function BasePipelinePanel({ t, baseId, canManage = false, compact = fals
         paused: envelope.value?.paused ?? action === 'pause', pausedAt: action === 'pause' ? Date.now() : undefined,
       })
     } catch (error) {
-      setProcessingError(signal.aborted
+      if (mountSignal?.aborted) return
+      setProcessingError(timeout.aborted
         ? t('pipelineConfirmError')
         : error instanceof Error ? error.message : String(error))
       global.retry()
     } finally {
-      setPausing(false)
+      if (!mountSignal?.aborted) setPausing(false)
     }
   }
 
   const rebuildMissingChunks = async (): Promise<void> => {
     setRebuilding(true)
-    const signal = AbortSignal.timeout(30_000)
+    const timeout = AbortSignal.timeout(30_000)
+    const mountSignal = unmountRef.current?.signal
+    const signal = mountSignal ? AbortSignal.any([mountSignal, timeout]) : timeout
     try {
       setProcessingError(null)
       const response = await fetch(`/knowledge/bases/${encodeURIComponent(baseId)}/reindex`, {
@@ -275,17 +292,20 @@ export function BasePipelinePanel({ t, baseId, canManage = false, compact = fals
         body: JSON.stringify({ damagedOnly: true }),
       })
       checkSession(response)
+      if (mountSignal?.aborted) return
       if (!response.ok) {
-        const result = await response.json() as { error?: { message?: string } }
+        let result: { error?: { message?: string } } = {}
+        try { result = await response.json() as typeof result } catch { /* non-JSON proxy error */ }
         throw new Error(result.error?.message ?? `${t('pipelineRebuildError')} (HTTP ${response.status})`)
       }
       onReindexChange?.()
     } catch (error) {
-      setProcessingError(signal.aborted
+      if (mountSignal?.aborted) return
+      setProcessingError(timeout.aborted
         ? t('pipelineRepairError')
         : error instanceof Error ? error.message : String(error))
       base.retry()
-    } finally { setRebuilding(false) }
+    } finally { if (!mountSignal?.aborted) setRebuilding(false) }
   }
 
   return (

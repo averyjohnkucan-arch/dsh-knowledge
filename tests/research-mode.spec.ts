@@ -15,13 +15,40 @@ it('advertises disabled research mode without installing tool restrictions', asy
   expect(next).toHaveBeenCalledOnce()
 })
 
+it('advertises only the tools the active profile registers', async () => {
+  vi.stubEnv('DSH_KNOWLEDGE_RESEARCH_ONLY', '1')
+  for (const [bridge, expected] of [
+    [undefined, true],
+    [{ publicOrigin: 'http://127.0.0.1:1', chatReaders: false }, false],
+  ] as const) {
+    const handlers = new Map<string, ((...args: never[]) => unknown)[]>()
+    const ctx = {
+      on: vi.fn((name: string, handler: (...args: never[]) => unknown) => {
+        handlers.set(name, [...(handlers.get(name) ?? []), handler])
+      }),
+      systemPrompt: { section: vi.fn() },
+      tools: { get: vi.fn(() => ({})), guard: vi.fn(), register: vi.fn() },
+    }
+    registerResearchMode(ctx as never, bridge)
+    const restrict = vi.fn()
+    for (const handler of handlers.get('agent/created') ?? []) {
+      await handler({ agent: { ctx: { tools: { restrict } } } } as never)
+    }
+    const allow = restrict.mock.calls[0]?.[0] as { allow: string[] }
+    expect(allow.allow).toContain('knowledge_search')
+    expect(allow.allow).toContain('knowledge_read_document')
+    expect(allow.allow.includes('knowledge_read_evidence')).toBe(expected)
+  }
+  vi.stubEnv('DSH_KNOWLEDGE_RESEARCH_ONLY', '')
+})
+
 it('recommends only available continuation tools and supported arguments', () => {
   const render = () => renderKnowledgeSearchResult({ query: 'lease', mode: 'lexical', hits: [
     { chunkId: 'c', docId: 'd', baseId: 'b', documentTitle: 'terms', index: 0, text: 'lease', score: 1 },
   ] } as never)
   vi.stubEnv('DSH_KNOWLEDGE_RESEARCH_ONLY', '1')
   expect(render()).toContain('knowledge_read_document with documentId="d"')
-  expect(render()).not.toMatch(/knowledge_get_document|anchorChunkId/)
+  expect(render()).not.toMatch(/knowledge_get_document|anchorChunkId|knowledge_read_evidence/)
   vi.stubEnv('DSH_KNOWLEDGE_RESEARCH_ONLY', '')
   expect(render()).toContain('knowledge_get_document')
 })
