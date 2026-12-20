@@ -769,6 +769,7 @@ export interface SearchHit {
 export interface DocumentSummary {
   /** Opaque revision for paged reads of the same published row. */
   readonly publication?: string
+  readonly fileSize?: number
   readonly directoryScan?: DirectoryScanProgress
   readonly syncIntervalMinutes?: number
   readonly lastDirectorySync?: DirectorySyncRun

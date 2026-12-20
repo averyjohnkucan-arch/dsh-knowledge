@@ -15,6 +15,8 @@ export interface RunOcr3Options {
   cwd?: string
   env?: NodeJS.ProcessEnv
   signal: AbortSignal
+  /** Per-command deadline, including pip and model verification. */
+  timeoutMs?: number
   /** Called for each stdout/stderr line (already trimmed, bounded). */
   onLine?: (line: string) => void
 }
@@ -35,7 +37,8 @@ function terminateGroup(child: ReturnType<typeof spawn>): void {
 }
 
 export function runOcr3Command(command: string, args: readonly string[], options: RunOcr3Options): Promise<void> {
-  const { signal, onLine } = options
+  const { onLine } = options
+  const signal = AbortSignal.any([options.signal, AbortSignal.timeout(options.timeoutMs ?? 30 * 60_000)])
   signal.throwIfAborted()
   return new Promise((resolve, reject) => {
     const child = spawn(command, [...args], {

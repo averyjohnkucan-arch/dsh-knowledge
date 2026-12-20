@@ -7,7 +7,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gatewayAccess } from '../access.mjs'
-import { startGateway } from '../web.mjs'
+import { clientAddressResolver, startGateway } from '../web.mjs'
 import { listen } from '../net.mjs'
 import { certificate } from './certificate.mjs'
 
@@ -77,14 +77,30 @@ test('B1: gatewayAccess revokes all duplicate __Host-kb-workspace cookies in for
   assert.equal(afterForget.status, 401)
 })
 
+test('gateway only trusts contiguous configured hops and normalizes address forms', () => {
+  const req = (xff) => ({ socket: { remoteAddress: '::ffff:127.0.0.1' }, headers: { 'x-forwarded-for': xff } })
+  assert.equal(clientAddressResolver()(req('192.0.2.1')), '127.0.0.1')
+  const resolve = clientAddressResolver(['127.0.0.1', '2001:0db8::2'])
+  assert.equal(resolve(req('192.0.2.40, ::ffff:c000:201, 2001:db8::2')), '192.0.2.1')
+  assert.equal(resolve(req('2001:0db8::123')), '2001:db8::123')
+  for (const value of [undefined, '192.0.2.10, bad', '192.0.2.10, , 2001:db8::2', '2001:db8::2']) {
+    assert.equal(resolve(req(value)), '127.0.0.1')
+  }
+  for (const invalid of ['127.0.0.1', ['*'], ['127.0.0.0/8'], ['localhost'], [null]]) {
+    assert.throws(() => clientAddressResolver(invalid), /trustedProxies/)
+  }
+})
+
 test('B1/B2/B4: startGateway rejects duplicate security cookies, non-canonical auth paths, and rate-limits per-IP login floods', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'kb-gw-sec-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
   const tls = await certificate(dir, 'gw')
   let loginHits = 0
+  let forwarded
   const kbServer = createServer((req, res) => {
     if (req.url === '/knowledge/auth/login') {
       loginHits += 1
+      forwarded = req.headers['x-forwarded-for']
       res.writeHead(401, { 'content-type': 'application/json' }).end('{"ok":false}')
       return
     }
@@ -100,6 +116,7 @@ test('B1/B2/B4: startGateway rejects duplicate security cookies, non-canonical a
     host: '127.0.0.1',
     port: 0,
     publicOrigin: 'https://kb.example',
+    trustedProxies: ['127.0.0.1', '192.0.2.10'],
     knowledge: kbUrl,
     workspaces: { alice: chatUrl },
     tls: { certFile: tls.certFile, keyFile: tls.keyFile },
@@ -120,7 +137,7 @@ test('B1/B2/B4: startGateway rejects duplicate security cookies, non-canonical a
         (res) => {
           let body = ''
           res.on('data', (c) => (body += c))
-          res.on('end', () => resolve({ status: res.statusCode, body }))
+          res.on('end', () => resolve({ status: res.statusCode, body, headers: res.headers }))
         },
       )
       req.on('error', reject)
@@ -145,12 +162,22 @@ test('B1/B2/B4: startGateway rejects duplicate security cookies, non-canonical a
     403,
   )
 
-  // B4: 30 login attempts allowed through; 31st rate-limited at the gateway with 429 before reaching KB.
+  // A changing left prefix must neither reset the client's bucket nor
+  // reach the downstream limiter. Two clients share the same proxies.
+  const login = (client, prefix) => send('POST', '/knowledge/auth/login', {
+    origin: 'https://kb.example',
+    'x-forwarded-for': '198.51.100.' + prefix + ', ' + client + ', 192.0.2.10',
+  })
   for (let i = 0; i < 30; i += 1) {
-    assert.equal((await send('POST', '/knowledge/auth/login', { origin: 'https://kb.example' })).status, 401)
+    assert.equal((await login('203.0.113.1', i)).status, 401)
   }
+  assert.equal(forwarded, '203.0.113.1')
   assert.equal(loginHits, 30)
-  const limited = await send('POST', '/knowledge/auth/login', { origin: 'https://kb.example' })
+  const limited = await login('203.0.113.1', 30)
   assert.equal(limited.status, 429)
+  assert.equal(limited.headers['x-content-type-options'], 'nosniff')
   assert.equal(loginHits, 30)
+  assert.equal((await login('203.0.113.2', 31)).status, 401)
+  assert.equal(forwarded, '203.0.113.2')
+  assert.equal(loginHits, 31)
 })

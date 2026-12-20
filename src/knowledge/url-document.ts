@@ -1,5 +1,5 @@
 import { decodeMarkup } from './text-encoding.js'
-import { isIP } from 'node:net'
+import { BlockList, isIP } from 'node:net'
 import { httpFetch, normalizeHostname, pinAddress, resolveAllAddresses } from './net.js'
 import { untilAbort } from './shared-work.js'
 import { extractHtmlDocument } from './parse.js'
@@ -16,57 +16,30 @@ const BLOCKED_URL_HOSTS = new Set([
   'metadata.google.internal',
 ])
 
-/** Private, loopback, link-local, CGNAT, benchmarking, multicast and reserved
- *  IPv4 space: none of it is a legitimate target for a document-supplied URL. */
-function isBlockedIpv4(host: string): boolean {
-  const parts = host.split('.').map(part => Number(part))
-  if (parts.length !== 4 || parts.some(part => !Number.isInteger(part) || part < 0 || part > 255)) return true
-  const a = parts[0]!
-  const b = parts[1]!
-  if (a === 0 || a === 10 || a === 127) return true
-  if (a === 169 && b === 254) return true
-  if (a === 172 && b >= 16 && b <= 31) return true
-  if (a === 192 && b === 168) return true
-  if (a === 100 && b >= 64 && b <= 127) return true
-  if (a === 192 && b === 0) return true
-  if (a === 198 && (b === 18 || b === 19)) return true
-  if (a >= 224) return true
-  return false
-}
+// Use binary subnet checks for literals and DNS answers alike. Node also
+// checks IPv4 rules against IPv4-mapped IPv6, including expanded notation.
+const blockedAddresses = new BlockList()
+for (const [network, bits] of [
+  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8],
+  ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.168.0.0', 16],
+  ['192.0.0.0', 16], // Preserve existing policy, including TEST-NET-1.
+  ['192.88.99.0', 24], ['198.18.0.0', 15], ['198.51.100.0', 24], ['203.0.113.0', 24],
+  ['224.0.0.0', 3], // Multicast and reserved.
+] as const) blockedAddresses.addSubnet(network, bits, 'ipv4')
 
-/** Loopback, unspecified, unique-local, link-local and multicast IPv6, plus the
- *  forms that reach the IPv4 stack (IPv4-mapped, in both notations). */
-function isBlockedIpv6(host: string): boolean {
-  if (host === '::' || host === '::1') return true
-  const mappedDotted = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(host)
-  if (mappedDotted !== null) return isBlockedIpv4(mappedDotted[1]!)
-  const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host)
-  if (mappedHex !== null) {
-    const high = Number.parseInt(mappedHex[1]!, 16)
-    const low = Number.parseInt(mappedHex[2]!, 16)
-    return isBlockedIpv4(`${high >> 8}.${high & 0xff}.${low >> 8}.${low & 0xff}`)
-  }
-  // NAT64, 6to4 and the deprecated IPv4-compatible forms all reach IPv4
-  // addresses through an IPv6 literal; resolve-to-private checks would miss
-  // them because they are syntactically public.
-  if (/^64:ff9b::/i.test(host)) return true
-  if (/^2002:/i.test(host)) return true
-  if (/^::[0-9a-f]{1,4}:[0-9a-f]{1,4}$/i.test(host)) return true
-  const firstGroup = host.split(':').find(part => part.length > 0)
-  const first = firstGroup === undefined ? 0 : Number.parseInt(firstGroup, 16)
-  if (Number.isNaN(first)) return true
-  if ((first & 0xfe00) === 0xfc00) return true // fc00::/7 unique local
-  if ((first & 0xffc0) === 0xfe80) return true // fe80::/10 link local
-  if ((first & 0xff00) === 0xff00) return true // ff00::/8 multicast
-  return false
-}
+for (const [network, bits] of [
+  ['::', 96], // Unspecified, loopback and deprecated IPv4-compatible addresses.
+  ['64:ff9b::', 96], ['64:ff9b:1::', 48], ['2002::', 16], // NAT64 and 6to4.
+  ['100::', 64], ['2001:db8::', 32], ['2001::', 32], // Discard, documentation and Teredo.
+  ['fc00::', 7], ['fe80::', 10], ['fec0::', 10], ['ff00::', 8],
+] as const) blockedAddresses.addSubnet(network, bits, 'ipv6')
 
 export function isBlockedUrlHost(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/\.$/, '').replace(/^\[|\]$/g, '')
   if (BLOCKED_URL_HOSTS.has(host) || host.endsWith('.localhost')) return true
   const family = isIP(host)
-  if (family === 4) return isBlockedIpv4(host)
-  if (family === 6) return isBlockedIpv6(host)
+  if (family === 4) return blockedAddresses.check(host, 'ipv4')
+  if (family === 6) return host.includes('%') || blockedAddresses.check(host, 'ipv6')
   // Named hosts keep the documented posture: the resolver is trusted, so only
   // the explicit deny-list above applies.
   return false

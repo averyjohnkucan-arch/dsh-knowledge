@@ -1006,7 +1006,7 @@ echo "${id}, 8192"
 `, { mode: 0o700 })
     const { pool } = await poolFor('main', {
       python, mainGpuMinFreeMiB: 2048,
-      env: { PATH: bin + ':' + process.env.PATH, TEST_NODE: process.execPath, CUDA_VISIBLE_DEVICES: '0' },
+      env: { DSH_KNOWLEDGE_NVIDIA_SMI_PATH: join(bin, 'nvidia-smi'), TEST_NODE: process.execPath, CUDA_VISIBLE_DEVICES: '0' },
       cuda: { python: join(bin, 'missing-cuda'), workerPath, modelDir: '/models/native' },
     })
     await expect(pool.embed(['text-1'])).resolves.toHaveLength(1)

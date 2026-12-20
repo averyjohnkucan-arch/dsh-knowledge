@@ -17,7 +17,7 @@
  * @module dsh-knowledge/knowledge/caption
  */
 
-import { httpFetchPinned, errorBodyText, providerEndpoint } from './net.js'
+import { httpFetchPinnedNoRedirect, errorBodyText, providerEndpoint } from './net.js'
 import { MAX_PROVIDER_JSON_BYTES, readJsonResponse } from './response-body.js'
 import { extractPdfImages, rgbaToPng } from './ocr.js'
 
@@ -80,7 +80,10 @@ async function captionViaOpenAI(png: Buffer, config: CaptionConfig, signal?: Abo
   const baseUrl = config.baseUrl.trim() === '' ? config.embeddingBaseUrl : config.baseUrl.trim()
   if (baseUrl === '') throw new Error('captioning base URL is empty (set it or the embedding base URL)')
   const base64 = png.toString('base64')
-  const response = await httpFetchPinned(providerEndpoint(baseUrl, 'chat/completions'), {
+  // NoRedirect like every other provider client: a redirect from a
+  // (possibly third-party) provider endpoint must never be followed into a
+  // private address (IP-literal/proxied deployments bypass DNS pinning).
+  const response = await httpFetchPinnedNoRedirect(providerEndpoint(baseUrl, 'chat/completions'), {
     method: 'POST', signal,
     headers: {
       'content-type': 'application/json',
@@ -110,7 +113,7 @@ async function captionViaOpenAI(png: Buffer, config: CaptionConfig, signal?: Abo
 async function captionViaOllama(png: Buffer, config: CaptionConfig, signal?: AbortSignal): Promise<string> {
   const baseUrl = config.baseUrl.trim() === '' ? 'http://127.0.0.1:11434' : config.baseUrl.trim()
   const base64 = png.toString('base64')
-  const response = await httpFetchPinned(providerEndpoint(baseUrl, 'api/chat'), {
+  const response = await httpFetchPinnedNoRedirect(providerEndpoint(baseUrl, 'api/chat'), {
     method: 'POST', signal,
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({

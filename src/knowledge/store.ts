@@ -320,8 +320,8 @@ export interface Store {
   deleteDocument(id: string): Promise<void>
   /** Delete every document row of one base (chunk rows are swept separately). */
   deleteDocumentsByBase(baseId: string): Promise<void>
-  /** Incremental candidate batches, invisible until commit; same revision upserts. */
-  stageDocumentGeneration(doc: KnowledgeDocument, chunks: KnowledgeChunk[]): Promise<void>
+  /** Only batches carrying the same explicit build attempt accumulate. A standalone stage replaces the previous candidate. */
+  stageDocumentGeneration(doc: KnowledgeDocument, chunks: KnowledgeChunk[], attempt?: string): Promise<void>
   discardStagedDocumentGeneration(docId: string): Promise<void>
   getStagedDocument(docId: string): KnowledgeDocument | undefined
   getStagedHeader(docId: string): StagedHeader | undefined
@@ -397,7 +397,7 @@ export interface Store {
    *  documents had their chunks removed. A delete that lands while a batch is
    *  in flight can leave rows behind that keep matching the retrieval lanes
    *  (they scope by base, not by document existence). */
-  reconcileOrphanChunks(): Promise<number>
+  reconcileOrphanChunks(onlyDocIds?: readonly string[]): Promise<number>
   /** Aggregate chunk stats without loading chunk rows. */
   chunkStats(baseIds: readonly string[], documentIds?: readonly string[]): ChunkStats
   firstEmbeddingDimension(baseId: string, documentIds?: readonly string[]): number | undefined
@@ -589,7 +589,7 @@ class DomainStore implements Store {
   startupGuard?: string
   startupRecovery?: InterruptedImportRecovery
   private readonly metadata = new MetadataWriter()
-  private stagingBatch?: { draft?: KnowledgeBase; bytes: number; items: Array<{ doc: KnowledgeDocument; chunks: KnowledgeChunk[]; resolve(): void; reject(error: unknown): void }> }
+  private stagingBatch?: { draft?: KnowledgeBase; bytes: number; items: Array<{ doc: KnowledgeDocument; chunks: KnowledgeChunk[]; attempt?: string; resolve(): void; reject(error: unknown): void }> }
   private documentWriteChain: Promise<void> = Promise.resolve()
   constructor(
     private readonly domain: Domain<typeof knowledgeDomainSpec>,
@@ -951,7 +951,7 @@ class DomainStore implements Store {
     return next
   }
 
-  stageDocumentGeneration(doc: KnowledgeDocument, chunks: KnowledgeChunk[]): Promise<void> {
+  stageDocumentGeneration(doc: KnowledgeDocument, chunks: KnowledgeChunk[], attempt?: string): Promise<void> {
     const bytes = (doc.rawText?.length ?? 0) * 2 + chunks.reduce((n, c) => n + c.text.length * 2 + (c.embedding?.length ?? 0) * 8 + 1024, 2048)
     // The write callback inherits the first caller's draft scope. Only
     // coalesce requests that share that same publication boundary.
@@ -975,7 +975,7 @@ class DomainStore implements Store {
       this.stagingBatch = batch
     }
     return new Promise<void>((resolve, reject) => {
-      batch!.items.push({ doc, chunks, resolve, reject }); batch!.bytes += bytes
+      batch!.items.push({ doc, chunks, attempt, resolve, reject }); batch!.bytes += bytes
     })
   }
 
@@ -1010,6 +1010,7 @@ class DomainStore implements Store {
       if (options?.expectedUpdatedAt !== undefined && current.updatedAt !== options.expectedUpdatedAt) {
         throw new Error('document_changed_during_generation')
       }
+      if (doc.chunkCount !== chunks.length) throw new Error('document generation chunk count mismatch')
       if (!options?.replace) this.chunkDb.stageDocumentGeneration(doc, chunks)
       // Chunks, the recovery journal and the document row publish in one
       // SQLite transaction: a document can never be marked ready without its
@@ -1299,11 +1300,26 @@ class DomainStore implements Store {
     return this.chunkDb.documentsWithoutChunks(baseIds)
   }
 
-  async reconcileOrphanChunks(): Promise<number> {
+  async reconcileOrphanChunks(onlyDocIds?: readonly string[]): Promise<number> {
     return this.trackChunkOp(async () => {
       if (this.startupGuard || this.inventoryProblem()) {
         console.warn('dsh-knowledge: refusing orphan cleanup: base inventory is incomplete')
         return 0
+      }
+      // Scoped post-delete reconciliation: only the just-deleted ids can have
+      // become orphans, so probe those (indexed) instead of scanning every
+      // document header and chunk doc-id on every delete. The unscoped full
+      // sweep remains the startup path.
+      if (onlyDocIds !== undefined) {
+        let removed = 0
+        for (const docId of onlyDocIds) {
+          const doc = this.chunkDb.getDocumentRow(docId)
+          const known = doc !== undefined && this.getBase(doc.baseId) !== undefined
+          if (known || !this.chunkDb.hasChunks(docId)) continue
+          await this.chunkDb.deleteChunks(docId)
+          removed += 1
+        }
+        return removed
       }
       const documents = this.chunkDb.listDocumentHeaders()
       const known = new Set<string>()
@@ -1507,7 +1523,7 @@ class MemoryStore implements Store {
   private readonly bases = new Map<string, KnowledgeBase>()
   private readonly documents = new Map<string, KnowledgeDocument>()
   private readonly chunks = new Map<string, KnowledgeChunk>()
-  private readonly staged = new Map<string, StagedDocumentGeneration>()
+  private readonly staged = new Map<string, StagedDocumentGeneration & { attempt?: string }>()
   private overrides: ConfigOverrides = {}
   private groups: string[] = []
   private enabled = true
@@ -1627,19 +1643,21 @@ class MemoryStore implements Store {
     this.staged.delete(id)
   }
 
-  async stageDocumentGeneration(doc: KnowledgeDocument, chunks: KnowledgeChunk[]): Promise<void> {
-    this.stageRows(doc, chunks)
+  async stageDocumentGeneration(doc: KnowledgeDocument, chunks: KnowledgeChunk[], attempt?: string): Promise<void> {
+    this.stageRows(doc, chunks, attempt)
   }
 
-  private stageRows(doc: KnowledgeDocument, chunks: KnowledgeChunk[]): void {
+  private stageRows(doc: KnowledgeDocument, chunks: KnowledgeChunk[], attempt?: string): void {
     this.assertGenerationTarget(doc)
     validateDocumentGeneration(doc, chunks)
     const previous = this.staged.get(doc.id)
-    const same = previous?.document.processing?.revision === doc.processing?.revision
+    const same = attempt !== undefined && previous?.attempt === attempt && previous.document.processing?.revision === doc.processing?.revision
       && (doc.processing !== undefined || previous?.document.updatedAt === doc.updatedAt)
     const byId = new Map((same ? previous?.chunks ?? [] : []).map(chunk => [chunk.id, chunk]))
     for (const chunk of chunks) byId.set(chunk.id, chunk)
-    this.staged.set(doc.id, { document: doc, chunks: [...byId.values()].sort((a, b) => a.index - b.index) })
+    const combined = [...byId.values()].sort((a, b) => a.index - b.index)
+    validateDocumentGeneration(doc, combined)
+    this.staged.set(doc.id, { document: doc, chunks: combined, attempt })
   }
 
   getStagedDocument(docId: string): KnowledgeDocument | undefined {
@@ -1664,8 +1682,7 @@ class MemoryStore implements Store {
     if (options?.expectedUpdatedAt !== undefined && this.documents.get(replaced?.id ?? doc.id)?.updatedAt !== options.expectedUpdatedAt) {
       throw new Error('document_changed_during_generation')
     }
-    validateDocumentGeneration(doc, chunks)
-    if (doc.chunkCount !== chunks.length) throw new Error('document generation chunk count mismatch')
+    validateDocumentGeneration(doc, chunks, true)
     // No await between replacing rows and the document: one observable write.
     if (replaced) {
       this.documents.delete(replaced.id)

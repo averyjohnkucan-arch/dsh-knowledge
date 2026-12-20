@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { createServer, type Server } from 'node:http'
 import { knowledgeRoute } from '../src/knowledge/http.js'
+import { loopbackAdmin } from './helpers/loopback-admin.js'
 import type { KnowledgeService } from '../src/knowledge/index.js'
 import { originalSourceUrl } from '../src/knowledge/citations.js'
 
@@ -19,6 +20,7 @@ afterEach(async () => {
 /** A service that stores one PDF (`doc-1`) and knows nothing else. */
 async function mountRawRoute(): Promise<{ origin: string; service: KnowledgeService }> {
   const service = {
+    ...loopbackAdmin,
     whenReady: async () => {},
     managementBindHost: '127.0.0.1',
     openRawDownload: async (id: string) => {

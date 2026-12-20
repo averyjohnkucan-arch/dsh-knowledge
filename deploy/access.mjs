@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
 
 function send(res, code, value) {
-  res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+  res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' })
   res.end(JSON.stringify(value))
 }
 

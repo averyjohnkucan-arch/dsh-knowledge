@@ -2,12 +2,30 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { resolveFixtureHost } from './helpers/fixture-dns.js'
 import { setAddressResolver } from '../src/knowledge/net.js'
 import { parseDocumentBuffer } from '../src/knowledge/parse.js'
-import { fetchUrlDocument } from '../src/knowledge/url-document.js'
+import { fetchUrlDocument, isBlockedUrlHost } from '../src/knowledge/url-document.js'
 import { readResponseBytes } from '../src/knowledge/response-body.js'
 
 const signal = new AbortController().signal
 beforeEach(resolveFixtureHost)
 afterEach(() => vi.unstubAllGlobals())
+
+describe('URL address policy', () => {
+  it.each([
+    '192.0.2.1', '192.88.99.255', '198.51.100.0', '203.0.113.5',
+    '::ffff:203.0.113.5', '0:0:0:0:0:ffff:c633:6401', '[2001:db8::1]',
+    '2001:0db8:ffff:ffff::', 'fec0::', 'feff:ffff::1', '100:0:0:0:ffff::1',
+    '0064:ff9b:0001:ffff::1', '::1', '0:0:0:0:0:0:0:1', '64:ff9b::c000:201', '2002:abcd::1',
+    '2001::1', '2001:0000:abcd::3',
+  ])('blocks special-purpose addresses including %s', host => {
+    expect(isBlockedUrlHost(host)).toBe(true)
+  })
+
+  it.each(['198.51.101.1', '203.0.114.1', '2001:db9::1', '2606:4700::1111', '::ffff:8.8.8.8'])(
+    'preserves public addresses outside the blocked subnets including %s', host => {
+      expect(isBlockedUrlHost(host)).toBe(false)
+    },
+  )
+})
 
 describe('URL document formats and body limits', () => {
   it('releases the indexing slot on abort while name resolution is pending', async () => {

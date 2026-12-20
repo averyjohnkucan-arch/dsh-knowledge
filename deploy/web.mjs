@@ -7,7 +7,7 @@ import { certificate, listen } from './net.mjs'
 import { jsonRequest, serviceOrigin } from './planner.mjs'
 
 import { configure } from './infrastructure.mjs'
-import { isIP } from 'node:net'
+import { isIP, SocketAddress } from 'node:net'
 function tlsName(url) {
   const name = url.hostname.replace(/^\[|\]$/g, '')
   return isIP(name) ? '' : name
@@ -80,6 +80,39 @@ function workspaceCookie(req) {
   return /^__Host-kb-workspace=[a-f0-9]{64}$/.test(matches[0]) ? matches[0] : undefined
 }
 
+function canonicalIp(value) {
+  if (typeof value !== 'string' || value.includes('%')) return
+  const address = value.trim()
+  if (isIP(address) === 4) return address
+  if (isIP(address) === 6) {
+    const ip = new SocketAddress({ address, family: 'ipv6' }).address
+    return ip.replace(/^::ffff:(?=\d+\.)/, '')
+  }
+}
+
+// Each trusted hop appends the peer it actually saw. Stop at the first
+// untrusted address. Anything to its left may have come from the client.
+export function clientAddressResolver(proxies = []) {
+  if (!Array.isArray(proxies)) throw new Error('trustedProxies must be an array of IP addresses')
+  const trusted = new Set(proxies.map((entry) => {
+    const ip = canonicalIp(entry)
+    if (!ip) throw new Error('Each trustedProxies entry must be a single IP address')
+    return ip
+  }))
+  return (req) => {
+    const peer = canonicalIp(req.socket.remoteAddress)
+    const header = req.headers['x-forwarded-for']
+    if (!trusted.has(peer) || typeof header !== 'string') return peer
+    const hops = header.split(',')
+    for (let i = hops.length - 1; i >= 0; i--) {
+      const hop = canonicalIp(hops[i])
+      if (!hop) return peer
+      if (!trusted.has(hop)) return hop
+    }
+    return peer
+  }
+}
+
 function createLoginLimiter(limit = 30, windowMs = 60_000, maxKeys = 10_000) {
   const buckets = new Map()
   return (peer) => {
@@ -114,6 +147,7 @@ export async function startGateway(input) {
   const chats = workspaceMap(cfg.workspaces)
   const ca = cfg.caFile ? await readFile(cfg.caFile) : undefined
   const allowLoginAttempt = createLoginLimiter()
+  const clientAddress = clientAddressResolver(cfg.trustedProxies)
   async function current(req) {
     if (hasDuplicateSecurityCookies(req)) return
     let cookie = workspaceCookie(req)
@@ -154,6 +188,7 @@ export async function startGateway(input) {
       return res
         .writeHead(check?.ready && check.version === 1 ? 200 : 503, {
           'content-type': 'application/json',
+          'x-content-type-options': 'nosniff',
         })
         .end(JSON.stringify({ ready: check?.ready === true && check.version === 1 }))
     }
@@ -174,9 +209,11 @@ export async function startGateway(input) {
       req.headers.origin !== origin.origin
     )
       return reject(403)
+    const clientIp = clientAddress(req)
+    if (!clientIp) return reject(403)
     if (target === 'kb' && pathname === '/knowledge/auth/login' && req.method === 'POST') {
-      if (!allowLoginAttempt(req.socket.remoteAddress)) {
-        res.writeHead(429, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+      if (!allowLoginAttempt(clientIp)) {
+        res.writeHead(429, { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' })
         return res.end(
           JSON.stringify({
             ok: false,
@@ -191,7 +228,7 @@ export async function startGateway(input) {
     const user = target === 'chat' ? await current(req) : undefined
     if (target === 'chat' && !user) return reject(401)
     if (req.url === '/_workspace' && user && !upgrade) {
-      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' })
       return res.end(JSON.stringify({ id: user.id, name: user.name }))
     }
     const url = target === 'kb' ? kb : chats.get(user.id)
@@ -199,7 +236,7 @@ export async function startGateway(input) {
       ...req.headers,
       host: origin.host,
       'x-forwarded-proto': 'https',
-      'x-forwarded-for': req.socket.remoteAddress,
+      'x-forwarded-for': clientIp,
     }
     for (const key of [
       'forwarded',

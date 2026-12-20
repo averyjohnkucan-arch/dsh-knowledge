@@ -22,7 +22,7 @@
       "url": "https://raw.githubusercontent.com/averyjohnkucan-arch/ovis-ocr3-pipeline/b8ba6b2c598e48aa8b4efe545396c7141f314b43/pipeline/requirements-linux-x86_64.txt",
       "bytes": 4180,
       "sha256": "f17550730ad8a8ed0895346db49dbcd43c51b6e8e24aa38167728cfaa0f8be47",
-      "requireHashes": false
+      "lockSha256": "28881450ecb8fe00ae308c6cd49bebce42c4c337cc8d4df45d55884a9939b4e1"
     },
     "hardware": {
       "compute": 12.0,

@@ -33,18 +33,24 @@ const MAX_RESULT_BYTES = 64 * 1024 * 1024
  * embedded credentials, blocked literal hosts, and names resolving to a
  * private address. Pin the validated addresses so DNS cannot rebind.
  */
-async function safeProcessorUrl(raw: string, label: string, allowPrivate: boolean) {
+async function safeProcessorUrl(raw: string, label: string, allowPrivate: boolean, configuredHostname?: string) {
   let url: URL
   try { url = new URL(raw) } catch { throw new Error(`mineru returned an invalid ${label}`) }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error(`mineru returned a non-http ${label}`)
   if (url.username !== '' || url.password !== '') throw new Error(`mineru returned a ${label} with embedded credentials`)
   // A self-hosted MinerU is configured with a private address and legitimately
-  // returns upload/artifact URLs on the same private network. A public service
-  // must never redirect the server into one.
-  if (!allowPrivate && isBlockedUrlHost(normalizeHostname(url.hostname))) {
+  // returns upload/artifact URLs on that same private host (any port, e.g. a
+  // same-host MinIO). Private checks are skipped ONLY for that configured
+  // host: a private MinerU must not be able to aim document uploads or result
+  // downloads at arbitrary internal addresses (169.254.169.254, 10.x, …) —
+  // the same rule processor-transport.ts applies to the local adapter. A
+  // public service must never redirect the server into private space at all.
+  const skipPrivateChecks = allowPrivate && configuredHostname !== undefined
+    && normalizeHostname(url.hostname) === configuredHostname
+  if (!skipPrivateChecks && isBlockedUrlHost(normalizeHostname(url.hostname))) {
     throw new Error(`mineru returned a ${label} pointing at a private address`)
   }
-  const addresses = await resolveAllAddresses(url.hostname, allowPrivate ? () => false : isBlockedUrlHost)
+  const addresses = await resolveAllAddresses(url.hostname, skipPrivateChecks ? () => false : isBlockedUrlHost)
   return { url: url.toString(), addresses }
 }
 
@@ -166,7 +172,8 @@ async function collectBatch(
   host: string, hostPrivate: boolean, settings: MineruSettings, batch: BatchData,
   uploadUrl: string, bytes: Uint8Array, { signal, gate, baseId }: ProcessingScope,
 ): Promise<string> {
-  const safeUploadUrl = await safeProcessorUrl(uploadUrl, 'upload URL', hostPrivate)
+  const configuredHostname = normalizeHostname(new URL(host).hostname)
+  const safeUploadUrl = await safeProcessorUrl(uploadUrl, 'upload URL', hostPrivate, configuredHostname)
 
   // 2. PUT the file bytes to the signed URL.
   await gate?.wait(baseId, signal)
@@ -197,7 +204,7 @@ async function collectBatch(
       if (fileResult.state === 'done') {
         if (!fileResult.full_zip_url) throw new Error('mineru extract done without a result zip')
         // 4. Download the zip and pull the Markdown out of it.
-        const safeZipUrl = await safeProcessorUrl(fileResult.full_zip_url, 'result URL', hostPrivate)
+        const safeZipUrl = await safeProcessorUrl(fileResult.full_zip_url, 'result URL', hostPrivate, configuredHostname)
         const download = async (signal: AbortSignal) => {
           const zipResponse = await withValidatedHost(safeZipUrl.url, safeZipUrl.addresses, () => httpFetchPinnedNoRedirect(safeZipUrl.url, {
             timeoutMs: 120000,

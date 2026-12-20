@@ -99,7 +99,7 @@ import { DirectoryScanStatus, DirectorySyncControls, scanOutcome, unstartedFiles
 import { ModelRuntimeStatus } from './ModelRuntimeStatus.js'
 import type { Translate } from './locales.js'
 import type { KnowledgePanelStore } from './panel-store.js'
-import { listenForEscape } from './panel-escape.js'
+import { listenForEscape, listenForFocusTrap } from './panel-escape.js'
 
 export type { Translate } from './locales.js'
 
@@ -115,7 +115,7 @@ if (typeof document !== 'undefined' && document.getElementById('kb-panel-styles'
 /** Cap the document-preview payload so huge files cannot wedge the panel. */
 const PREVIEW_RAW_TEXT_LIMIT = 200_000
 const PREVIEW_CHUNK_LIMIT = 500
-/** Cherry's in-panel PDF viewer caps at 100 MB; above that we suggest the download. */
+/** Large files can be downloaded without opening a preview. */
 const PDF_PREVIEW_MAX_BYTES = 100 * 1024 * 1024
 
 // ── sidebar action ───────────────────────────────────────────────────────────
@@ -224,12 +224,13 @@ interface RecallEntry {
 }
 
 /** Authentication gate: the deployment auth status decides whether the
- *  sign-in screen or the workspace renders. `authMode: none` (the default)
- *  goes straight to the workspace, exactly as before. */
+ *  sign-in screen or the workspace renders. Explicit trusted-local mode
+ *  goes straight to the workspace. */
 function PanelBody(props: { api: KnowledgeApi; t: Translate; onClose: () => void }): JSX.Element {
   const { api, t, onClose } = props
   const pendingPanel = useRef<HTMLDivElement>(null)
   useEffect(() => listenForEscape(pendingPanel.current, onClose))
+  useEffect(() => listenForFocusTrap(pendingPanel.current))
   const [auth, setAuth] = useState<AuthStatus | null>(null)
   const [error, setError] = useState<string | null>(null)
   useEffect(() => {
@@ -301,6 +302,7 @@ function SignInScreen(props: {
   const { api, t, status, onClose, onSignedIn } = props
   const signInPanel = useRef<HTMLDivElement>(null)
   useEffect(() => listenForEscape(signInPanel.current, onClose), [onClose])
+  useEffect(() => listenForFocusTrap(signInPanel.current), [onClose])
   const bootstrap = status.mode === 'local' && status.bootstrap
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
@@ -412,6 +414,7 @@ function KnowledgeWorkspace(props: {
     }
   }, [])
   useEffect(() => listenForEscape(panelRef.current, onClose), [onClose])
+  useEffect(() => listenForFocusTrap(panelRef.current), [onClose])
   const [bases, setBases] = useState<BaseSummary[]>([])
   const [groups, setGroups] = useState<string[]>([])
   const [collapsedGroups, setCollapsedGroups] = useState<string[]>([])
@@ -1156,6 +1159,7 @@ function KnowledgeWorkspace(props: {
 
   const conflictRef = useRef<HTMLDivElement>(null)
   useEffect(() => listenForEscape(conflictRef.current, () => resolveConflict('cancel')), [resolveConflict])
+  useEffect(() => listenForFocusTrap(conflictRef.current), [resolveConflict])
 
   // ── drag & drop upload (Cherry Studio drops files onto the knowledge list) ──
 
@@ -1618,6 +1622,10 @@ function KnowledgeWorkspace(props: {
   }
 
   const baseRowMenu = (base: BaseSummary): MenuEntry[] => ([
+    // Keyboard path to selection: the row itself is click-only, and the ⋯
+    // trigger is focusable — every reader gets an Open entry (mirrors the
+    // document-row menus, whose preview/chunks entries bypass management).
+    { key: 'open', label: t('openFolder'), onSelect: () => void selectBase(base.id) },
     ...(base.isDefault === true || base.config?.sharepoint || (base.config?.ownerId && !base.config.shared)
       ? []
       : [{ key: 'set-default', label: t('setDefaultBase'), onSelect: () => void makeDefaultBase(base) }] as MenuEntry[]),
@@ -1634,7 +1642,7 @@ function KnowledgeWorkspace(props: {
     { key: 'create-group', label: t('newGroup'), onSelect: () => setDialog({ kind: 'createGroup', forBaseId: base.id }) },
     { key: 'sep' },
     { key: 'delete', label: t('delete'), danger: true, onSelect: () => setDialog({ kind: 'confirmDeleteBase', base }) },
-  ] satisfies MenuEntry[]).filter(entry => !(base.managedByOneDrive && entry.key === 'export') && (canManage || (ownsBase(base) && (entry.key === 'rename' || entry.key === 'delete'))))
+  ] satisfies MenuEntry[]).filter(entry => !(base.managedByOneDrive && entry.key === 'export') && (entry.key === 'open' || canManage || (ownsBase(base) && (entry.key === 'rename' || entry.key === 'delete'))))
 
   const groupRowMenu = (group: string): MenuEntry[] => [
     { key: 'rename', label: t('rename'), onSelect: () => setDialog({ kind: 'renameGroup', group }) },
@@ -1672,11 +1680,13 @@ function KnowledgeWorkspace(props: {
           {base.documentCount}{t('docCount')} · {base.charCount?.toLocaleString() ?? '—'} {t('statsChars')}
         </span>
       </span>
-      {(canManage || ownsBase(base)) && <PopoverMenu
+      {/* Always rendered: the menu carries the keyboard-accessible Open
+          entry for non-manager readers (management entries are filtered). */}
+      <PopoverMenu
         align="end"
         trigger={<span className="kb-iconbtn" style={style.iconOnlyButton}><IconMore /></span>}
         entries={baseRowMenu(base)}
-      />}
+      />
     </div>
   )
 
@@ -2958,6 +2968,7 @@ function SidePanel(props: {
   const resizable = props.onResizeWidth !== undefined
   const sideRef = useRef<HTMLDivElement>(null)
   useEffect(() => listenForEscape(sideRef.current, props.onClose), [props.onClose])
+  useEffect(() => listenForFocusTrap(sideRef.current), [props.onClose])
   return (
     <div style={style.sidePanelScrim} onClick={props.onClose}>
       <div
@@ -3132,7 +3143,7 @@ function DocumentDetailPanel(props: {
 }): JSX.Element {
   const { doc, t, api, run, onStale } = props
   // The parent keys this panel by publication. All cursors, rendered text,
-  // object URLs and pending reads belong to this single revision.
+  // page images and pending reads belong to this single revision.
   const [chunks, setChunks] = useState<ChunkView[]>([])
   const [rawText, setRawText] = useState<string | null>(null)
   const [rawTextTruncated, setRawTextTruncated] = useState(false)
@@ -3148,11 +3159,8 @@ function DocumentDetailPanel(props: {
   const DocIcon = visual.icon
   const [exhausted, setExhausted] = useState(false)
   const chunksTruncated = !exhausted && chunks.length < doc.chunkCount
-  // PDF rows preview through an embedded viewer (Cherry's in-panel file
-  // preview): the raw bytes are fetched and served to the browser's native
-  // PDF viewer via a blob URL. Fetching the bytes (instead of pointing the
-  // iframe at the raw route) sidesteps Content-Disposition entirely — a
-  // stale host would otherwise make the iframe download instead of display.
+  // Keep PDF bytes out of the web origin. The citation renderer provides
+  // revision-checked page images, including for scanned documents.
   const isPdfPreview = doc.sourceType === 'file' && (doc.fileName ?? '').toLowerCase().endsWith('.pdf')
   const [cursor, setCursor] = useState({ offset: 0 })
   const { offset } = cursor
@@ -3190,53 +3198,45 @@ function DocumentDetailPanel(props: {
   }, [api, run, onStale, id, publication, cursor, mode, chunks.length, exhausted, rawText, isPdfPreview])
   const originalPdf = `/knowledge/documents/${encodeURIComponent(id)}/raw`
     + (publication ? '?publication=' + encodeURIComponent(publication) : '')
-  const [pdfUrl, setPdfUrl] = useState<string | null>(null)
-  const [pdfPreviewError, setPdfPreviewError] = useState<{ message: string; downloadable?: boolean } | null>(null)
+  const [pdfPage, setPdfPage] = useState<{ url: string; index: number; count: number } | null>(null)
+  const [pdfPreviewError, setPdfPreviewError] = useState<string | null>(null)
   useEffect(() => {
     if (!isPdfPreview || mode !== 'preview') return
-    let disposed = false
-    let objectUrl: string | null = null
-    setPdfUrl(null)
+    setPdfPage(null)
     setPdfPreviewError(null)
+    if ((doc.fileSize ?? 0) > PDF_PREVIEW_MAX_BYTES) {
+      setPdfPreviewError(t('pdfTooLarge'))
+      return
+    }
     const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(), 30_000)
-    void fetch(originalPdf, { signal: controller.signal })
-      .then(async (response) => {
-        if (disposed || controller.signal.aborted) return
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)])
+    const path = '/knowledge/documents/' + encodeURIComponent(id)
+    const query = new URLSearchParams({ page: String(pageIndex) })
+    if (publication) query.set('publication', publication)
+    void fetch(path + '/citation-view?' + query, { signal })
+      .then(async response => {
+        signal.throwIfAborted()
         checkSession(response)
-        if (response.status === 409) await onStale()
+        if (response.status === 409) { await onStale(); return }
         if (!response.ok) throw new Error(`HTTP ${response.status}`)
-        let blob = await readPreviewBlob(response, PDF_PREVIEW_MAX_BYTES)
-        if (disposed) return
-        if (!blob) {
-          setPdfPreviewError({ message: t('pdfTooLarge'), downloadable: true })
-          return
+        // This is page metadata only. Never embed a URL supplied in a response.
+        const metadata = await readPreviewBlob(response, 1024 * 1024)
+        if (!metadata || !metadata.type.startsWith('application/json')) throw new Error(t('pdfFormatUnknown'))
+        const { value } = JSON.parse(await metadata.text()) as {
+          value?: { page: number; pageCount: number; revision: string; publication?: string; imageUrl?: string }
         }
-        // A filename-derived MIME type can survive a failed parse.
-        const header = await blob.slice(0, 1024).text()
-        if (disposed) return
-        if (!header.includes('%PDF-')) {
-          setPdfPreviewError({ message: t('pdfFormatUnknown'), downloadable: true })
-          return
-        }
-        if (blob.type.split(';', 1)[0]?.trim().toLowerCase() !== 'application/pdf') {
-          blob = blob.slice(0, blob.size, 'application/pdf')
-        }
-        if (disposed) return
-        objectUrl = URL.createObjectURL(blob)
-        setPdfUrl(objectUrl)
+        signal.throwIfAborted()
+        if (!value?.imageUrl || !value.revision || value.page !== pageIndex ||
+            !Number.isSafeInteger(value.pageCount) || value.pageCount <= pageIndex) throw new Error(t('pdfFormatUnknown'))
+        if (publication && value.publication !== publication) { await onStale(); return }
+        const image = new URLSearchParams({ page: String(pageIndex), revision: value.revision })
+        setPdfPage({ url: path + '/page-image?' + image, index: pageIndex, count: value.pageCount })
       })
       .catch((error: unknown) => {
-        if (!disposed) setPdfPreviewError({ message: error instanceof Error ? error.message : String(error) })
+        if (!controller.signal.aborted) setPdfPreviewError(error instanceof Error ? error.message : String(error))
       })
-      .finally(() => clearTimeout(timeout))
-    return () => {
-      disposed = true
-      clearTimeout(timeout)
-      controller.abort()
-      if (objectUrl !== null) URL.revokeObjectURL(objectUrl)
-    }
-  }, [originalPdf, isPdfPreview, mode, t, onStale])
+    return () => controller.abort()
+  }, [id, publication, doc.fileSize, pageIndex, isPdfPreview, mode, t, onStale])
   const tabStyle = (active: boolean): CSSProperties => ({
     border: 'none',
     background: active ? accentSoftText() : 'transparent',
@@ -3272,26 +3272,22 @@ function DocumentDetailPanel(props: {
             pdfPreviewError !== null ? (
               <div style={style.empty}>
                 <div style={{ fontSize: 13, fontWeight: 600, color: C.danger, marginBottom: 6 }}>{t('pdfPreviewFailed')}</div>
-                <div style={{ fontSize: 12, color: C.muted, wordBreak: 'break-all' }}>{pdfPreviewError.message}</div>
-                {pdfPreviewError.downloadable && <a href={originalPdf} download data-knowledge-source-external style={{ color: C.accent }}>{t('pdfDownload')}</a>}
+                <div style={{ fontSize: 12, color: C.muted, wordBreak: 'break-all' }}>{pdfPreviewError}</div>
+                <a href={originalPdf} download data-knowledge-source-external style={{ color: C.accent }}>{t('pdfDownload')}</a>
               </div>
-            ) : pdfUrl === null ? (
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: 320 }}>
-                <span className="kb-spinner" style={{ ...style.spinner, width: 22, height: 22, borderWidth: 3 }} />
-              </div>
+            ) : !pdfPage || pdfPage.index !== pageIndex ? (
+              <div style={style.empty}>{t('viewerLoadingPage').replace('{page}', String(pageIndex + 1))}</div>
             ) : (
-              <iframe
-                src={`${pdfUrl}#page=${pageIndex + 1}`}
-                title={doc.title}
-                style={{
-                  width: '100%',
-                  height: 'calc(100vh - 320px)',
-                  minHeight: 420,
-                  border: `1px solid ${C.border}`,
-                  borderRadius: 8,
-                  background: '#fff',
-                }}
-              />
+              <>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 8 }}>
+                  <button style={style.button} disabled={!pageIndex} onClick={() => setPageIndex(pageIndex - 1)}>{t('pdfPreviousPage')}</button>
+                  <span aria-live="polite">{t('viewerPageOf').replace('{page}', String(pageIndex + 1)).replace('{total}', String(pdfPage.count))}</span>
+                  <button style={style.button} disabled={pageIndex + 1 >= pdfPage.count} onClick={() => setPageIndex(pageIndex + 1)}>{t('pdfNextPage')}</button>
+                  <a href={originalPdf} download data-knowledge-source-external style={{ color: C.accent }}>{t('pdfDownload')}</a>
+                </div>
+                <img key={pdfPage.url} src={pdfPage.url} alt={doc.title} style={{ display: 'block', width: '100%', height: 'auto' }}
+                  onError={() => setPdfPreviewError(t('viewerFailedPage').replace('{page}', String(pageIndex + 1)))} />
+              </>
             )
           ) : (
           <>

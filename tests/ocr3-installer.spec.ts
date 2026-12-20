@@ -1,4 +1,6 @@
 import { isolatedHome } from './helpers/isolated-home.js'
+import { loopbackAdmin } from './helpers/loopback-admin.js'
+import { runOcr3Command } from '../src/knowledge/ocr3-process.js'
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { createServer } from 'node:http'
@@ -138,6 +140,14 @@ describe('managed OvisOCR3 installer state machine', () => {
     expect(() => installer.install()).toThrow('Linux x86-64')
   })
 
+  it('terminates a stalled installer and reports a timeout without cancelling the caller', async () => {
+    const signal = new AbortController().signal
+    await expect(runOcr3Command(process.execPath, ['-e', 'setInterval(() => {}, 5000)'], {
+      signal, timeoutMs: 150,
+    })).rejects.toMatchObject({ name: 'TimeoutError' })
+    expect(signal.aborted).toBe(false)
+  })
+
   it('walks downloading → verifying → installing → ready and commits a discoverable release', async () => {
     const { root } = await fixture()
     const manifest = manifestFixture()
@@ -168,8 +178,9 @@ describe('managed OvisOCR3 installer state machine', () => {
     expect(discovered?.python).toBe(paths.python)
     expect(discovered?.modelDir).toBe(paths.modelDir)
     expect(await readdir(root)).not.toEqual(expect.arrayContaining([expect.stringMatching(/^\.staging-/)]))
-    // The runtime lock is installed with hash verification when pinned.
-    expect(calls.some(args => args.includes('--requirement'))).toBe(true)
+    expect(calls.find(args => args.includes('--requirement'))).toEqual(
+      expect.arrayContaining(['--require-hashes', '--only-binary', ':all:']),
+    )
   })
 
   it('refuses to install into a non-empty directory it does not own', async () => {
@@ -529,6 +540,7 @@ describe('managed OCR HTTP surface', () => {
   it('exposes status, install, cancel and remove with the documented 409', async () => {
     const started: string[] = []
     const service = {
+      ...loopbackAdmin,
       whenReady: async () => undefined,
       getOcrInstallStatus: () => status,
       startOcrInstall: () => { started.push('install'); throw new OcrInstallError('install_running', 'An OvisOCR3 installation is already running.', 409) },

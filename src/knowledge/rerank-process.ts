@@ -4,7 +4,7 @@ import { readdir, rm, stat } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { isEmbeddingOutOfMemory } from './embedding-batch.js'
 import { rerankArtifactKey } from './model-fingerprint.js'
-import { applyModelHost } from './local-model-runtime.js'
+import { applyModelHost, verifyPinnedLocalModelFiles } from './local-model-runtime.js'
 import { localSessionOptions } from './local-session-options.js'
 import { applyGlobalProxy, NETWORK_HINT } from './net.js'
 import { CrossEncoderResponseError, scoreCrossEncoder } from './rerank-adapter.js'
@@ -94,6 +94,10 @@ async function weightsAreComplete(modelId: string, cacheDir: string, expected: R
 /** Drop a model directory whose weights cannot be loaded, so the next attempt
  *  downloads again instead of failing forever against a corrupt cache. */
 async function quarantineModel(modelId: string, cacheDir: string): Promise<void> {
+  // Defense in depth: never let a malformed model id aim this recursive
+  // delete outside the cache (ids are revalidated at registration/read in
+  // localModels.ts, but this child also accepts IPC requests directly).
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*(\/[A-Za-z0-9][A-Za-z0-9._-]*)?$/.test(modelId) || modelId.includes('..')) return
   await rm(join(cacheDir, modelId), { recursive: true, force: true }).catch(() => {})
 }
 
@@ -115,7 +119,7 @@ async function createRunner(request: LocalRerankRequest): Promise<Runner> {
   // should never quarantine a good copy of the model.
   const session_options = localSessionOptions(request.cpuThreads)
   const tf = await loadTransformers()
-  applyModelHost(tf.env, request.hfEndpoint)
+  applyModelHost(tf.env, request.hfEndpoint, request.modelId)
   tf.env.cacheDir = request.cacheDir
   tf.env.allowLocalModels = true
 
@@ -151,6 +155,12 @@ async function createRunner(request: LocalRerankRequest): Promise<Runner> {
     tokenizer = await tf.AutoTokenizer.from_pretrained(source, options)
     if (!cached && !(await weightsAreComplete(request.modelId, request.cacheDir, expectedSizes))) {
       throw new Error('local rerank weights are incomplete after download (the transfer was truncated)')
+    }
+    if (!cached) {
+      // A moved branch or hostile mirror must not substitute weights: verify
+      // the just-downloaded artifacts against the built-in pin. On mismatch
+      // the catch below quarantines the directory and fails the load.
+      await verifyPinnedLocalModelFiles(join(request.cacheDir, request.modelId), request.modelId)
     }
   } catch (error) {
     // Tokenizer loading may fail after ONNX has opened the weights. Release

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Default combined installations to local administrator sign-in. Review existing `authMode: none` profiles before enabling a proxy. See [upgrade instructions](docs/authentication.md#upgrades-and-reverse-proxies).
+- Support explicit trusted gateway hops for login limits. Mark session cookies Secure for configured HTTPS deployments and deny requests when required authorization methods are unavailable.
+- Separate document build attempts, page large deletion snapshots, and scope orphan cleanup after a delete.
+- Verify model downloads, lock Python packages by SHA-256, limit managed OCR subprocess lifetimes, and validate deployment filenames.
+- Give readers keyboard access to libraries, keep focus with the active dialog or menu, and preview PDF pages as images.
+
 ## 3.0.0-rc.2 — Release review revisions
 
 [Release notes](docs/releases/v3.0.0-rc.2.md) cover PDF ingestion, large-library retrieval, research, packaging and deployment changes.

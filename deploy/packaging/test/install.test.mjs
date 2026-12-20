@@ -44,6 +44,18 @@ async function fixture(t) {
   return { docker, releases, stateDir, get, save, marker, data, root, selection: { project: 'dsh-test', projectDir, roles: ['kb', 'router'] } };
 }
 
+test('rejects non-basename release assets before a registry install reaches Docker', async t => {
+  const { releases, stateDir, selection } = await fixture(t);
+  const manifest = JSON.parse(await readFile(releases[0], 'utf8'));
+  const docker = async () => assert.fail('invalid manifest reached Docker');
+  for (const key of ['composeFile', 'inventoryFile', 'licenseFile']) {
+    for (const value of ['../other.yaml', 'nested\\file', '/absolute', 'C:relative', '.', '..']) {
+      await writeFile(releases[0], JSON.stringify({ ...manifest, [key]: value }));
+      await assert.rejects(install(docker, releases[0], stateDir, selection), /Invalid release filename/);
+    }
+  }
+})
+
 test('registry install, profile upgrade, failed activation recovery, rollback and uninstall preserve data', async t => {
   const f = await fixture(t);
   const { docker, releases, stateDir, selection } = f;

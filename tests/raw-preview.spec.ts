@@ -15,6 +15,7 @@ import { join } from 'node:path'
 import { knowledgeDomainSpec } from '../src/knowledge/domain.js'
 import { KnowledgeService } from '../src/knowledge/index.js'
 import { knowledgeRoute } from '../src/knowledge/http.js'
+import { loopbackAdmin } from './helpers/loopback-admin.js'
 import { mimeTypeForFileName } from '../src/knowledge/parse.js'
 import type { Config } from '../src/knowledge/config.js'
 import { FakeTable } from './helpers/memory-kv-table.js'
@@ -31,6 +32,7 @@ function fakeDomain(): Domain<typeof knowledgeDomainSpec> {
 }
 
 const TEST_CONFIG: Config = {
+  authMode: 'none',
   embeddingProvider: 'none', embeddingBaseUrl: '', embeddingModel: '', embeddingApiKey: '',
   rerankModel: '', rerankBaseUrl: '', rerankApiKey: '', localRerankTimeoutMs: 60000,
   smartChunk: true, chunkSeparator: '\n\n', chunkSize: 800, chunkOverlap: 100,
@@ -383,6 +385,7 @@ describe('raw file MIME (issue #85)', () => {
 
   it.each([undefined, '', 'application/octet-stream'])('derives the preview MIME for legacy metadata %s', async mimeType => {
     const service = {
+      ...loopbackAdmin,
       whenReady: async () => {},
       openRawDownload: async () => ({ bytes: new Uint8Array([1, 2, 3]), fileName: 'scan.pdf', mimeType }),
     } as unknown as KnowledgeService

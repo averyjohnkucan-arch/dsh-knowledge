@@ -164,7 +164,7 @@ export interface Config {
   localWorkerIdleTimeoutMs: number
   /**
    * Authentication for the panel and `/knowledge/*` HTTP surface:
-   * `none` (trusted local, default), `local` (scrypt admin password), or
+   * `none` (explicit direct loopback), `local` (default, scrypt admin password), or
    * `ad` (Kerberos sign-in + Samba LDAP groups + SMB document ACLs).
    * Deployment-level: not editable from the browser panel.
    */
@@ -263,7 +263,7 @@ export const Config: Schema<Config> = Schema.object({
   collapseWorking: Schema.boolean().default(false),
   autoRetrieveWeight: Schema.number().default(3),
   localWorkerIdleTimeoutMs: Schema.number().default(60000),
-  authMode: Schema.union(['none', 'local', 'ad']).default('none'),
+  authMode: Schema.union(['none', 'local', 'ad']).default('local'),
   adConfigPath: Schema.string().default(''),
   adBackend: Schema.union(['samba', 'mock']).default('samba'),
   adMockFile: Schema.string().default(''),

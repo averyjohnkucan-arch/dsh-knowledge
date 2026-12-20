@@ -153,6 +153,10 @@ async function compile() {
   mkdirSync(staged('lib/runtime/ocr3'), { recursive: true })
   copyFileSync('src/runtime/ocr3/release.json', staged('lib/runtime/ocr3/release.json'))
   copyFileSync('src/runtime/ocr3/bootstrap.json', staged('lib/runtime/ocr3/bootstrap.json'))
+  copyFileSync('src/runtime/ocr3/requirements.txt', staged('lib/runtime/ocr3/requirements.txt'))
+  mkdirSync(staged('lib/runtime/mineru'), { recursive: true })
+  copyFileSync('src/runtime/mineru/bootstrap.txt', staged('lib/runtime/mineru/bootstrap.txt'))
+  copyFileSync('src/runtime/mineru/requirements.txt', staged('lib/runtime/mineru/requirements.txt'))
 
   // Client: the platform modules the shell shares into the frozen module table.
   const clientExternal = [

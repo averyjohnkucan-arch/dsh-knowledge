@@ -474,7 +474,7 @@ async function handleAuth(
     if (bootstrap && !isLoopbackAddress(req.socket.remoteAddress)) {
       throw new AuthError(403, 'forbidden', 'first-run admin setup is only allowed from this machine')
     }
-    if (bootstrap && (req.headers.forwarded !== undefined || req.headers['x-forwarded-for'] !== undefined || req.headers['x-real-ip'] !== undefined)) {
+    if (bootstrap && hasForwardingHeaders(req)) {
       throw new AuthError(403, 'forbidden', 'first-run admin setup refuses proxied requests')
     }
     if (!bootstrap) service.requirePermission(req, 'settings')
@@ -511,20 +511,12 @@ async function handleAuth(
   throw new AuthError(404, 'not_found', 'Unknown authentication route')
 }
 
-/** Resolve the caller. Test doubles that expose only the retrieval surface
- *  (citation/MIME route tests) are treated as a trusted local service. */
 function authenticate(service: KnowledgeService, req: IncomingMessage): SessionUser | undefined {
-  if (typeof service.auth?.authenticate !== 'function') {
-    return {
-      id: 'local-admin', name: 'Local admin', kind: 'local', groups: [],
-      permissions: ['read', 'settings', 'sync', 'models', 'policy'],
-    }
-  }
-  return service.auth.authenticate(req)
+  return service.auth?.authenticate?.(req)
 }
 
 function authModeOf(service: KnowledgeService): string {
-  return (service as unknown as { authMode?: string }).authMode ?? 'none'
+  return service.authMode ?? 'local'
 }
 
 /**
@@ -535,10 +527,8 @@ function authModeOf(service: KnowledgeService): string {
 const LOOPBACK_KNOWLEDGE_HOST = /^(?:localhost|127\.0\.0\.1|\[::1\]|::1)(?::\d+)?$/i
 
 /**
- * Operator-configured extra Host names for a same-host reverse proxy. Entries
- * are comma-separated `host[:port]` values matched case-insensitively against
- * the whole Host header. The peer must still be loopback, so this only widens
- * the name a local proxy may present, not the network position that may call.
+ * Additional direct loopback aliases. Entries are comma-separated `host[:port]`
+ * values matched case-insensitively against the whole Host header.
  */
 const TRUSTED_HOSTS_ENV = 'DSH_KNOWLEDGE_TRUSTED_HOSTS'
 let trustedHostsRaw: string | undefined
@@ -561,19 +551,24 @@ function isTrustedKnowledgeHost(host: string | undefined): boolean {
     && (LOOPBACK_KNOWLEDGE_HOST.test(normalized) || configuredTrustedHosts().has(normalized))
 }
 
+function hasForwardingHeaders(req: IncomingMessage): boolean {
+  return Object.keys(req.headers).some(name => name === 'forwarded' || name === 'x-real-ip' || name.startsWith('x-forwarded-'))
+}
+
 /**
  * DNS-rebinding boundary for trusted-local (`authMode: none`) requests. With no
  * credential, network position is the whole authentication, so the peer must
  * be loopback and the Host header must name a loopback host (or one explicitly
- * listed in `DSH_KNOWLEDGE_TRUSTED_HOSTS` for a same-host reverse proxy). A
- * rebinding page reaches 127.0.0.1 but sends its own Host (and typically a
- * matching Origin), which this rejects on reads as well as mutations. A proxy
- * that preserves the external Host must either rewrite it to a loopback name
- * or list that exact `host[:port]` in the environment variable.
+ * listed in `DSH_KNOWLEDGE_TRUSTED_HOSTS`). Reject visible proxy hops too.
+ * A proxy that rewrites Host and strips forwarding headers looks local, so
+ * every deployment behind a proxy must use credentialed authentication.
  */
 function requireTrustedKnowledgeRequest(req: IncomingMessage): void {
   if (!isLoopbackAddress(req.socket?.remoteAddress)) {
     throw new AuthError(403, 'forbidden', 'Trusted-local knowledge requests must come from this machine')
+  }
+  if (hasForwardingHeaders(req)) {
+    throw new AuthError(403, 'forbidden', 'Proxied knowledge requests require local or AD authentication')
   }
   if (!isTrustedKnowledgeHost(req.headers.host)) {
     throw new AuthError(403, 'forbidden', 'Trusted-local knowledge requests require a loopback or configured trusted Host header')
@@ -640,17 +635,17 @@ async function assertDelegatedDocumentAccess(service: KnowledgeService, user: Se
 }
 
 async function canAccessDocument(service: KnowledgeService, user: SessionUser, documentId: string, signal?: AbortSignal): Promise<boolean> {
-  if (typeof service.canAccessDocument !== 'function') return true
+  if (typeof service.canAccessDocument !== 'function') throw new AuthError(401, 'unauthorized', 'Document access unavailable')
   return service.canAccessDocument(user, documentId, signal)
 }
 
 async function canAccessBase(service: KnowledgeService, user: SessionUser, baseId: string, signal?: AbortSignal): Promise<boolean> {
-  if (typeof service.canAccessBase !== 'function') return true
+  if (typeof service.canAccessBase !== 'function') throw new AuthError(401, 'unauthorized', 'Base access unavailable')
   return service.canAccessBase(user, baseId, signal)
 }
 
 async function filterDocuments<T extends { id: string }>(service: KnowledgeService, user: SessionUser, documents: readonly T[], signal?: AbortSignal): Promise<T[]> {
-  if (typeof service.filterDocuments !== 'function') return [...documents]
+  if (typeof service.filterDocuments !== 'function') throw new AuthError(401, 'unauthorized', 'Document access unavailable')
   return service.filterDocuments(user, documents, signal)
 }
 
@@ -1675,7 +1670,7 @@ async function dispatchRoute(
       throw new DocumentChangedError(true)
     }
     const publication = query.get('publication') ?? undefined
-    if (method === 'GET' && publication !== undefined && (segments.length === 2 || segments[2] === 'chunks')
+    if (method === 'GET' && publication !== undefined && (segments.length === 2 || segments[2] === 'chunks' || segments[2] === 'citation-view')
       && documentRevision(service.getDocumentHeader(documentId)) !== publication) {
       throw new DocumentChangedError()
     }
@@ -1953,11 +1948,12 @@ function isLoopbackAddress(address: string | undefined): boolean {
 
 function requestIsSecure(req: IncomingMessage): boolean {
   if ((req.socket as { encrypted?: boolean }).encrypted === true) return true
+  if (process.env.DSH_KNOWLEDGE_PUBLIC_ORIGIN?.startsWith('https://')) return true
   const peer = req.socket?.remoteAddress ?? ''
-  if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(peer)) return false
+  if (!isLoopbackAddress(peer) && !isTrustedLoginProxy(peer)) return false
   const forwardedHeader = req.headers['x-forwarded-proto']
   const forwardedValue = Array.isArray(forwardedHeader) ? forwardedHeader[0] ?? '' : forwardedHeader ?? ''
-  const forwarded = forwardedValue.split(',')[0]?.trim().toLowerCase()
+  const forwarded = forwardedValue.split(',').at(-1)?.trim().toLowerCase()
   return forwarded === 'https'
 }
 
@@ -1995,7 +1991,11 @@ async function readBody(req: IncomingMessage, maxBytes: number): Promise<string>
 }
 
 function writeJson(res: ServerResponse, status: number, payload: unknown): void {
-  res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'private, no-store' })
+  res.writeHead(status, {
+    'content-type': 'application/json',
+    'cache-control': 'private, no-store',
+    'x-content-type-options': 'nosniff',
+  })
   res.end(JSON.stringify(payload))
 }
 

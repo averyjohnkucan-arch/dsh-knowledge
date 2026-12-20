@@ -47,7 +47,8 @@ if [ ! -x "$venv/bin/python" ]; then
   echo "creating virtual environment at $venv"
   python3 -m venv "$venv"
 fi
-"$venv/bin/python" -m pip --disable-pip-version-check install --progress-bar off -r "$root/scripts/embedding-runtime-requirements.txt"
+"$venv/bin/python" -m pip --disable-pip-version-check install --progress-bar off \
+  --require-hashes --only-binary=:all: -r "$root/scripts/embedding-runtime-requirements.txt"
 "$venv/bin/python" -m pip check
 
 validate_model() {

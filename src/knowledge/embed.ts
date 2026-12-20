@@ -13,7 +13,7 @@ import { EmbeddingDimensionError } from './service-errors.js'
 import { keepNativeOwner, nativeState } from './native-scope.js'
 import { onnxPoolThreads } from './onnx-budget.js'
 import { Capacity } from './shared-work.js'
-import { LOCAL_MODEL_RUNTIME } from './local-model-runtime.js'
+import { LOCAL_MODEL_RUNTIME, validateHfEndpoint, verifyPinnedLocalModelFiles } from './local-model-runtime.js'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { modelArtifactFingerprint } from './model-fingerprint.js'
 import { resolveModelCacheDir } from './model-cache.js'
@@ -65,8 +65,10 @@ export function setLocalModelCacheDir(dir: string | undefined): void {
  */
 export function setHfEndpoint(url: string | undefined): void {
   const ownerState = nativeState(EmbeddingWorkers)
+  // Fail loudly at configuration time rather than downloading weights over
+  // plaintext HTTP or with embedded credentials (see validateHfEndpoint).
   ownerState.hfEndpointOverride = url !== undefined && url.trim() !== ''
-    ? url.trim().replace(/\/+$/, '')
+    ? validateHfEndpoint(url)
     : undefined
 }
 
@@ -754,13 +756,17 @@ async function prepareLocalEmbedding(modelId: string, cacheDir: string, signal: 
     const stagingPath = join(staging, modelId)
     ownerState.localModelStatus.set(modelId, { model: modelId, status: 'downloading', progress: 0, message: '' })
     await callWorker('download', { modelId, cacheDir: staging })
-    signal.throwIfAborted()
-    if (!(await hasOnnxArtifacts(stagingPath))) {
-      throw new Error('local embedding process completed without a valid model cache')
-    }
-    signal.throwIfAborted()
-    // Close the staging pipeline before moving the validated weights.
+    // Windows holds the ONNX file open until the worker acknowledges release.
+    // Both quarantine and promotion must happen after this barrier.
     await callWorker('release', { modelId, cacheDir: staging })
+    signal.throwIfAborted()
+    try {
+      if (!(await hasOnnxArtifacts(stagingPath))) throw new Error('local embedding process completed without a valid model cache')
+      await verifyPinnedLocalModelFiles(stagingPath, modelId)
+    } catch (error) {
+      await rm(stagingPath, { recursive: true, force: true, maxRetries: 3 })
+      throw error
+    }
     signal.throwIfAborted()
     await mkdir(dirname(finalPath), { recursive: true })
     await promoteDownload(stagingPath, finalPath, signal)

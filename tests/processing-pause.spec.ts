@@ -38,6 +38,7 @@ afterEach(async () => {
 
 function config(patch: Partial<Config> = {}): Config {
   return {
+    authMode: 'none',
     embeddingProvider: 'none',
     embeddingModel: '',
     embeddingBaseUrl: '',

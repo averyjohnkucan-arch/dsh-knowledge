@@ -859,7 +859,7 @@ export class KnowledgeService extends Service {
   }
 
   /** Deployment authentication mode; never changed by browser settings. */
-  get authMode(): AuthMode { return this.baseConfig.authMode ?? 'none' }
+  get authMode(): AuthMode { return this.baseConfig.authMode ?? 'local' }
 
   /** Per-user ACL ordering (`postfilter` by default). */
 
@@ -2826,7 +2826,7 @@ export class KnowledgeService extends Service {
     const processing = processed?.processing
     const staged = { ...candidate, rawText: text, processing }
     const result = await this.buildChunks(baseId, id, candidate.title, text, config,
-      this.processingChunks(processed, config, candidate.fileName), batch => this.checkpoint(baseId, controller.signal, () => store.stageDocumentGeneration(staged, batch)), controller.signal, processing?.revision)
+      this.processingChunks(processed, config, candidate.fileName), (batch, attempt) => this.checkpoint(baseId, controller.signal, () => store.stageDocumentGeneration(staged, batch, attempt)), controller.signal, processing?.revision)
     controller.signal.throwIfAborted()
     if (result.embeddingError !== undefined && hasPublishedContent(previous)) throw new ReplacementEmbeddingError('embedding recovery failed; previous generation preserved')
     const current = store.getDocument(id)
@@ -6734,10 +6734,10 @@ export class KnowledgeService extends Service {
    *  batch that landed after the row was deleted keeps matching the retrieval
    *  lanes, which scope by base rather than by document existence), then
    *  reclaim space. */
-  private async reconcileAfterDelete(): Promise<void> {
+  private async reconcileAfterDelete(deletedDocIds?: readonly string[]): Promise<void> {
     const store = this.requireStore()
     try {
-      const removed = await store.reconcileOrphanChunks()
+      const removed = await store.reconcileOrphanChunks(deletedDocIds)
       if (removed > 0) this.ctx.logger.warn(`knowledge: removed chunks left by ${removed} deleted document(s)`)
     } catch (error) {
       this.ctx.logger.warn(`knowledge: orphan chunk reconciliation failed: ${error instanceof Error ? error.message : String(error)}`)
@@ -7228,7 +7228,7 @@ export class KnowledgeService extends Service {
       }, grant?.current)
       generationStarted = true
       const pieces = this.processingChunks(rebuilt.processed, config, candidate.fileName)
-      const { chunks, embeddingError, embeddingErrorCode } = await this.buildChunks(document.baseId, id, candidate.title, rebuilt.text, config, pieces, batch => this.checkpoint(document.baseId, signal, () => store.stageDocumentGeneration(candidate, batch)), signal, candidate.processing?.revision, grant?.authorize)
+      const { chunks, embeddingError, embeddingErrorCode } = await this.buildChunks(document.baseId, id, candidate.title, rebuilt.text, config, pieces, (batch, attempt) => this.checkpoint(document.baseId, signal, () => store.stageDocumentGeneration(candidate, batch, attempt)), signal, candidate.processing?.revision, grant?.authorize)
       signal.throwIfAborted()
       if (embeddingError !== undefined && hasPublishedContent(document)) throw Object.assign(new ReplacementEmbeddingError('embedding failed; the previous document generation was preserved'), { code: embeddingErrorCode })
       const { embeddingError: _staleError, errorCode: _staleCode, incomplete: _staleIncomplete, reindexPrior: _prior, processingAccountId: _account, processingAsAdmin: _admin, processingRechunk: _mode, processingQuotaEnforced: _enforced, contentHash: _staleHash, ...rest } = candidate
@@ -8875,7 +8875,7 @@ export class KnowledgeService extends Service {
         }))
         await this.touchBase(baseId)
       }
-      await this.reconcileAfterDelete()
+      await this.reconcileAfterDelete([...ids, ...impacts.map(impact => impact.documentId)])
       return { deleted, roots }
     }, true)
   }
@@ -8957,6 +8957,7 @@ export class KnowledgeService extends Service {
         id: doc.id,
         baseId: doc.baseId,
         ...(forTools || doc.sourceType === 'directory' ? {} : { publication: documentRevision(doc) }),
+        ...(!forTools && doc.sourceType === 'file' && doc.fileSize !== undefined ? { fileSize: doc.fileSize } : {}),
         title: doc.title,
         sourceType: doc.sourceType,
         fileName: doc.fileName,
@@ -11277,7 +11278,7 @@ export class KnowledgeService extends Service {
       signal = controller.signal
     }
     try {
-      const first = await this.buildChunks(input.baseId, half.id, half.title, input.text, config, pieces, batch => this.checkpoint(input.baseId, signal, () => store.stageDocumentGeneration(half, batch)), signal, half.processing?.revision, input.authorize)
+      const first = await this.buildChunks(input.baseId, half.id, half.title, input.text, config, pieces, (batch, attempt) => this.checkpoint(input.baseId, signal, () => store.stageDocumentGeneration(half, batch, attempt)), signal, half.processing?.revision, input.authorize)
       signal.throwIfAborted()
       // A delete that landed mid-embedding must not resurrect the row nor write
       // chunks under a deleted base (Cherry's deleting-guard).
@@ -11534,7 +11535,7 @@ export class KnowledgeService extends Service {
     text: string,
     config: KnowledgeConfig,
     pieces?: readonly ChunkPiece[],
-    onBatch?: (chunks: KnowledgeChunk[]) => Promise<void>,
+    onBatch?: (chunks: KnowledgeChunk[], attempt: string) => Promise<void>,
     signal?: AbortSignal,
     processingRevision?: string,
     authorize?: (signal?: AbortSignal) => Promise<void>,
@@ -11616,10 +11617,11 @@ export class KnowledgeService extends Service {
     // mid-embedding aborts the remaining batches instead of writing chunks
     // under a vanished document/base. The caller's finishing write re-checks
     // too (buildChunks reports the abort as an embeddingError).
+    const attempt = crypto.randomUUID()
     const guardedOnBatch = onBatch !== undefined
       ? (batch: KnowledgeChunk[]): Promise<void> => {
           this.assertIndexTargetAlive(docId, baseId)
-          return onBatch(batch)
+          return onBatch(batch, attempt)
         }
       : undefined
     const chunks: KnowledgeChunk[] = slices.map((piece, index) => ({

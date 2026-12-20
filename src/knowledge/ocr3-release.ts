@@ -32,7 +32,6 @@ export interface Ocr3PinnedAsset {
 /** A pinned asset with an absolute https URL (manifest / requirements lock). */
 export interface Ocr3PinnedUrlAsset extends Ocr3PinnedAsset {
   url: string
-  requireHashes?: boolean
 }
 
 export interface Ocr3Pin {
@@ -47,7 +46,7 @@ export interface Ocr3Pin {
     profile: string
     worker: Ocr3PinnedAsset & { name: string }
     manifest: Ocr3PinnedUrlAsset
-    runtimeLock?: Ocr3PinnedUrlAsset
+    runtimeLock: Ocr3PinnedUrlAsset & { lockSha256: string }
     hardware: { compute: number; memoryMiB: number; driver: number }
   }
 }
@@ -252,7 +251,7 @@ export function verifyOcr3Pin(entry: Ocr3Pin = ocr3Pin): void {
       !/^[0-9a-f]{40}$/.test(rel.commit) || typeof rel.profile !== 'string' || rel.profile === '' ||
       !isAsset(rel.worker) || typeof rel.worker.name !== 'string' ||
       !/^ovisocr3_pipeline-[\w.+-]+-py3-none-any\.whl$/.test(rel.worker.name) ||
-      !immutable(rel.manifest) || (rel.runtimeLock !== undefined && !immutable(rel.runtimeLock)) ||
+      !immutable(rel.manifest) || !immutable(rel.runtimeLock) || !/^[a-f0-9]{64}$/.test(rel.runtimeLock.lockSha256) ||
       ![rel.hardware?.compute, rel.hardware?.memoryMiB, rel.hardware?.driver].every(value => Number.isFinite(value) && (value as number) > 0)) {
     throw new OcrInstallError('invalid_pin', 'The bundled OvisOCR3 release pin is incomplete; refusing to download anything.', 500)
   }

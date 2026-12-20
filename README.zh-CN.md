@@ -13,7 +13,7 @@
 使用 Node.js 24.9 或更高的 24.x 版本和 pnpm 11.7.0。首次安装需要联网下载锁定的依赖。演示使用三份临时 PDF 和关键词检索，无需 GPU、模型或 Harness 账户。
 
 ```sh
-git clone --branch fix/v3.0.0-rc.2 https://github.com/averyjohnkucan-arch/dsh-knowledge.git
+git clone --branch main https://github.com/averyjohnkucan-arch/dsh-knowledge.git
 cd dsh-knowledge
 pnpm install --frozen-lockfile
 pnpm run build:server
@@ -22,9 +22,11 @@ node deploy/demo.mjs
 
 打开终端显示的本机网址。在召回测试中输入 **When can the Aster site open?** 打开 Commissioning.pdf，对照提取文本和原始页面，再核对交接文件和许可文件。5 月 10 日交接后需等待三天，许可于 2026 年 5 月 16 日生效，因此最早开放日期为 5 月 16 日。生成回答还需配置模型。
 
-按 Ctrl+C 结束演示并删除临时数据。持久化部署请参阅[部署指南](https://github.com/averyjohnkucan-arch/dsh-knowledge/blob/fix/v3.0.0-rc.2/deploy/README.md)。
+按 Ctrl+C 结束演示并删除临时数据。持久化部署请参阅[部署指南](https://github.com/averyjohnkucan-arch/dsh-knowledge/blob/main/deploy/README.md)。
 
 ## 选择部署方式
+
+完整插件和独立索引服务默认使用本地管理员密码。首次设置时请直接在本机连接，并使用服务日志中的一次性令牌。升级旧配置时，请检查是否显式设置了 `authMode: none`。使用反向代理前必须切换到 `local` 或 `ad`。
 
 | 方式 | 说明 |
 | --- | --- |

@@ -195,6 +195,7 @@ export interface DeleteImpact {
 
 export interface DocumentSummary {
   publication?: string
+  fileSize?: number
   directoryScan?: DirectoryScanProgress
   syncIntervalMinutes?: number
   lastDirectorySync?: DirectorySyncRun

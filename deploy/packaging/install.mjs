@@ -40,6 +40,10 @@ function validateManifest(info) {
   }
   for (const field of ['composeFile', 'inventoryFile', 'licenseFile']) {
     if (typeof info[field] !== 'string' || !info[field]) throw Error(`Missing release field ${field}`);
+    // Validate portable basenames before resolving any path or calling Docker.
+    if (!/^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(info[field]) || info[field].endsWith('.')) {
+      throw Error(`Invalid release filename for ${field}`);
+    }
   }
   if (info.workerStartupSeconds !== undefined && (!Number.isInteger(info.workerStartupSeconds) ||
       info.workerStartupSeconds < 30 || info.workerStartupSeconds > 100000)) throw Error('Invalid worker startup allowance');

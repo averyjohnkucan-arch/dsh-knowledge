@@ -140,8 +140,13 @@ async function readRegistry(): Promise<CustomRegistry> {
     if (parsed.schemaVersion !== 1 || !Array.isArray(parsed.rerankers)) return { schemaVersion: 1, rerankers: [] }
     return {
       schemaVersion: 1,
-      rerankers: parsed.rerankers.filter(entry => entry !== null && typeof entry === 'object'
-        && typeof entry.id === 'string' && typeof entry.addedAt === 'number'),
+      // Revalidate persisted ids on every read: descriptors feed
+      // join(cacheDir, id) recursive deletes, so a tampered/shared registry
+      // must never be able to aim them outside the cache (e.g. "../../x").
+      rerankers: parsed.rerankers.flatMap(entry => {
+        if (entry === null || typeof entry !== 'object' || typeof entry.id !== 'string' || typeof entry.addedAt !== 'number') return []
+        try { return [{ id: validateHuggingFaceRepoId(entry.id), addedAt: entry.addedAt }] } catch { return [] }
+      }),
     }
   } catch {
     return { schemaVersion: 1, rerankers: [] }

@@ -72,6 +72,7 @@ function fakeDomain(): Domain<typeof knowledgeDomainSpec> {
 }
 
 const TEST_CONFIG: Config = {
+  authMode: 'none',
   embeddingProvider: 'none', embeddingBaseUrl: '', embeddingModel: '', embeddingApiKey: '',
   rerankModel: '', rerankBaseUrl: '', rerankApiKey: '', localRerankTimeoutMs: 60000,
   smartChunk: true, chunkSeparator: '\n\n', chunkSize: 64, chunkOverlap: 0,

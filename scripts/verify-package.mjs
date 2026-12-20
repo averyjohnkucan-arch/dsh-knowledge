@@ -62,6 +62,9 @@ const REQUIRED_FILES = [
   'lib/runtime/embed/cuda_qwen.py',
   'lib/runtime/ocr3/release.json',
   'lib/runtime/ocr3/bootstrap.json',
+  'lib/runtime/ocr3/requirements.txt',
+  'lib/runtime/mineru/bootstrap.txt',
+  'lib/runtime/mineru/requirements.txt',
   'lib/tool-knowledge/index.js',
   'lib/client.js',
 ]

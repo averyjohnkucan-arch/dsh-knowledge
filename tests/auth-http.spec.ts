@@ -23,8 +23,9 @@ import { indexHandler } from '../src/tool-knowledge/index-host.js'
 import { observeChatReader } from '../src/tool-knowledge/chat-reader-admission.js'
 import type { ResearchTurn } from '../src/tool-knowledge/research.js'
 import { knowledgeDomainSpec } from '../src/knowledge/domain.js'
-import type { Config } from '../src/knowledge/config.js'
+import { Config } from '../src/knowledge/config.js'
 import { FakeTable } from './helpers/memory-kv-table.js'
+import { loopbackAdmin } from './helpers/loopback-admin.js'
 import { makeCompressedDocx } from './helpers/compressed-docs.js'
 import type { Store } from '../src/knowledge/store.js'
 
@@ -285,6 +286,36 @@ describe('base export HTTP', () => {
 })
 
 describe('HTTP authentication (local mode)', () => {
+  it('requires bootstrap when the deployment omits authMode and protects JSON on both paths', async () => {
+    expect(Config().authMode).toBe('local')
+    const service = await mountService({})
+    expect(service.authMode).toBe('local')
+    const root = await startServer(service)
+    const status = await fetch(root + '/auth/status')
+    expect(status.headers.get('x-content-type-options')).toBe('nosniff')
+    expect(await status.json()).toMatchObject({ value: { mode: 'local', signedIn: false, bootstrap: true } })
+    const bases = await fetch(root + '/bases')
+    expect(bases.status).toBe(401)
+    expect(bases.headers.get('x-content-type-options')).toBe('nosniff')
+    await bases.body?.cancel()
+  })
+
+  it('never creates an administrator when the authentication service is missing', async () => {
+    const root = await startServer({ whenReady: async () => {} } as unknown as KnowledgeService)
+    expect((await call(root, 'GET', '/bases')).status).toBe(401)
+  })
+
+  it.each([
+    ['canAccessBase', '/bases/b/documents'],
+    ['filterDocuments', '/bases/b/documents'],
+    ['canAccessDocument', '/documents/d/raw'],
+  ])('denies reads if the service omits %s', async (method, path) => {
+    const root = await startServer({
+      ...loopbackAdmin, [method]: undefined, whenReady: async () => {}, listDocuments: () => [{ id: 'd' }],
+    } as unknown as KnowledgeService)
+    expect((await call(root, 'GET', path)).status).toBe(401)
+  })
+
   it('keeps a non-shared SMB library out of delegated chat without a directory identity', async () => {
     const service = await mountService({ authMode: 'local' })
     const publicBase = await service.createBase({ name: 'Public' })
@@ -414,6 +445,7 @@ describe('HTTP authentication and ACLs (AD mock)', () => {
       expect(result.status).toBe(200)
       const [session, ticket] = result.headers.getSetCookie()
       expect(session).toContain('Path=/knowledge')
+      expect(session).toContain('Secure')
       expect(ticket).toContain('Path=' + CHAT_PROMPT_PATH)
       expect(ticket).toContain('HttpOnly')
       expect(ticket).toContain('SameSite=Strict')
@@ -3033,10 +3065,17 @@ describe('trusted-local mutation CSRF boundary', () => {
     expect(mutation.status, JSON.stringify(await mutation.clone().json())).toBe(200)
   }, 30_000)
 
-  it('accepts an operator-listed proxy Host and still rejects unlisted names', async () => {
-    // A same-host reverse proxy that preserves its external Host cannot present
-    // a loopback Host. The operator lists that exact host[:port]; the peer is
-    // still loopback, and any name not listed stays subject to rebinding 403.
+  it('rejects forwarding metadata even with a loopback or explicitly trusted Host', async () => {
+    vi.stubEnv('DSH_KNOWLEDGE_TRUSTED_HOSTS', 'kb.example.test')
+    const root = await startServer(await mountService({ authMode: 'none' }))
+    for (const host of ['127.0.0.1', 'kb.example.test']) {
+      for (const name of ['Forwarded', 'X-Forwarded-For', 'X-Forwarded-Proto', 'X-Real-IP']) {
+        expect((await rawCall(root, '/bases', { host, [name]: '127.0.0.1' })).status).toBe(403)
+      }
+    }
+  })
+
+  it('accepts an operator-listed direct Host and still rejects unlisted names', async () => {
     vi.stubEnv('DSH_KNOWLEDGE_TRUSTED_HOSTS', ' kb.example.test:8443 ,[::1]:9443, ')
     const service = await mountService({ authMode: 'none' })
     const root = await startServer(service)

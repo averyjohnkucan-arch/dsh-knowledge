@@ -89,6 +89,8 @@ A model operator can supply a public HTTP endpoint. The plugin connects directly
 
 Restarting ends all AD sessions. Normal sign-out or session disposal removes the Kerberos cache. A crash can leave temporary `kb-ad-*` directories behind. Exclude them from backups and check that no active session uses them before removing stale directories.
 
+Check the [effective authentication mode](authentication.md#upgrades-and-reverse-proxies) before an upgrade. New profiles default to `local`. Remove any explicit `none` setting before proxying the service.
+
 **Trusted local** (`authMode: none`) gives the trusted loopback user full control. **Local administrator** (`local`) uses a scrypt-protected password. Bootstrap from loopback with the one-time setup token from the service log. Rotating the password revokes existing local-admin sessions. **Active Directory** (`ad`) uses Kerberos to authenticate and the Samba backend to read current group membership. The Harness URL token and the plugin session cookie have separate purposes. A host token alone does not grant a reader’s SMB access.
 
 For AD, start with the [configuration and policy examples](authentication.md). Use a service account for running the host, protect configuration and storage at the OS level, configure DNS and time synchronization, and verify that Kerberos, LDAP and encrypted SMB work against your own domain. The reader authenticates with their own ticket. Configure TLS and a trusted proxy for users connecting over the network. Keep local runtime management bound to loopback.
@@ -115,6 +117,15 @@ Grant the permissions each group needs. A new sign-in looks up directory members
 
 **Sharing.** Marking a base available to everyone publishes it to authenticated readers. For valid bound sources, this can bypass per-file SMB or Graph checks. A missing, mismatched, or reconciling Graph drive remains withheld. The chat tools use a separate service identity and do not inherit the panel user's Kerberos ticket. Avoid publishing restricted material simply to make it appear in chat. For Graph tenant consent, drive identity, and permission synchronization, use the [SharePoint guide](sharepoint.md).
 
+### System executables
+
+CPU OCR and GPU checks resolve executables from system locations. For a
+nonstandard installation, set `DSH_KNOWLEDGE_TESSERACT_PATH`,
+`DSH_KNOWLEDGE_PDFTOPPM_PATH` or `DSH_KNOWLEDGE_NVIDIA_SMI_PATH` to the
+absolute path of the executable on the indexing server. Protect the files
+and their parent directories from writes by readers. The service ignores
+relative overrides and fails the corresponding probe.
+
 ## Plan first-run downloads
 
 Check the [setup banner](USAGE.md#16-expected-setup-banner-and-readiness)
@@ -125,6 +136,20 @@ service entry defaults to false. To suppress all startup downloads, set
 `DSH_KNOWLEDGE_SKIP_STARTUP_DOWNLOADS=1` in the service environment.
 Explicit setup and indexing may still fetch missing components. Pre-stage
 models and enforce network policy for offline systems.
+
+### Runtime integrity
+
+The local embedding setup, managed MinerU and managed OvisOCR3 installers
+require hash-locked Python dependencies. A mirror must provide the reviewed
+distributions. If a download fails verification, check the selected mirror
+and package versions before retrying. Each OvisOCR3 subprocess has a
+30-minute deadline. A timeout terminates that step before the installer
+releases its lock.
+
+For plugin installs, set `KB_ARCHIVE_SHA256` from a trusted release record.
+Without this variable, the installer prints the digest of the selected
+archive and continues. A locally computed value alone cannot establish
+publisher identity.
 
 ## Separate the chat and indexing servers
 

@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { systemTool } from './system-tool.js'
 
 const exec = promisify(execFile)
 // Resolve the logical ordinal with the CUDA driver just as PyTorch does.
@@ -16,7 +17,7 @@ check(get(c.byref(result), device))
 print("GPU-" + str(uuid.UUID(bytes=bytes(result))))`
 const uuidPattern = /^GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 type Execute = (command: string, args: string[], env: NodeJS.ProcessEnv) => Promise<string>
-const execute: Execute = async (command, args, env) => (await exec(command, args,
+const execute: Execute = async (command, args, env) => (await exec(command === 'nvidia-smi' ? systemTool(command, env) : command, args,
   { env, timeout: 2000, killSignal: 'SIGKILL', windowsHide: true, maxBuffer: 8192 })).stdout
 
 export class CudaDevice {

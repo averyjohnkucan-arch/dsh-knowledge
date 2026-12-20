@@ -5,8 +5,34 @@ import { join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { evaluateBuildPolicy } from '../scripts/verify-build-policy.mjs'
+import { MINERU_RUNTIME_VERSION } from '../src/knowledge/mineru-manifest.js'
 
 describe('repository install approvals', () => {
+  it.each([
+    'scripts/embedding-runtime-requirements.txt',
+    'src/runtime/ocr3/requirements.txt',
+    'src/runtime/mineru/bootstrap.txt',
+    'src/runtime/mineru/requirements.txt',
+  ])('pins every requirement and artifact digest in %s', file => {
+    const entries = readFileSync(file, 'utf8').replace(/\\\r?\n/g, ' ').split(/\r?\n/)
+      .map(line => line.trim()).filter(line => line && !line.startsWith('#'))
+    expect(entries.length).toBeGreaterThan(0)
+    if (file.endsWith('/ocr3/requirements.txt')) {
+      const pin = JSON.parse(readFileSync('src/runtime/ocr3/release.json', 'utf8')).release.runtimeLock
+      const versions = entries.map(entry => entry.split(/\s+/)[0]).join('\n') + '\n'
+      expect(createHash('sha256').update(versions).digest('hex')).toBe(pin.sha256)
+    }
+    for (const entry of entries) {
+      const [requirement, ...hashes] = entry.split(/\s+--hash=/)
+      expect(requirement).toMatch(/^[\w.-]+==[\w.+-]+(?:\s*;.+)?$/)
+      expect(hashes.length).toBeGreaterThan(0)
+      for (const hash of hashes) expect(hash).toMatch(/^sha256:[a-f0-9]{64}$/)
+    }
+    if (file.endsWith('/mineru/requirements.txt')) {
+      expect(entries.some(entry => entry.startsWith('mineru==' + MINERU_RUNTIME_VERSION + ' '))).toBe(true)
+    }
+  })
+
   it('rejects extra decisions and alternate duplicate headings', () => {
     const valid = readFileSync('pnpm-workspace.yaml', 'utf8')
     expect(evaluateBuildPolicy(valid).ok).toBe(true)
@@ -41,6 +67,13 @@ cp "$DSH_HOME/package/"* "$root/"
     expect(spawnSync('tar', ['-czf', 'plugin.tgz', 'package'], { cwd: home }).status).toBe(0)
   })
   afterEach(() => rmSync(home, { recursive: true, force: true }))
+  it('prints the selected archive digest and warns when no trusted pin was supplied', () => {
+    const digest = createHash('sha256').update(readFileSync(join(home, 'plugin.tgz'))).digest('hex')
+    const result = install()
+    expect(result.status).toBe(0)
+    expect(result.stderr).toContain('KB_ARCHIVE_SHA256')
+    expect(result.stderr).toContain('Computed SHA-256: ' + digest)
+  })
   it('checks the reviewed archive digest before changing the profile', () => {
     const run = digest => spawnSync('sh', ['scripts/install-plugin.sh', 'web', join(home, 'plugin.tgz')], {
       env: { ...process.env, PATH: home + ':' + process.env.PATH, DSH_HOME: home, KB_ARCHIVE_SHA256: digest },

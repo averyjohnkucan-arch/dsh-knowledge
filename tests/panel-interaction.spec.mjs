@@ -592,8 +592,11 @@ describe('bound directory rescan (#84)', () => {
     })
     doc.querySelector('.kb-sidebar-action').click()
     await vi.waitFor(() => expect(doc.querySelector('.kb-card')).toBeTruthy())
-    expect(doc.querySelector('.kb-card .kb-iconbtn')).toBeNull()
-    doc.querySelector('.kb-card').click()
+    doc.querySelector('.kb-card .kb-iconbtn').click()
+    await vi.waitFor(() => expect(doc.querySelector('[data-kb-popup]')).toBeTruthy())
+    const menu = doc.querySelector('[data-kb-popup]')
+    expect(menu.textContent.trim()).toBe('openFolder')
+    menu.querySelector('button').click()
     await vi.waitFor(() => expect(doc.body.textContent).toContain('Manuals'))
     expect(doc.querySelector('[aria-label="selectAll"]')).toBeNull()
     expect(doc.body.textContent).not.toMatch(/newGroup|sourcePathEdit|directoryBind|bulkReindex/)
@@ -1001,9 +1004,42 @@ describe('bound directory rescan (#84)', () => {
     expect(listChunks.mock.calls.map(call => call.slice(2, 4))).toEqual([[0,'first'], [1,'first'], [0,'second'], [1,'second']])
   })
 
+  it('navigates revision-bound PDF images without embedding an original document', async () => {
+    const totals = { documentCount: 1, storedDocCount: 1, charCount: 48, tokenCount: 12, chunkCount: 1 }
+    const pdf = { id: 'example', title: 'Report', fileName: 'report.pdf', sourceType: 'file', baseId: 'b',
+      status: 'completed', createdAt: 1, updatedAt: 1, publication: 'first', ...totals }
+    Object.assign(page.window.panelApi, {
+      listDocuments: async () => [pdf], stats: async () => totals, getIndexingStatus: async () => [],
+      getDocument: async () => pdf, listChunks: async () => [],
+    })
+    page.window.Blob = Blob
+    page.window.fetch = vi.fn(async path => {
+      const url = new URL(path, 'https://example.org')
+      expect(url.pathname).toBe('/knowledge/documents/example/citation-view')
+      expect(url.searchParams.get('publication')).toBe('first')
+      return Response.json({ ok: true, value: {
+        page: Number(url.searchParams.get('page')), pageCount: 2, revision: 'verified',
+        publication: 'first', imageUrl: '/untrusted-response-url',
+      } })
+    })
+    doc.querySelector('.kb-card').click()
+    await vi.waitFor(() => expect(doc.querySelector('[aria-label="Report"]')).toBeTruthy())
+    doc.querySelector('[aria-label="Report"]').closest('.kb-row').click()
+    const check = index => vi.waitFor(() => expect(doc.querySelector('img[alt="Report"]')?.getAttribute('src'))
+      .toBe('/knowledge/documents/example/page-image?page=' + index + '&revision=verified'))
+    await check(0)
+    const next = () => Array.from(doc.querySelectorAll('button')).find(button => button.textContent === 'pdfNextPage')
+    next().click()
+    await check(1)
+    expect(next().disabled).toBe(true)
+    expect(doc.querySelector('iframe,embed,object')).toBeNull()
+    expect(doc.querySelector('a[download]').getAttribute('href')).toBe('/knowledge/documents/example/raw?publication=first')
+  })
+
   it.each([200, 401, 'application/pdf', 'application/octet-stream'])('handles oversized, expired or damaged original PDFs (%s)', async status => {
     const totals = { documentCount: 1, storedDocCount: 1, charCount: 48, tokenCount: 12, chunkCount: 1 }
     const pdf = { id: 'large', title: 'Manual', fileName: 'manual.pdf', sourceType: 'file', baseId: 'b',
+      fileSize: status === 200 ? 100 * 1024 * 1024 + 1 : 50,
       status: 'completed', createdAt: 1, updatedAt: 1, ...totals }
     Object.assign(page.window.panelApi, {
       listDocuments: async () => [pdf], stats: async () => totals, getIndexingStatus: async () => [],
@@ -1925,6 +1961,38 @@ describe('desktop knowledge panel (#83)', () => {
     submenu.dispatchEvent(new page.window.Event('scroll'))
     await new Promise(resolve => setTimeout(resolve, 10))
     expect(button('Team 29')).toBeTruthy()
+  })
+
+  it('wraps Tab within the top panel but yields to portaled menus and native dialogs', () => {
+    const tab = shiftKey => {
+      const event = new page.window.KeyboardEvent('keydown', { key: 'Tab', shiftKey, bubbles: true, cancelable: true })
+      doc.dispatchEvent(event)
+      return event.defaultPrevented
+    }
+    const panel = doc.querySelector('.kb-panel-in')
+    const outside = doc.createElement('button')
+    doc.body.append(outside)
+    outside.focus()
+    expect(tab(false)).toBe(true)
+    const first = doc.activeElement
+    expect(panel.contains(first)).toBe(true)
+    expect(tab(true)).toBe(true)
+    expect(doc.activeElement).not.toBe(first)
+    expect(tab(false)).toBe(true)
+    expect(doc.activeElement).toBe(first)
+    const menu = doc.createElement('div')
+    menu.setAttribute('role', 'menu')
+    menu.append(outside)
+    doc.body.append(menu)
+    outside.focus()
+    expect(tab(false)).toBe(false)
+    expect(doc.activeElement).toBe(outside)
+    menu.remove()
+    const dialog = doc.createElement('dialog')
+    doc.body.append(dialog)
+    const query = doc.querySelector.bind(doc)
+    const spy = vi.spyOn(doc, 'querySelector').mockImplementation(selector => selector === 'dialog:modal' ? dialog : query(selector))
+    try { expect(tab(true)).toBe(false) } finally { spy.mockRestore() }
   })
 
   it('yields Escape to IME composition and host dialogs, and ignores a held key', () => {

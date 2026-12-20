@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process'
-import { accessSync, constants } from 'node:fs'
+import { systemTool } from './system-tool.js'
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { join } from 'node:path'
 import { normalizeCitationGlyphs } from '../../shared/quantity-boundaries.mjs'
 import { parseOcrTsv, type OcrPage, type OcrWord } from './citation-ocr.js'
 import { nativeState } from './native-scope.js'
@@ -27,25 +27,8 @@ export function ocrMinFreeGpuMiB(): number {
   return Number.isSafeInteger(value) && value >= 0 ? value : ocrSettings().ocrMinFreeGpuMiB
 }
 
-function findExecutableOnPath(name: string): boolean {
-  const pathEnv = process.env.PATH ?? ''
-  if (!pathEnv) return false
-  const exts = process.platform === 'win32'
-    ? (process.env.PATHEXT ?? '.EXE;.CMD;.BAT').split(';').filter(Boolean)
-    : ['']
-  const mode = process.platform === 'win32' ? constants.F_OK : constants.X_OK
-  for (const dir of pathEnv.split(delimiter)) {
-    if (!dir) continue
-    for (const ext of exts) {
-      try {
-        accessSync(join(dir, name + ext), mode)
-        return true
-      } catch {
-        // continue searching PATH
-      }
-    }
-  }
-  return false
+function hasSystemTool(name: 'tesseract' | 'pdftoppm'): boolean {
+  try { systemTool(name); return true } catch { return false }
 }
 
 export interface CpuOcrAvailability {
@@ -54,10 +37,10 @@ export interface CpuOcrAvailability {
   tesseract: boolean
 }
 
-/** Check whether the external CPU OCR tools (`pdftoppm` and `tesseract`) are installed on PATH. */
+/** Check whether the external CPU OCR tools (`pdftoppm` and `tesseract`) are available. */
 export function probeCpuOcrTools(): CpuOcrAvailability {
-  const pdftoppm = findExecutableOnPath('pdftoppm')
-  const tesseract = findExecutableOnPath('tesseract')
+  const pdftoppm = hasSystemTool('pdftoppm')
+  const tesseract = hasSystemTool('tesseract')
   return { available: pdftoppm && tesseract, pdftoppm, tesseract }
 }
 
@@ -82,7 +65,7 @@ export interface CpuOcrOptions {
 // Await child exit even on abort/timeout so temp-dir cleanup and capacity slots
 // never race against a dying pdftoppm/tesseract process.
 function execChecked(
-  file: string,
+  file: 'tesseract' | 'pdftoppm',
   args: string[],
   options: { cwd: string; windowsHide: boolean; signal?: AbortSignal; timeout: number; maxBuffer: number; killSignal: NodeJS.Signals; env: NodeJS.ProcessEnv },
 ): Promise<void> {
@@ -90,7 +73,7 @@ function execChecked(
     options.signal?.throwIfAborted()
     let settled = false
     let pendingError: unknown
-    const child = execFile(file, args, options, error => {
+    const child = execFile(systemTool(file), args, options, error => {
       if (error && pendingError === undefined) pendingError = error
       if (child.exitCode !== null || child.signalCode !== null) finish()
     })
@@ -334,7 +317,7 @@ export async function cpuOcrPages(
   } catch (error) {
     signal?.throwIfAborted()
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      throw ocrError('ocr_unavailable', 'CPU OCR requires pdftoppm and tesseract on PATH')
+      throw ocrError('ocr_unavailable', 'CPU OCR requires pdftoppm and tesseract in system locations or configured absolute paths')
     }
     if ((error as NodeJS.ErrnoException).code === 'ocr_incomplete') throw error
     throw ocrError('ocr_failed', 'CPU OCR could not render or read the PDF. Check Poppler and the Tesseract language data.')

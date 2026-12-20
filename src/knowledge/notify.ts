@@ -26,12 +26,18 @@ export class WebhookNotificationSink implements NotificationSink {
   }
 
   async deliver(notification: NotificationPayload): Promise<void> {
+    // The configured URL may itself be a private operator endpoint, but a
+    // redirect must never carry the notification payload to another origin.
     const response = await fetch(this.url, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(notification),
+      redirect: 'error',
       signal: AbortSignal.timeout(this.timeoutMs),
     })
+    // Always release the body so the connection is not pinned by an unread
+    // response (success or error alike).
+    await response.body?.cancel().catch(() => undefined)
     if (!response.ok) throw new Error(`notification webhook returned ${response.status}`)
   }
 }

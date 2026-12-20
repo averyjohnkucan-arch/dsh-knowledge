@@ -108,10 +108,9 @@ export class AuthService {
     return this.ad?.identity !== undefined
   }
 
-  /** Resolve the deployment auth mode; the schema fills `none`, but tests
-   *  construct partial config literals. */
+  /** Keep partial programmatic configurations consistent with the schema. */
   mode(): AuthMode {
-    return this.deps.config().authMode ?? 'none'
+    return this.deps.config().authMode ?? 'local'
   }
 
   get backend(): AdBackend | undefined {

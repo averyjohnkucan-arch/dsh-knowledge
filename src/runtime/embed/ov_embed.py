@@ -69,7 +69,7 @@ class NeedsFullLength(Exception):
 
 
 core = ov.Core()
-tokenizer = AutoTokenizer.from_pretrained(MODEL_DIR, padding_side="right", local_files_only=True)
+tokenizer = AutoTokenizer.from_pretrained(MODEL_DIR, padding_side="right", local_files_only=True, trust_remote_code=False)
 
 
 def main_gpu_allowed() -> bool:

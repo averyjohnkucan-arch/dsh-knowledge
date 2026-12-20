@@ -114,9 +114,11 @@ async function createRunner(
   if (!forceDownload && !await hasOnnxArtifacts(join(cacheDir, modelId))) {
     throw new Error('Local model cache is incomplete. Download the model from settings.')
   }
-  const options = { dtype: 'q8', session_options: localSessionOptions(cpuThreads) }
+  // trust_remote_code stays explicit (not the library default) so a
+  // downloaded/configured model directory can never execute custom code.
+  const options = { dtype: 'q8', trust_remote_code: false, session_options: localSessionOptions(cpuThreads) }
   const tf = await loadTransformers()
-  applyModelHost(tf.env, hfEndpoint)
+  applyModelHost(tf.env, hfEndpoint, modelId)
   tf.env.cacheDir = cacheDir
 
   // Throttle progress messages: transformers.js can fire per-chunk callbacks
@@ -140,6 +142,10 @@ async function createRunner(
         }
       }
     }
+    // Built-in models download only from their pinned immutable revision; a
+    // moved branch or hostile mirror cannot substitute different weights.
+    // (Hash verification of the staged download happens in embed.ts before
+    // promotion — see verifyPinnedLocalModelFiles.)
     try {
       if (task === 'reranking') {
         // transformers.js < v4 has no `reranking` pipeline (3.7.0 throws

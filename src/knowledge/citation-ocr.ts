@@ -2,6 +2,7 @@ import { foldCitationWhitespace, joinCitationRows, normalizeCitationGlyphs, spli
 import { chooseOccurrence, inRegion, type CitationEvidence } from './citation-occurrence.js'
 import { Capacity, SharedResources } from './shared-work.js'
 import { execFile } from 'node:child_process'
+import { systemTool } from './system-tool.js'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -61,7 +62,7 @@ export class CitationOcrRuntime {
 
   async execute(args: string[], signal?: AbortSignal, recognition = false): Promise<string> {
     signal?.throwIfAborted()
-    const task = run('tesseract', args, {
+    const task = run(systemTool('tesseract'), args, {
       // Page concurrency is already bounded by the two recognition slots.
       // Extra OpenMP threads contend with embeddings and can stall a click.
       ...(recognition && !process.env.OMP_THREAD_LIMIT

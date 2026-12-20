@@ -53,6 +53,57 @@ async function storage(fixture = domainFixture()) {
 }
 
 describe('generation staging and atomic publication', () => {
+  it.each(['disk', 'memory'])('isolates retries from prior batches with the same revision on %s', async kind => {
+    const store = kind === 'disk' ? (await storage()).store : await openStore(undefined, { allowMemory: true })
+    if (kind === 'memory') {
+      stores.push(store)
+      await store.putBase(base)
+      await store.putDocument(document)
+    }
+    const doc = { ...nextDocument, chunkCount: 2 }
+    const tail = { ...newChunk, id: 'tail', index: 1 }
+    await store.stageDocumentGeneration(doc, [tail], 'first')
+    await store.stageDocumentGeneration(doc, [newChunk], 'first')
+    expect(store.getStagedDocumentGeneration(doc.id)?.chunks).toEqual([newChunk, tail])
+    const changed = { ...newChunk, id: 'changed', text: 'resegmented body', embeddingModel: 'other' }
+    await store.stageDocumentGeneration(doc, [changed], 'retry')
+    expect(store.getStagedDocumentGeneration(doc.id)?.chunks).toEqual([changed])
+    await expect(store.commitDocumentGeneration(doc, [changed])).rejects.toThrow(/count mismatch/)
+    await expect(store.commitDocumentGeneration(doc, [changed, tail])).rejects.toThrow(/encoder/)
+    await expect(store.commitDocumentGeneration(doc, [newChunk, { ...tail, index: 2 }])).rejects.toThrow(/invalid document generation/)
+    await store.stageDocumentGeneration(nextDocument, [newChunk])
+    expect(store.getStagedDocumentGeneration(doc.id)?.chunks).toEqual([newChunk])
+  })
+
+  it('limits post-delete reconciliation to the specified missing documents', async () => {
+    const { store } = await storage()
+    const db = chunkDbOf(store)
+    for (const id of ['gone', 'other']) db.putChunks([{ ...oldChunk, id, docId: id }])
+    const full = vi.spyOn(db, 'docIdsWithChunks')
+    expect(await store.reconcileOrphanChunks([])).toBe(0)
+    expect(await store.reconcileOrphanChunks(['gone', 'gone', document.id])).toBe(1)
+    expect(full).not.toHaveBeenCalled()
+    expect(db.hasChunks('gone')).toBe(false)
+    expect(db.hasChunks('other')).toBe(true)
+    expect(db.hasChunks(document.id)).toBe(true)
+    expect(await store.reconcileOrphanChunks()).toBe(1)
+  })
+
+  it.each(['base', 'document'])('keeps a new publication during a paged %s sweep', async scope => {
+    const { store } = await storage()
+    const db = chunkDbOf(store)
+    db.putChunks(Array.from({ length: 4100 }, (_, index) => ({ ...oldChunk, id: 'old-' + index, index })))
+    let clock = Date.now()
+    const time = vi.spyOn(Date, 'now').mockImplementation(() => clock += 100)
+    try {
+      const deleting = scope === 'base' ? db.deleteChunksByBase(base.id) : db.deleteChunks(document.id, base.id)
+      expect(db.listChunksByDoc(document.id)).toHaveLength(2100)
+      db.putChunks([{ ...oldChunk, id: 'survivor' }])
+      await deleting
+      expect(db.listChunksByDoc(document.id).map(row => row.id)).toEqual(['survivor'])
+    } finally { time.mockRestore() }
+  })
+
   it('reads recovery metadata and artifact pins without decoding staged vectors', async () => {
     const { store } = await storage()
     const next = { ...nextDocument, rawText: 'large candidate body', rawFilePath: 'pending.txt' }

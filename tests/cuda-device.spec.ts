@@ -1,5 +1,13 @@
 import { describe, expect, it, vi } from 'vitest'
 import { CudaDevice } from '../src/knowledge/cuda-device.js'
+import { systemTool } from '../src/knowledge/system-tool.js'
+import { realpathSync } from 'node:fs'
+
+it.each(['nvidia-smi', 'pdftoppm', 'tesseract'] as const)('resolves %s only from system locations or an explicit absolute path', name => {
+  const key = 'DSH_KNOWLEDGE_' + name.toUpperCase().replace('-', '_') + '_PATH'
+  expect(systemTool(name, { PATH: '', [key]: process.execPath })).toBe(realpathSync(process.execPath))
+  expect(() => systemTool(name, { PATH: process.env.PATH, [key]: './' + name })).toThrow(key)
+})
 
 const first = 'GPU-11111111-2222-3333-4444-555555555555'
 const other = 'GPU-66666666-7777-8888-9999-aaaaaaaaaaaa'

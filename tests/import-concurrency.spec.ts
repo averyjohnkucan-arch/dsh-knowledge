@@ -42,6 +42,7 @@ function vectorFor(text: string): number[] {
 }
 
 const TEST_CONFIG: Config = {
+  authMode: 'none',
   embeddingProvider: 'openai',
   embeddingBaseUrl: 'http://embed.invalid/v1',
   embeddingModel: 'test-embedding',

@@ -22,6 +22,7 @@ import { resolveFixtureHost } from './helpers/fixture-dns.js'
 import { buildAutoRetrieveMessage } from '../src/tool-knowledge/index.js'
 
 const DEFAULT_CONFIG: Config = {
+  authMode: 'none',
   embeddingProvider: 'none',
   embeddingBaseUrl: '',
   embeddingModel: '',

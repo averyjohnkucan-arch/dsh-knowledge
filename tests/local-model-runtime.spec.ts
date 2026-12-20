@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { getLocalEmbeddingReadiness, setLocalModelCacheDir } from '../src/knowledge/embed.js'
 import { registerCustomLocalReranker, resetRerankCacheStatus, assertLocalRerankerReady, selfTestLocalModel, downloadLocalModel, cancelLocalModelDownload, listLocalModels, hasActiveLocalRerankDownload } from '../src/knowledge/localModels.js'
 import { rerankArtifactKey } from '../src/knowledge/model-fingerprint.js'
-import { applyModelHost, LOCAL_MODEL_RUNTIME, onnxThreadOptions } from '../src/knowledge/local-model-runtime.js'
+import { applyModelHost, LOCAL_MODEL_PINS, localModelPin, LOCAL_MODEL_RUNTIME, onnxThreadOptions, validateHfEndpoint, verifyPinnedLocalModelFiles } from '../src/knowledge/local-model-runtime.js'
 import { withNativeOwner } from '../src/knowledge/native-scope.js'
 import { onnxPoolThreads, setOnnxCpuReserve } from '../src/knowledge/onnx-budget.js'
 
@@ -34,6 +34,27 @@ it('keeps ONNX defaults unless the operator sets a valid CPU thread limit', () =
   expect(onnxThreadOptions('2', 6)).toEqual({ session_options: { intraOpNumThreads: 2 } })
   expect(onnxThreadOptions('0', 6)).toEqual({})
   for (const value of ['1.5', '-1', '257', '2cores']) expect(() => onnxThreadOptions(value)).toThrow(/ONNX_THREADS/)
+})
+
+it('accepts HTTPS and explicit loopback mirrors and rejects ambiguous endpoints', () => {
+  expect(validateHfEndpoint(' https://mirror.example/models/ ')).toBe('https://mirror.example/models')
+  expect(validateHfEndpoint('http://[::1]:9080')).toBe('http://[::1]:9080')
+  for (const url of ['http://example.org', 'https://user@example.org', 'https://example.org?q=1', 'https://example.org#x', 'bad']) {
+    expect(() => validateHfEndpoint(url)).toThrow(/HTTPS/)
+  }
+})
+
+it('pins each built-in remote URL and resets the template for custom models', () => {
+  const env = { remotePathTemplate: '', remoteHost: 'https://example.org' }
+  for (const [name, pin] of Object.entries(LOCAL_MODEL_PINS)) {
+    expect(localModelPin(name.toLowerCase())).toEqual(pin)
+    expect(pin.revision).toMatch(/^[a-f0-9]{40}$/)
+    for (const hash of Object.values(pin.files)) expect(hash).toMatch(/^[a-f0-9]{64}$/)
+    applyModelHost(env, 'https://example.org', name)
+    expect(env.remotePathTemplate).toBe('{model}/resolve/' + pin.revision + '/')
+  }
+  applyModelHost(env, 'https://example.org', 'private/model')
+  expect(env.remotePathTemplate).toBe('{model}/resolve/{revision}/')
 })
 
 describe('local model runtime upgrade readiness', () => {
@@ -74,6 +95,14 @@ describe('local model runtime upgrade readiness', () => {
     }))
     return { modelId, weights: join(directory, 'onnx/model_quantized.onnx') }
   }
+
+  it('rejects a substituted or missing pinned artifact and leaves custom models alone', async () => {
+    const id = 'Xenova/gte-small'
+    await expect(verifyPinnedLocalModelFiles(root, id)).rejects.toThrow(/integrity/)
+    await writeFile(join(root, 'config.json'), 'substituted')
+    await expect(verifyPinnedLocalModelFiles(root, id)).rejects.toThrow(/integrity/)
+    await expect(verifyPinnedLocalModelFiles(root, 'private/model')).resolves.toBeUndefined()
+  })
 
   it('resets the model host after clearing a mirror', () => {
     const env = { remoteHost: 'https://original.invalid/' }

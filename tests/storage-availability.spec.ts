@@ -30,7 +30,7 @@ describe('missing storageDomain', () => {
     const ctx = new Context()
     ctx.provide('webServer', { register: () => () => {} })
     const fiber = await ctx.plugin(KnowledgeService, {
-      ...Config(), autoRetrieve, embeddingProvider: 'none', embeddingModel: '', chunkStorePath: join(dir, 'chunks.sqlite'),
+      ...Config(), authMode: 'none', autoRetrieve, embeddingProvider: 'none', embeddingModel: '', chunkStorePath: join(dir, 'chunks.sqlite'),
     })
     cleanups.push(() => fiber.dispose())
     const service = ctx.get('knowledge') as KnowledgeService

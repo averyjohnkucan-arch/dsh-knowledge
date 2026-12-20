@@ -6,8 +6,8 @@ from the browser.
 
 | `authMode` | Sign-in | Permissions |
 | --- | --- | --- |
-| `none` (default) | none — trusted local user | everything |
-| `local` | local admin password (scrypt) | everything for the admin |
+| `none` (explicit opt-in) | direct loopback only | full administration |
+| `local` (default) | local admin password (scrypt) | everything for the admin |
 | `ad` | Kerberos `kinit` + Samba LDAP groups | from the group policy file |
 
 ## Configuration keys
@@ -16,12 +16,34 @@ from the browser.
 - id: knowledge
   name: dsh-knowledge/knowledge
   config:
-    authMode: none            # none | local | ad
+    authMode: local           # local | ad | none
     adConfigPath: ''          # JSON: realm/DC/policy/session settings
     adBackend: samba          # samba | mock (development/tests)
     adMockFile: ''            # JSON principal map when adBackend: mock
     adGroupPolicyFile: ''     # optional override of the AD file's policy path
 ```
+
+### Upgrades and reverse proxies
+
+The combined plugin and standalone indexer both default to `local`. Check the
+effective profile when upgrading. An explicit `authMode: none` remains in force
+until you edit it. On a shared machine or behind **any** reverse proxy, set
+`local` or `ad`, restart, and finish local setup directly on the host before
+enabling external traffic.
+
+Use `none` only on an isolated single-user loopback listener. It rejects
+`Forwarded`, `X-Forwarded-*` and `X-Real-IP`, even for a name listed in
+`DSH_KNOWLEDGE_TRUSTED_HOSTS`. That comma-separated list accepts extra direct
+`host[:port]` aliases only. A proxy on the same machine can strip these
+headers and replace the Host with a loopback name. Its requests can then
+look identical to a direct local administrator's requests.
+
+For HTTPS termination, set `DSH_KNOWLEDGE_PUBLIC_ORIGIN` to the external
+HTTPS origin. It marks both session and reader cookies Secure. Configure
+`DSH_KNOWLEDGE_TRUSTED_PROXIES` with the gateway peer IPs to accept the
+gateway's client address for login limits. The standalone service reads these
+from `publicOrigin` and `trustedProxies` in its own config. Keep the indexer
+accessible only from the gateway and administration network.
 
 ### Local admin password
 

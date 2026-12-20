@@ -12,7 +12,7 @@ import type { BaseSummary, KnowledgeApi, KnowledgeConfig, SearchMode } from './a
 import { C, style } from './theme.js'
 import { IconCheck, IconX } from './icons.js'
 import type { Translate } from './locales.js'
-import { listenForEscape } from './panel-escape.js'
+import { listenForEscape, listenForFocusTrap } from './panel-escape.js'
 
 // ── toasts ───────────────────────────────────────────────────────────────────
 
@@ -55,6 +55,7 @@ export function Modal(props: {
 }): JSX.Element {
   const ref = useRef<HTMLDivElement>(null)
   useEffect(() => listenForEscape(ref.current, props.onClose), [props.onClose])
+  useEffect(() => listenForFocusTrap(ref.current), [])
   return (
     <div style={style.modalBackdrop} onClick={props.onClose}>
       <div

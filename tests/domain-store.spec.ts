@@ -21,6 +21,7 @@ import type { Config } from '../src/knowledge/config.js'
 import type { KnowledgeChunk, KnowledgeDocument, SearchResult } from '../src/knowledge/types.js'
 
 const TEST_CONFIG: Config = {
+  authMode: 'none',
   embeddingProvider: 'none',
   embeddingBaseUrl: '',
   embeddingModel: '',

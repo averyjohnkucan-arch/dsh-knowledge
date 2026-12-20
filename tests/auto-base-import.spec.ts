@@ -58,6 +58,7 @@ const embedTextsMock = vi.mocked(embedTexts)
 const normalEmbedding = embedTextsMock.getMockImplementation()!
 
 const DEFAULT_CONFIG: Config = {
+  authMode: 'none',
   embeddingProvider: 'none',
   embeddingBaseUrl: '',
   embeddingModel: '',

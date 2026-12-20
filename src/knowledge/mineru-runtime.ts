@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { access, mkdir, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { checkDeploymentPath, DeploymentError } from './mineru-deployment-plan.js'
 import { MINERU_RUNTIME_VERSION } from './mineru-manifest.js'
@@ -90,7 +91,13 @@ export async function prepareRuntime(root: string, environmentId: string, signal
   await writeFile(await checkDeploymentPath(join(envRoot, 'config.yaml')), JSON.stringify({ model: { source: 'local', base_dir: join(root, 'models'), small_backend: 'onnx', vlm: { server_url: '' } }, llm_aided: { api_key: '' } }), { mode: 0o600 })
   await runManagedCommand(python, ['-I', '-c', 'import sys; assert sys.prefix != sys.base_prefix'], root, signal, 15_000)
   onValidated?.('environment')
-  await runManagedCommand(python, ['-I', '-m', 'pip', '--isolated', 'install', '--disable-pip-version-check', '--no-input', '--index-url', pythonIndexUrl, `mineru==${MINERU_RUNTIME_VERSION}`], root, signal, 30 * 60_000)
+  const locks = fileURLToPath(new URL('../runtime/mineru/', import.meta.url))
+  const install = ['-I', '-m', 'pip', '--isolated', 'install', '--disable-pip-version-check', '--no-input',
+    '--index-url', pythonIndexUrl, '--require-hashes']
+  // jieba ships as source. Install its locked build tools into this fresh
+  // venv first so pip cannot fetch unpinned dependencies in a build venv.
+  await runManagedCommand(python, [...install, '--only-binary=:all:', '-r', join(locks, 'bootstrap.txt')], root, signal, 120_000)
+  await runManagedCommand(python, [...install, '--no-build-isolation', '-r', join(locks, 'requirements.txt')], root, signal, 30 * 60_000)
   await runManagedCommand(python, ['-I', '-m', 'pip', '--isolated', 'check'], root, signal, 60_000)
   await runManagedCommand(python, ['-I', '-c', `import importlib.metadata as m; assert m.version('mineru') == '${MINERU_RUNTIME_VERSION}'`], root, signal, 30_000)
   onValidated?.('dependencies')

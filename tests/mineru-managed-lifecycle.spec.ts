@@ -4,7 +4,8 @@ import { mkdtemp, mkdir, readFile, writeFile, rm, stat, rename, realpath } from 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { setAddressResolver } from '../src/knowledge/net.js'
 import { createDeploymentPlan, DeploymentError } from '../src/knowledge/mineru-deployment-plan.js'
 import { MineruDeployment } from '../src/knowledge/mineru-deployment.js'
 import { downloadMineruModels } from '../src/knowledge/mineru-download.js'
@@ -35,6 +36,36 @@ const modelPath = (plan: MineruDeploymentPlan) => join(plan.root, 'models', MINE
 const partialPath = (plan: MineruDeploymentPlan) => join(plan.root, 'staging', plan.modelRevision, `${file.path}.part`)
 
 describe('pinned resumable model downloads', () => {
+  beforeEach(() => {
+    setAddressResolver(async () => [{ address: '93.184.216.34', family: 4 }])
+    return () => setAddressResolver(undefined)
+  })
+
+  it('refuses mixed public and private DNS answers before starting a transfer', async () => {
+    const plan = await fixture()
+    setAddressResolver(async () => [{ address: '93.184.216.34', family: 4 }, { address: '127.0.0.1', family: 4 }])
+    const fetcher = vi.fn()
+    await expect(downloadMineruModels(plan, new AbortController().signal, () => {}, fetcher)).rejects.toThrow(/private address/)
+    expect(fetcher).not.toHaveBeenCalled()
+  })
+
+  it('requires a mirror to serve the model without any redirects', async () => {
+    const plan = { ...await fixture(), modelEndpoint: 'https://mirror.example' }
+    const fetcher = vi.fn(async () => Response.redirect('https://other.example/file'))
+    await expect(downloadMineruModels(plan, new AbortController().signal, () => {}, fetcher))
+      .rejects.toMatchObject({ code: 'invalid_download' })
+    expect(fetcher).toHaveBeenCalledOnce()
+    expect(fetcher).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ redirect: 'manual' }))
+  })
+
+  it('validates the official CDN hop before saving the verified artifact', async () => {
+    const plan = { ...await fixture(), modelEndpoint: 'https://huggingface.co' }
+    const fetcher = vi.fn().mockResolvedValueOnce(Response.redirect('https://cas-bridge.xethub.hf.co/file'))
+      .mockResolvedValueOnce(new Response(bytes))
+    await downloadMineruModels(plan, new AbortController().signal, () => {}, fetcher)
+    expect(fetcher).toHaveBeenCalledTimes(2)
+    expect(await readFile(modelPath(plan))).toEqual(bytes)
+  })
   it('downloads and verifies, then reuses without network access', async () => {
     const plan = await fixture()
     const fetcher = vi.fn(async (_url: string | URL | Request) => new Response(bytes))

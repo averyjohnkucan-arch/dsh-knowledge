@@ -23,6 +23,7 @@ const fixture = vi.hoisted(() => ({
   calls: [] as string[], closed: [] as string[], delay: '', missing: false,
   threads: [] as (string | undefined)[],
 }))
+vi.mock('../src/knowledge/system-tool.js', () => ({ systemTool: () => process.execPath }))
 vi.mock('node:child_process', async importOriginal => {
   const actual = await importOriginal<typeof import('node:child_process')>()
   const { promisify } = await import('node:util')
@@ -36,7 +37,7 @@ vi.mock('node:child_process', async importOriginal => {
   ].join('\n')
   return { ...actual, execFile: Object.assign(vi.fn(), {
     [promisify.custom]: (file: string, args: string[], options: import('node:child_process').ExecFileOptions) => {
-      if (file !== 'tesseract') throw new Error('Unexpected test program')
+      if (file !== process.execPath) throw new Error('Unexpected test program')
       fixture.calls.push(args.join(' '))
       fixture.threads.push((options.env ?? process.env).OMP_THREAD_LIMIT)
       const delay = fixture.delay && args.includes(fixture.delay) ? 'setTimeout(() => {}, 5000)\n' : ''

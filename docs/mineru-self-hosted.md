@@ -27,8 +27,10 @@ Standard/Advanced 继续通过已有外部服务使用，本入口不宣称已�
 - Model metadata: `opendatalab/MinerU-4_models_onnx`, revision
   `358310b4f64b95f9fefc372ad899356e4111f376`, required files pinned with hashes.
 - Runtime: `mineru==4.0.6` from the configured Python package index (official
-  PyPI by default). Transitive Python dependencies are resolved at installation
-  time, not a fully locked reproducible environment. Runtime
+  PyPI by default). The bundled bootstrap and dependency lists pin versions
+  and SHA-256 digests. Mirrors must serve the exact approved distributions.
+  A custom model mirror must serve files directly. The official Hub can use
+  approved HTTPS CDN hosts, with each connection validated separately. Runtime
   download/installed sizes remain unknown, separately from exact model bytes.
 - Existing external model files are verified and copied; their source directory
   stays read-only. Copies require additional space even when network transfer is zero.

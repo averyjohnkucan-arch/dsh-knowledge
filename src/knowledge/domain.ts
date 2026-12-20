@@ -7,6 +7,7 @@
  */
 
 import { z } from 'zod'
+import { validateHfEndpoint } from './local-model-runtime.js'
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import type { MineruTier } from './processing-types.js'
 import type {
@@ -245,7 +246,12 @@ const documentSchema = z.object({
  *  Like {@link baseConfigSchema}, unknown keys are stripped on read. */
 export const configOverridesSchema = z.object({
   ...sharedSettings,
-  hfEndpoint: z.string().optional(),
+  // Empty clears the override; a non-empty mirror must pass the same
+  // HTTPS/no-credentials policy applied when model downloads run.
+  hfEndpoint: z.string().refine(value => {
+    if (value.trim() === '') return true
+    try { validateHfEndpoint(value); return true } catch { return false }
+  }, 'hfEndpoint must use HTTPS (or loopback HTTP) without credentials, query or fragment').optional(),
   mineruPythonIndexUrl: z.string().optional(),
   autoRetrieveCitation: z.boolean().optional(),
   researchPlacement: z.enum(['indexer', 'harness']).optional(),

@@ -49,6 +49,23 @@ Use a private virtual bridge and stable private DNS for the service network. Onl
 
 Use `node deploy/infrastructure.mjs probe /path/to/infrastructure.json office` on the operator host to check TLS, KB service version and worker availability. `select FILE PROFILE` validates and writes the selection. `rollback FILE` revalidates the previous target. Distribute the same approved version to the service hosts, restart them together and recheck the original employee URL. The active settings take effect at startup. The fallback policy for actual chat choices is supplied in the foreground adapter and router allowlists. Keep both consistent with the selected profile. Research stays pinned. Do not remove a stale selection lock until no operator is changing the file.
 
+### Login limits behind a proxy
+
+With an empty `trustedProxies` list in `web.example.json`, the gateway
+uses the TCP peer for its limit of 30 login attempts per minute. For an
+HTTP load balancer, list each trusted proxy's exact IP in the **web**
+configuration. Require every listed proxy to append its observed client
+address or replace incoming `X-Forwarded-For` with that address. The
+gateway walks the [forwarded chain](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/X-Forwarded-For)
+from the right and forwards a single client address. A missing or malformed
+chain falls back to the peer.
+
+Set `trustedProxies` in the **indexer** configuration to its immediate
+gateway IPs and `publicOrigin` to the external HTTPS origin. These lists
+describe different network hops. A NAT or layer-4 proxy that supplies no
+client address still shares a single bucket. Use source IP preservation
+or a trusted HTTP proxy to separate those clients.
+
 ## Chat and source viewer contract
 
 Set `DSH_KNOWLEDGE_PUBLIC_ORIGIN` to the same origin on the indexer and bridge, including the port when it is nonstandard. Use an HTTPS origin or `http://127.0.0.1:PORT` for local testing. Omit the trailing slash. Keep the plugin and bridge on matching releases. The browser reads `GET /api/knowledge/research-mode` before mounting role-specific controls. Only a separate bridge returns a `bridge` object with `publicOrigin` and `chatReaders`.

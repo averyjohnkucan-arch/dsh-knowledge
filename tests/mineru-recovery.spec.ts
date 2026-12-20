@@ -19,8 +19,28 @@ import { join } from 'node:path'
 import JSZip from 'jszip'
 import { knowledgeDomainSpec } from '../src/knowledge/domain.js'
 import { KnowledgeService } from '../src/knowledge/index.js'
+import { extractPdfWithMineru } from '../src/knowledge/mineru.js'
+import { setAddressResolver } from '../src/knowledge/net.js'
 import type { Config } from '../src/knowledge/config.js'
 import type { Store } from '../src/knowledge/store.js'
+
+it('only allows private signed upload addresses on the configured MinerU host', async () => {
+  setAddressResolver(async () => [{ address: '127.0.0.1', family: 4 }])
+  const request = vi.spyOn(globalThis, 'fetch')
+  try {
+    for (const host of ['other.example', 'mineru.example']) {
+      request.mockClear()
+      request.mockResolvedValueOnce(Response.json({ code: 0, data: {
+        batch_id: 'test', file_urls: ['https://' + host + ':8443/upload'],
+      } })).mockResolvedValue(new Response(null, { status: 400 }))
+      await expect(extractPdfWithMineru(new Uint8Array([1]), 'test.pdf', {
+        apiHost: 'https://mineru.example', apiKey: 'fixture',
+      })).rejects.toThrow()
+      const puts = request.mock.calls.filter(([, init]) => init?.method === 'PUT')
+      expect(puts.length).toBe(host === 'mineru.example' ? 1 : 0)
+    }
+  } finally { request.mockRestore(); setAddressResolver(undefined) }
+})
 
 function fakeDomain(): Domain<typeof knowledgeDomainSpec> {
   const tables = { bases: new FakeTable<string, unknown>(), documents: new FakeTable<string, unknown>() }

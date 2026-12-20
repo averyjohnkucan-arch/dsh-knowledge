@@ -20,10 +20,10 @@ torch.set_num_threads(1)
 if not torch.cuda.is_available():
     raise SystemExit("CUDA is unavailable")
 directory = sys.argv[1]
-tokenizer = AutoTokenizer.from_pretrained(directory, local_files_only=True, padding_side="right")
+tokenizer = AutoTokenizer.from_pretrained(directory, local_files_only=True, padding_side="right", trust_remote_code=False)
 # Load only local, non-executable weights. Never use the text generation head.
 model = AutoModel.from_pretrained(
-    directory, local_files_only=True, use_safetensors=True, dtype=torch.float16,
+    directory, local_files_only=True, trust_remote_code=False, use_safetensors=True, dtype=torch.float16,
     attn_implementation="sdpa",
 ).eval().to("cuda:0")
 if model.config.model_type != "qwen3" or model.config.hidden_size != 1024:

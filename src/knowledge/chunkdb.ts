@@ -119,15 +119,22 @@ export function validateRebuildTarget(marker: KnowledgeDocument, candidate: Know
   }
 }
 
-export function validateDocumentGeneration(doc: KnowledgeDocument, chunks: readonly KnowledgeChunk[]): void {
+export function validateDocumentGeneration(doc: KnowledgeDocument, chunks: readonly KnowledgeChunk[], complete = false): void {
+  if (complete && doc.chunkCount !== chunks.length) throw new Error('document generation chunk count mismatch')
+  let encoder: string | undefined
   const ids = new Set<string>()
   const indices = new Set<number>()
   for (const chunk of chunks) {
     if (chunk.docId !== doc.id || chunk.baseId !== doc.baseId || ids.has(chunk.id) || indices.has(chunk.index)
-      || !Number.isSafeInteger(chunk.index) || chunk.index < 0
+      || !Number.isSafeInteger(chunk.index) || chunk.index < 0 || (complete && chunk.index >= chunks.length)
       || chunk.processingRevision !== doc.processing?.revision
       || !(chunk.sourceSpans ?? []).every(span => validSourceSpan(span) && span.chunkEnd <= chunk.text.length
         && span.revision === chunk.processingRevision)) throw new Error('invalid document generation')
+    if (complete && chunk.embedding?.length) {
+      const key = JSON.stringify([chunk.embeddingModel, chunk.embedding.length])
+      if (encoder !== undefined && encoder !== key) throw new Error('inconsistent document generation encoder')
+      encoder = key
+    }
     ids.add(chunk.id)
     indices.add(chunk.index)
   }
@@ -286,6 +293,7 @@ export class ChunkDatabase implements RetrievalLane {
     this.db.exec('CREATE TABLE IF NOT EXISTS chunk_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
     this.db.exec('CREATE TABLE IF NOT EXISTS usage_event (user_id TEXT NOT NULL, kind TEXT NOT NULL, at INTEGER NOT NULL, tokens INTEGER NOT NULL DEFAULT 0, ms INTEGER NOT NULL DEFAULT 0)')
     this.db.exec('CREATE INDEX IF NOT EXISTS usage_event_user ON usage_event(user_id, at)')
+    this.db.exec('CREATE INDEX IF NOT EXISTS usage_event_kind_at ON usage_event(kind, at)')
     this.db.exec('CREATE TABLE IF NOT EXISTS notification (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, at INTEGER NOT NULL, read INTEGER NOT NULL DEFAULT 0)')
     this.db.exec('CREATE TABLE IF NOT EXISTS managed_user (user_id TEXT PRIMARY KEY, disabled INTEGER NOT NULL DEFAULT 0, storage_limit_bytes INTEGER, updated_at INTEGER NOT NULL)')
     this.db.exec('CREATE TABLE IF NOT EXISTS auth_event (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL, kind TEXT NOT NULL, ok INTEGER NOT NULL, detail TEXT NOT NULL, at INTEGER NOT NULL)')
@@ -1156,20 +1164,20 @@ export class ChunkDatabase implements RetrievalLane {
   }
 
   /** Durable candidate batches remain invisible to both retrieval lanes. */
-  stageDocumentGeneration(doc: KnowledgeDocument, chunks: KnowledgeChunk[]): void {
-    const [error] = this.stageDocumentGenerations([{ doc, chunks }])
+  stageDocumentGeneration(doc: KnowledgeDocument, chunks: KnowledgeChunk[], attempt?: string): void {
+    const [error] = this.stageDocumentGenerations([{ doc, chunks, attempt }])
     if (error) throw error
   }
 
-  stageDocumentGenerations(entries: readonly { doc: KnowledgeDocument; chunks: KnowledgeChunk[] }[]): Array<Error | undefined> {
+  stageDocumentGenerations(entries: readonly { doc: KnowledgeDocument; chunks: KnowledgeChunk[]; attempt?: string }[]): Array<Error | undefined> {
     if (!entries.length) return []
     const errors: Array<Error | undefined> = []
     this.db.exec('BEGIN IMMEDIATE')
     try {
-      for (const { doc, chunks } of entries) {
+      for (const { doc, chunks, attempt } of entries) {
         this.db.exec('SAVEPOINT checkpoint_item')
         try {
-          this.stageDocumentGenerationRows(doc, chunks)
+          this.stageDocumentGenerationRows(doc, chunks, attempt)
           this.db.exec('RELEASE checkpoint_item'); errors.push(undefined)
         } catch (error) {
           this.db.exec('ROLLBACK TO checkpoint_item'); this.db.exec('RELEASE checkpoint_item')
@@ -1181,11 +1189,14 @@ export class ChunkDatabase implements RetrievalLane {
     return errors
   }
 
-  private stageDocumentGenerationRows(doc: KnowledgeDocument, chunks: KnowledgeChunk[]): void {
+  private stageDocumentGenerationRows(doc: KnowledgeDocument, chunks: KnowledgeChunk[], attempt?: string): void {
     validateDocumentGeneration(doc, chunks)
-    const revision = doc.processing?.revision ?? `legacy:${doc.updatedAt}`
+    // The checkpoint key is internal. The original processing revision stays
+    // in next_document and on each chunk. A retry can use the same document
+    // revision with different boundaries or a different encoder.
+    const revision = JSON.stringify([doc.baseId, doc.createdAt, doc.processing?.revision ?? doc.updatedAt, attempt])
     const previous = this.db.prepare('SELECT revision FROM document_generation_stage WHERE doc_id = ?').get(doc.id) as { revision: string } | undefined
-    if (previous !== undefined && previous.revision !== revision) {
+    if (attempt === undefined || previous?.revision !== revision) {
       this.db.prepare('DELETE FROM document_generation_chunk WHERE doc_id = ?').run(doc.id)
     }
     this.db.prepare(`INSERT INTO document_generation_stage(doc_id, base_id, revision, next_document) VALUES (?, ?, ?, ?)
@@ -1217,13 +1228,14 @@ export class ChunkDatabase implements RetrievalLane {
     const document = this.stagedDocument(docId)
     if (!document) return undefined
     const rows = this.db.prepare('SELECT chunk_json, embedding FROM document_generation_chunk WHERE doc_id = ?').all(docId) as Array<{ chunk_json: string; embedding: Buffer | null }>
-    return { document, chunks: rows.map(row => {
-        const chunk = JSON.parse(row.chunk_json) as KnowledgeChunk
-        // Old checkpoints retain their original JSON vector; new ones use the
-        // same float32 representation as the published retrieval store.
-        const embedding = chunk.embedding ?? decodeEmbedding(row.embedding)
-        return embedding === undefined ? chunk : { ...chunk, embedding }
-      }).sort((a, b) => a.index - b.index) }
+    const chunks = rows.map(row => {
+      const chunk = JSON.parse(row.chunk_json) as KnowledgeChunk
+      const embedding = chunk.embedding ?? decodeEmbedding(row.embedding)
+      return embedding === undefined ? chunk : { ...chunk, embedding }
+    }).sort((a, b) => a.index - b.index)
+    // Reject ambiguous old checkpoints instead of guessing which row is current.
+    validateDocumentGeneration(document, chunks)
+    return { document, chunks }
   }
 
   /** Replace the live generation and its recovery record in ONE transaction. */
@@ -1234,8 +1246,7 @@ export class ChunkDatabase implements RetrievalLane {
     document?: KnowledgeDocument,
     replaceId?: string,
   ): void {
-    validateDocumentGeneration(doc, chunks)
-    if (doc.chunkCount !== chunks.length) throw new Error('document generation chunk count mismatch')
+    validateDocumentGeneration(doc, chunks, true)
     if (document !== undefined) this.syncDocumentCache()
     this.db.exec('BEGIN IMMEDIATE')
     try {
@@ -1293,6 +1304,16 @@ export class ChunkDatabase implements RetrievalLane {
       this.db.prepare('DELETE FROM chunk INDEXED BY chunk_doc_scope_idx WHERE doc_id = ? AND base_id = ? AND processing_revision = ?')
         .run(doc.id, doc.baseId, doc.processing.revision)
       this.forgetVectors(doc.baseId)
+    } else {
+      // Legacy (revisionless) generations: their chunks carry no
+      // processing_revision. Discarding the journal without them strands
+      // searchable chunks under a newer incarnation of the same id, so sweep
+      // the revisionless rows for this doc/base too. (An ambiguous
+      // revisionless in-flight generation for the same doc is recoverable:
+      // its publish re-inserts and the count reconciliation marks gaps.)
+      this.db.prepare('DELETE FROM chunk INDEXED BY chunk_doc_scope_idx WHERE doc_id = ? AND base_id = ? AND processing_revision IS NULL')
+        .run(doc.id, doc.baseId)
+      this.forgetVectors(doc.baseId)
     }
     this.discardDocumentGenerations(doc.id)
   }
@@ -1344,45 +1365,66 @@ export class ChunkDatabase implements RetrievalLane {
     } catch (error) { if (this.db.isTransaction) this.db.exec('ROLLBACK'); throw error }
   }
 
-  async deleteChunks(docId: string, baseId?: string): Promise<void> {
-    const where = baseId !== undefined ? 'doc_id = ? AND base_id = ?' : 'doc_id = ?'
-    const keyParams: Array<string> = baseId !== undefined ? [docId, baseId] : [docId]
-    // Batch the deletes so a huge document never blocks the host event loop in
-    // one statement (every row fires the FTS tombstone trigger); yield to the
-    // message pump after ~50ms of cumulative work (Cherry's
-    // DELETE_YIELD_BUDGET_MS in deleteMaterials). `ORDER BY rowid` keeps each
-    // batch deterministically anchored so the loop always makes progress.
-    const stmt = this.db.prepare(
-      `DELETE FROM chunk WHERE rowid IN (SELECT rowid FROM chunk INDEXED BY chunk_doc_scope_idx WHERE ${where} ORDER BY rowid LIMIT ?)`,
-    )
+  /**
+   * Keep the snapshot in SQLite. A live MAX(rowid) bound alone is unsafe:
+   * a replacement can reuse the highest rowids while this sweep yields.
+   * Open a WAL reader only when we need to yield, and match both rowid and
+   * chunk identity on the writer. Memory databases have no second connection.
+   */
+  private async sweepChunks(where: string, keys: string[], invalidate: () => void): Promise<void> {
+    // Until the first yield no other publication can interleave on the writer.
+    const initial = this.db.prepare(`DELETE FROM chunk WHERE rowid IN
+      (SELECT rowid FROM chunk WHERE ${where} LIMIT ?)`)
     let started = Date.now()
     for (;;) {
-      const changed = stmt.run(...keyParams, DELETE_BATCH_SIZE).changes
-      if (changed === 0) break
-      if (baseId !== undefined) this.replaceCachedVectors(baseId, docId, [])
-      else { this.changedVectors(); for (const cachedId of this.vectorCache.keys()) this.replaceCachedVectors(cachedId, docId, []) }
-      if (Date.now() - started >= DELETE_YIELD_BUDGET_MS) {
-        await new Promise<void>(resolve => setImmediate(resolve))
-        started = Date.now()
+      const { changes } = initial.run(...keys, DELETE_BATCH_SIZE)
+      if (changes) invalidate()
+      if (changes < DELETE_BATCH_SIZE) return
+      if (this.path && this.path !== ':memory:' && Date.now() - started >= DELETE_YIELD_BUDGET_MS) break
+    }
+
+    const snapshot = new DatabaseSync(this.path, { readOnly: true })
+    try {
+      // The cursor steps through the scope index in (base_id, rowid) order.
+      // NOT INDEXED makes SQLite probe the writer by rowid even for a doc
+      // spanning multiple bases, without re-scanning the scope for each page.
+      const cursor = snapshot.prepare(`SELECT rowid AS position, chunk_id AS id FROM chunk
+        WHERE ${where} ORDER BY base_id, rowid`).iterate(...keys)
+      const remove = this.db.prepare(`DELETE FROM chunk NOT INDEXED WHERE ${where} AND (rowid, chunk_id) IN
+        (SELECT json_extract(value, '$.position'), json_extract(value, '$.id') FROM json_each(?))`)
+      const batch: unknown[] = []
+      for (const row of cursor) {
+        // The first step opens the snapshot before other work can run.
+        if (!batch.length && Date.now() - started >= DELETE_YIELD_BUDGET_MS) {
+          await new Promise<void>(resolve => setImmediate(resolve))
+          started = Date.now()
+        }
+        batch.push(row)
+        if (batch.length === DELETE_BATCH_SIZE) {
+          if (remove.run(...keys, JSON.stringify(batch)).changes) invalidate()
+          batch.length = 0
+        }
       }
+      if (batch.length && remove.run(...keys, JSON.stringify(batch)).changes) invalidate()
+    } finally {
+      snapshot.close()
     }
   }
 
-  async deleteChunksByBase(baseId: string): Promise<void> {
-    const stmt = this.db.prepare(
-      'DELETE FROM chunk WHERE rowid IN (SELECT rowid FROM chunk WHERE base_id = ? ORDER BY rowid LIMIT ?)',
-    )
-    let started = Date.now()
-    for (;;) {
-      const changed = stmt.run(baseId, DELETE_BATCH_SIZE).changes
-      if (changed === 0) break
-      this.forgetVectors(baseId)
-      if (Date.now() - started >= DELETE_YIELD_BUDGET_MS) {
-        await new Promise<void>(resolve => setImmediate(resolve))
-        started = Date.now()
+  async deleteChunks(docId: string, baseId?: string): Promise<void> {
+    const where = baseId !== undefined ? 'doc_id = ? AND base_id = ?' : 'doc_id = ?'
+    const keys = baseId !== undefined ? [docId, baseId] : [docId]
+    await this.sweepChunks(where, keys, () => {
+      if (baseId !== undefined) this.replaceCachedVectors(baseId, docId, [])
+      else {
+        this.changedVectors()
+        for (const cachedId of this.vectorCache.keys()) this.replaceCachedVectors(cachedId, docId, [])
       }
-    }
-    this.forgetVectors(baseId)
+    })
+  }
+
+  async deleteChunksByBase(baseId: string): Promise<void> {
+    await this.sweepChunks('base_id = ?', [baseId], () => this.forgetVectors(baseId))
   }
 
   /**
@@ -1521,6 +1563,12 @@ export class ChunkDatabase implements RetrievalLane {
   docIdsWithChunks(): Set<string> {
     const rows = this.db.prepare('SELECT DISTINCT doc_id FROM chunk').all() as Array<{ doc_id: string }>
     return new Set(rows.map(row => row.doc_id))
+  }
+
+  /** Scoped existence probe for targeted orphan reconciliation (indexed by
+   *  chunk_doc_scope_idx) — avoids the full-corpus docIdsWithChunks scan. */
+  hasChunks(docId: string): boolean {
+    return this.db.prepare('SELECT 1 FROM chunk INDEXED BY chunk_doc_scope_idx WHERE doc_id = ? LIMIT 1').get(docId) !== undefined
   }
 
   /** A pipeline poll needs just one width. SQLite can read a BLOB length

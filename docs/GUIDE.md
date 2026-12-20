@@ -472,7 +472,7 @@ Use a disposable profile and a small, non-sensitive corpus.
 - Open **Knowledge** at the bottom of the DSH sidebar. The panel is a full-screen
   dialog; `Esc` closes it (or the foreground popup/dialog first).
 - `authMode: none`: no sign-in; the local admin identity is used.
-- `authMode: local`: first run shows "Set admin password" (minimum 10
+- `authMode: local` (default) prompts for the setup token from the log and an admin password (minimum 10
   characters). Later runs show the password form. There is no password-change
   form in the panel; an administrator can call `POST /knowledge/auth/password`
   while signed in.
@@ -1148,7 +1148,7 @@ the panel.
 
 | Key | Default | Notes |
 |---|---|---|
-| `authMode` | `none` | Deployment; `none`/`local`/`ad`. |
+| `authMode` | `local` | Deployment; `none`/`local`/`ad`. |
 | `adConfigPath` | `''` | Deployment; JSON path. |
 | `adBackend` | `samba` | `samba`/`mock`. |
 | `adMockFile` | `''` | Mock principal map. |
@@ -1387,7 +1387,7 @@ absolute paths and access to the intended sources.
 
 - Do not expose `authMode: none` to a network. It gives every caller the local
   admin identity, including provider keys and destructive APIs. Bind to
-  loopback or use `local`/`ad`. As defense in depth, every request in this mode
+  loopback. Proxies always require `local` or `ad`. As defense in depth, every request in this mode
   must come from a loopback peer with a loopback `Host` (`localhost`,
   `127.0.0.1`, or `::1`, optional port), which stops a DNS-rebinding page whose
   attacker hostname resolves to 127.0.0.1. In every mode, mutations must carry the
@@ -1399,7 +1399,7 @@ absolute paths and access to the intended sources.
   and gets the `Secure` attribute over HTTPS. Without TLS,
   credentials/cookies travel in cleartext.
 - Complete the `local` first-run password before exposing the service; the
-  bootstrap endpoint is open until the first password is set.
+  operator needs a direct loopback connection and the one-time token from the host log.
 - Limit `settings`/`models`/`sync` groups. A `settings` administrator can mark a
   base shared (bypassing SMB ACLs), edit SMB coordinates, and read provider
   secrets. See the review.
@@ -1883,7 +1883,7 @@ This section summarizes the operational trust boundaries and hardening controls.
 
 | Boundary | Default | Risk |
 |---|---|---|
-| DSH HTTP listener | Trusted local (`authMode: none`) | Anyone who can reach the port with a loopback `Host` is the local admin. |
+| Knowledge HTTP API | Local password (`authMode: local`) | An explicit `none` grants full administration to every accepted loopback client. |
 | Browser session | Cookie `dsh_kb_session` (local/AD) | HttpOnly and SameSite Strict. Direct TLS and HTTPS forwarded by the trusted loopback proxy set Secure. |
 | Model tools | Service principal, no session | AD tools can read public internal and shared content. Library writes are blocked. |
 | SMB probe | Signed-in user's ticket | Folder-level default; `verifyFiles` for per-file; fail closed. |

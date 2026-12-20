@@ -15,6 +15,7 @@
  * @module dsh-knowledge/knowledge/ocr3-installer
  */
 
+import { fileURLToPath } from 'node:url'
 import { lockOcr3Root } from './ocr3-lock.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { lstatSync, readFileSync } from 'node:fs'
@@ -391,13 +392,8 @@ export class Ocr3Installer {
       const stagingPython = join(stagingRelease, 'venv', 'bin', 'python')
       signal.throwIfAborted()
       this.update({ progress: 94, message: 'Installing the pinned OvisOCR3 inference runtime' })
-      const runtime = ['--no-config', 'pip', 'install', '--python', stagingPython, '--index-url', 'https://pypi.org/simple']
-      if (release.runtimeLockPath !== undefined) {
-        if (ocr3Pin.release.runtimeLock?.requireHashes === true) runtime.push('--require-hashes')
-        runtime.push('--requirement', release.runtimeLockPath)
-      } else {
-        runtime.push(release.wheelPath + '[inference]')
-      }
+      const runtime = ['--no-config', 'pip', 'install', '--python', stagingPython, '--index-url', 'https://pypi.org/simple',
+        '--require-hashes', '--only-binary', ':all:', '--requirement', release.runtimeLockPath]
       await this.deps.run(python.uv, runtime, { env: python.env, signal, onLine: line => this.report(line) })
       signal.throwIfAborted()
       this.update({ progress: 98, message: 'Running the OCR3 setup check' })
@@ -450,13 +446,13 @@ export class Ocr3Installer {
   }
 
   private pinnedBytes(): number {
-    return ocr3Pin.release.worker.bytes + ocr3Pin.release.manifest.bytes + (ocr3Pin.release.runtimeLock?.bytes ?? 0)
+    return ocr3Pin.release.worker.bytes + ocr3Pin.release.manifest.bytes
   }
 
   private async download(paths: Ocr3Paths, signal: AbortSignal): Promise<{
     manifest: Ocr3ModelManifest
     wheelPath: string
-    runtimeLockPath?: string
+    runtimeLockPath: string
   }> {
     const { worker, manifest, runtimeLock } = ocr3Pin.release
     const pinned = this.pinnedBytes()
@@ -478,19 +474,17 @@ export class Ocr3Installer {
     await this.deps.download(ocr3ReleaseBase() + encodeURIComponent(worker.name), wheelPath, worker, track('worker'), signal)
     const manifestPath = join(paths.downloads, 'model-assets.json')
     await this.deps.download(manifest.url, manifestPath, manifest, track('manifest'), signal)
-    let runtimeLockPath: string | undefined
-    if (runtimeLock !== undefined) {
-      runtimeLockPath = join(paths.downloads, 'requirements.txt')
-      await this.deps.download(runtimeLock.url, runtimeLockPath, runtimeLock, track('runtime'), signal)
+    // The upstream lock pins versions only. Use the bundled hash expansion
+    // of those exact requirements, including transitive GPU wheels.
+    const runtimeLockPath = fileURLToPath(new URL('../runtime/ocr3/requirements.txt', import.meta.url))
+    const lock = (await readFile(runtimeLockPath, 'utf8')).replace(/\r\n/g, '\n')
+    if (createHash('sha256').update(lock).digest('hex') !== runtimeLock.lockSha256) {
+      throw new OcrInstallError('checksum_mismatch', 'The bundled OCR3 dependency lock failed its SHA-256 check.', 500)
     }
-    signal.throwIfAborted()
-    // Defense in depth: the download function already verified, but a mocked
-    // or future downloader must not be able to skip the pin.
     if (!(await this.deps.verify(wheelPath, worker, signal))) {
       throw new OcrInstallError('checksum_mismatch', 'The OvisOCR3 worker wheel failed its pinned SHA-256 check.', 500)
     }
-    if (!(await this.deps.verify(manifestPath, manifest, signal)) ||
-        (runtimeLock !== undefined && runtimeLockPath !== undefined && !(await this.deps.verify(runtimeLockPath, runtimeLock, signal)))) {
+    if (!(await this.deps.verify(manifestPath, manifest, signal))) {
       throw new OcrInstallError('checksum_mismatch', 'A pinned OvisOCR3 release file failed its SHA-256 check.', 500)
     }
     const modelManifest = JSON.parse(await readFile(manifestPath, 'utf8')) as Ocr3ModelManifest

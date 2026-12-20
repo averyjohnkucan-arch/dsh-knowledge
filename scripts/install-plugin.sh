@@ -36,6 +36,10 @@ const digest = require('node:crypto').createHash('sha256').update(bytes).digest(
 if (process.env.KB_ARCHIVE_SHA256 !== undefined && digest !== process.env.KB_ARCHIVE_SHA256) {
   throw new Error('Archive differs from the verified SHA-256')
 }
+if (process.env.KB_ARCHIVE_SHA256 === undefined) {
+  console.error('No trusted checksum supplied. Set KB_ARCHIVE_SHA256 to verify the release before installation.')
+  console.error('Computed SHA-256: ' + digest + '  ' + process.argv[2])
+}
 const dir = process.argv[3]
 require('node:child_process').execFileSync('tar', ['-xzf', '-', '-C', dir], { input: bytes })
 if (JSON.parse(fs.readFileSync(dir + '/package/package.json', 'utf8')).name !== 'dsh-knowledge') {

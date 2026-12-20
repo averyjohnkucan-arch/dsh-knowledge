@@ -1689,22 +1689,15 @@ or unrelated parameters can cause a second original link to appear.
 
 | Mode | Caller identity | Permissions |
 |---|---|---|
-| `none` (default) | Every caller is the local admin with no login. | All permissions. |
-| `local` | One admin account protected by a scrypt password. | All permissions. |
+| `none` (explicit opt-in) | Every caller is the local admin with no login. | All permissions. |
+| `local` (default) | One admin account protected by a scrypt password. | All permissions. |
 | `ad` | Kerberos sign-in, Samba LDAP group lookup, SMB/Graph document ACLs. | Mapped from group policy. |
 
-In `none`, `authenticate` returns the local admin directly and
-`requirePermission` short-circuits. The HTTP surface is therefore a full-admin
-surface to anyone who can reach the listener with a loopback identity. It does
-not bind the listener, but every `/knowledge/*` request in this mode must have a
-loopback peer and a loopback `Host` (`localhost`, `127.0.0.1`, or `::1`,
-optional port); a foreign `Host` is rejected with 403 `forbidden` even on GET.
-That closes DNS rebinding, where an attacker hostname resolves to 127.0.0.1 and
-then satisfies an `Origin == Host` comparison. A same-host reverse proxy that
-preserves its external `Host` must either rewrite it to a loopback name
-(`proxy_set_header Host 127.0.0.1:$server_port;`) or list its exact
-`host[:port]` in the comma-separated `DSH_KNOWLEDGE_TRUSTED_HOSTS` environment
-variable; the peer check still requires the proxy to connect from loopback.
+Use `none` only for direct, single-user loopback access. Every accepted
+request receives full administrator permissions. Forwarding headers are
+rejected. A same-machine proxy can remove those headers and rewrite Host,
+so use `local` or `ad` for all proxied deployments. Review existing explicit
+`none` settings during [upgrades](authentication.md#upgrades-and-reverse-proxies).
 
 A sibling origin can share a cookie boundary. In every mode, non-GET
 `/knowledge/*` requests must carry
@@ -2554,18 +2547,18 @@ The detail panel has up to three tabs:
 
 | Tab | Contents |
 |---|---|
-| Preview | Parsed text with a preview cap of 200,000 characters; for PDFs, an embedded PDF viewer with page navigation. |
+| Preview | Parsed text with a preview cap of 200,000 characters; for PDFs, revision-checked page images with page navigation. |
 | Chunks | The document's chunks with index, heading, text, and source-reference links. |
 | Evidence | Structured blocks, page indices, normalized regions, asset links, and continuation controls. Shown only when `processing` exists. |
 
 Preview and Chunks fetch only the active tab's data. A PDF preview skips
-the parsed text. The panel fetches `/raw` and opens a temporary blob URL in the browser’s
-PDF viewer. Files over 100 MiB
-are reported as too large for the embedded viewer and are offered as a
-download instead.
+the parsed text. The panel requests page metadata from `/citation-view` and
+displays each page from `/page-image`. The browser receives a PNG, and the
+original PDF remains available as an explicit download. Known files over
+100 MiB go straight to the download option.
 
 Document summaries carry an opaque `publication` value. Pass it as a query
-parameter to the document, `/chunks` and `/raw` GET routes to keep the preview
+parameter to the document, `/chunks`, `/citation-view` and `/raw` GET routes to keep the preview
 and each page on one revision. On HTTP 409, refresh the list and restart at
 the first page. The panel does this automatically. Evidence uses its own
 `processing.revision`.
@@ -2885,7 +2878,7 @@ parentheses when different. "Base" means the field exists in
 | Key | Type | Default | Base | Runtime | Effect |
 |---|---|---|---|---|---|
 | `chunkStorePath` | string | `''` | No | No | Chunk SQLite path; empty uses `<DSH_HOME>/storages/knowledge-chunks.sqlite`. |
-| `authMode` | `none`, `local`, `ad` | `none` | No | No | Authentication mode. Deployment only. |
+| `authMode` | `none`, `local`, `ad` | `local` | No | No | Authentication mode. Deployment only. |
 | `adConfigPath` | string | `''` | No | No | AD JSON config path. Deployment only. |
 | `adBackend` | `samba`, `mock` | `samba` | No | No | AD backend. Deployment only. |
 | `adMockFile` | string | `''` | No | No | Mock principal map. Deployment only. |
