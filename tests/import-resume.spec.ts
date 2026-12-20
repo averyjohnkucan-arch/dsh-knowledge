@@ -1437,7 +1437,7 @@ describe('directory import resume', () => {
     expect(service.listDocuments(base.id).filter(doc => doc.sourceType === 'file')).toHaveLength(2)
     expect(service.processingStatus().waitingForSignIn.jobs).toBe(0)
     if (kind === 'flat') await waitFor(() => notify.mock.calls.some(call => call[2] === 'Import finished · share'))
-  })
+  }, 20_000) // Includes multiple sign-ins and independent bounded waits across a restart.
 
   it('retains a resumed flat job after a transient failure on a never-imported file', async () => {
     const source = join(home, 'flat-source')

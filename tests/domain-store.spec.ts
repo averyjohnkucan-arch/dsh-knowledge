@@ -651,9 +651,9 @@ describe('DomainStore wiring', () => {
 
   it('serves lexical search through the SQL lanes end to end', async () => {
     const dir = await tempDir()
+    const ctx = new Context()
     try {
       vi.stubEnv('DSH_HOME', dir)
-      const ctx = new Context()
       ctx.provide('webServer', { routes: [], register: () => () => {} })
       ctx.provide('storageDomain', { open: async () => fakeDomain() })
       await ctx.plugin(KnowledgeService, { ...TEST_CONFIG, chunkStorePath: join(dir, 'chunks.sqlite') })
@@ -668,9 +668,9 @@ describe('DomainStore wiring', () => {
       expect(result.hits[0].documentTitle).toBe('报销')
       const zh = await service.search({ query: '年假', baseId: base.id })
       expect(zh.hits[0].documentTitle).toBe('年假')
-      // Release the SQLite handle so the temp dir can be removed.
-      await (service as unknown as { store: { close(): Promise<void> } }).store.close()
     } finally {
+      // Also drain startup recovery, which owns a separate SQLite guard.
+      await ctx.fiber.dispose()
       await rm(dir, { recursive: true, force: true })
     }
   })

@@ -303,7 +303,7 @@ describe('citation view resilience', () => {
       const file = await knowledge.openRawDownload(docId, AbortSignal.timeout(3000))
       try { expect(file?.fileName).toBe(tracked ? 'tracked.pdf' : 'text.pdf') } finally { await file?.release() }
     } finally { release(); await knowledge.resumeAllProcessing() }
-  })
+  }, 15_000) // Includes ingestion and teardown. Each foreground read still has its own 3 s limit.
 
   it.each([false, true])('opens extracted text from a retained legacy PDF and pins scrolling to its text revision (no artifact %s)', async noArtifact => {
     const { knowledge, docId } = await serviceFixture()
