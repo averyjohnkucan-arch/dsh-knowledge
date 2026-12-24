@@ -14,7 +14,8 @@
   },
   "type": "module",
   "engines": {
-    "node": "^22.19.0 || >=24.0.0"
+    "node": "^22.19.0 || >=24.0.0",
+    "dsh": "*"
   },
   "main": "lib/index.js",
   "types": "lib/types/index.d.ts",
@@ -256,9 +257,9 @@
     "@napi-rs/canvas-win32-x64-msvc": "^1.0.6"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "^4.1.0",
-    "@deepseek-ai/dsh-storage-domain": "^0.2.2-rc.5",
-    "@deepseek-ai/dsh-tools": "^0.2.2-rc.5",
+    "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/dsh-storage-domain": "*",
+    "@deepseek-ai/dsh-tools": "*",
     "zod": "^4.4.3"
   },
   "devDependencies": {
