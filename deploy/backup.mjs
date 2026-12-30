@@ -148,10 +148,10 @@ async function inspectStore(home) {
   }
   const receiptPath = join(storage, receiptName)
   const receipt = existsSync(receiptPath) ? await jsonFile(receiptPath) : undefined
-  const identity = catalog?.global?.storageIdentity
+  const catalogIdentity = catalog?.global?.storageIdentity
   if (receipt !== undefined) {
-    if (!/^[a-f\d]{32}$/.test(identity ?? '')
-      || receipt?.version !== 1 || receipt?.database !== databaseName || receipt?.identity !== identity) {
+    if (receipt?.version !== 1 || receipt?.database !== databaseName || !/^[a-f\d]{32}$/.test(receipt?.identity ?? '')
+      || (catalogIdentity !== undefined && catalogIdentity !== receipt.identity)) {
       throw new Error('The Knowledge catalog and storage ownership receipt do not match.')
     }
   }
@@ -170,7 +170,7 @@ async function inspectStore(home) {
       if (rows.length !== 1 || rows[0].quick_check !== 'ok') throw new Error('The Knowledge SQLite integrity check failed.')
       const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(r => r.name))
       if (receipt !== undefined && tables.has('chunk_meta')) {
-        if (db.prepare("SELECT value FROM chunk_meta WHERE key='storage-identity'").get()?.value !== identity) {
+        if (db.prepare("SELECT value FROM chunk_meta WHERE key='storage-identity'").get()?.value !== receipt.identity) {
           throw new Error('The Knowledge database does not match its catalog and ownership receipt.')
         }
       }

@@ -16,8 +16,9 @@ import { createServer as tls } from 'node:tls'
 import { DatabaseSync } from 'node:sqlite'
 import Storage from '@deepseek-ai/dsh-storage'
 import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
-import { KnowledgeService, Config } from '../lib/knowledge/index.js'
+import { KnowledgeService, Config, setOcrGpuHandoffClaimer } from '../lib/knowledge/index.js'
 import { indexHandler, channel, serveIndex } from '../lib/tool-knowledge/index.js'
+import { claimForOcr } from './inference/gpu-handoff.mjs'
 import { planner, serviceOrigin } from './planner.mjs'
 
 const local = (host) => host === '127.0.0.1' || host === '::1'
@@ -170,7 +171,9 @@ export async function start(input) {
     )
     const ctx = new Context()
     const backend = new JsonStorageBackend(join(home, 'storages'))
+    setOcrGpuHandoffClaimer(claimForOcr)
     teardown.push(
+      () => setOcrGpuHandoffClaimer(undefined),
       () => backend.close(),
       () => ctx.fiber.dispose(),
     )
@@ -195,17 +198,16 @@ export async function start(input) {
       ctx.provide('llm', model)
     }
     const knowledgeInput = { ...(config.knowledge ?? {}) }
-    delete knowledgeInput.authMode
-    delete knowledgeInput.adBackend
-    delete knowledgeInput.adMockFile
-    delete knowledgeInput.adGroupPolicyFile
+    if (typeof knowledgeInput.originalCacheMiB === 'number' && Number.isFinite(knowledgeInput.originalCacheMiB) && knowledgeInput.originalCacheBytes === undefined) {
+      knowledgeInput.originalCacheBytes = Math.max(0, Math.round(knowledgeInput.originalCacheMiB * 1024 * 1024))
+    }
     delete knowledgeInput.autoInstallOcr
-    delete knowledgeInput.researchPlacement
     delete knowledgeInput.originalCacheMiB
     const settings = Config({
       embeddingProvider: 'none',
       embeddingModel: '',
       rerankModel: '',
+      authMode: mode,
       ...knowledgeInput,
       chunkStorePath: join(home, 'storages', 'knowledge-chunks.sqlite'),
     })

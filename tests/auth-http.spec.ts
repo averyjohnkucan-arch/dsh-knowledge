@@ -307,6 +307,22 @@ describe('HTTP authentication, secret masking, and session lifecycle', () => {
     expect((await call('GET', `/documents/${deniedDoc.id}/chunks`, { cookie: aliceCookie })).status).toBe(404)
     expect((await call('GET', `/documents/${deniedDoc.id}/evidence`, { cookie: aliceCookie })).status).toBe(404)
 
+    // Denied reader gets 404 on PR 1 citation viewer routes AND fresh=true is passed on /raw and citation routes.
+    const accessSpy = vi.spyOn(service, 'canAccessDocument')
+    const deniedCitation = await call('GET', `/documents/${deniedDoc.id}/citation-view`, { cookie: aliceCookie })
+    expect(deniedCitation.status).toBe(404)
+    expect(deniedCitation.text).not.toContain('classified budget')
+    const deniedWindow = await call('GET', `/documents/${deniedDoc.id}/text-window?start=0&end=10`, { cookie: aliceCookie })
+    expect(deniedWindow.status).toBe(404)
+    expect(deniedWindow.text).not.toContain('classified budget')
+    const deniedImage = await call('GET', `/documents/${deniedDoc.id}/page-image?page=0`, { cookie: aliceCookie })
+    expect(deniedImage.status).toBe(404)
+    const deniedRaw = await call('GET', `/documents/${deniedDoc.id}/raw`, { cookie: aliceCookie })
+    expect(deniedRaw.status).toBe(404)
+    const freshCalls = accessSpy.mock.calls.filter(([, docId, , fresh]) => docId === deniedDoc.id && fresh === true)
+    expect(freshCalls.length).toBe(4)
+    accessSpy.mockRestore()
+
     // Search filters out deniedDoc before ranking/reranking and reports ACL diagnostics.
     const search = await call<{ hits: Array<{ docId: string }>; acl?: { mode: string; hidden: number } }>('POST', '/search', {
       cookie: aliceCookie,

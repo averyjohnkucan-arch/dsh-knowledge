@@ -81,6 +81,7 @@ import { OcrInstallError, resolveOcr3Root, setConfiguredOcr3Root } from './ocr3-
 import { ocrCpuLanguage, ocrSettings } from './ocr-fallback.js'
 import { resolveModelCacheDir } from './model-cache.js'
 import { beginOvisChange, disposeOvis, resetOvisInstallCache } from './ovis.js'
+export { setOcrGpuHandoffClaimer, type GpuHandoffClaimer } from './ovis.js'
 import { fetchUrlDocument } from './url-document.js'
 import { knowledgeRoute } from './http.js'
 import { SUPPORTED_DOCUMENT_EXTENSIONS, extensionOf, mimeTypeForFileName, disposePdfParseWorker } from './parse.js'
@@ -892,6 +893,19 @@ export class KnowledgeService extends Service {
     if (!await this.canAccessBase(user, doc.baseId, signal, fresh)) return false
     const allowed = await this.access.allowedRows(user, [documentHeader(doc)], signal, fresh)
     return allowed.has(doc.id)
+  }
+
+  async filterDocumentIds(user: SessionUser | undefined, documentIds: readonly string[], signal?: AbortSignal, fresh = false): Promise<Set<string>> {
+    const store = this.requireStore()
+    const headers = documentIds
+      .map(id => store.getDocument(id))
+      .filter((doc): doc is KnowledgeDocument => doc !== undefined)
+      .map(documentHeader)
+    return this.access.allowedRows(user, headers, signal, fresh)
+  }
+
+  searchAuthorized(user: SessionUser | undefined, request: SearchRequest, options: SearchExecutionOptions = {}): Promise<SearchResult> {
+    return this.searchFor(user, request, options)
   }
 
   async listBasesFor(user: SessionUser | undefined, baseIds?: readonly string[], signal?: AbortSignal): Promise<BaseSummary[]> {
@@ -5055,25 +5069,6 @@ export class KnowledgeService extends Service {
   /** Release agent-local omission state when an agent is disposed. */
   clearOmitted(agentId: string | undefined): void {
     if (agentId) this.omittedChunks.delete(agentId)
-  }
-
-  /** Lightweight metadata for one document without loading rawText or chunks. */
-  getDocumentHeader(documentId: string): Pick<KnowledgeDocument, 'id' | 'baseId' | 'title' | 'fileName' | 'mimeType' | 'sourceType' | 'chunkCount' | 'contentHash' | 'processing' | 'createdAt' | 'updatedAt'> {
-    const doc = this.requireStore().getDocument(documentId)
-    if (!doc) throw new NotFoundError(`document not found: ${documentId}`)
-    return {
-      id: doc.id,
-      baseId: doc.baseId,
-      title: doc.title,
-      ...(doc.fileName !== undefined ? { fileName: doc.fileName } : {}),
-      ...(doc.mimeType !== undefined ? { mimeType: doc.mimeType } : {}),
-      sourceType: doc.sourceType,
-      chunkCount: doc.chunkCount,
-      ...(doc.contentHash !== undefined ? { contentHash: doc.contentHash } : {}),
-      ...(doc.processing !== undefined ? { processing: doc.processing } : {}),
-      createdAt: doc.createdAt,
-      ...(doc.updatedAt !== undefined ? { updatedAt: doc.updatedAt } : {}),
-    }
   }
 
   /** Chunk numbers identify passages even when an earlier index row is missing. */
