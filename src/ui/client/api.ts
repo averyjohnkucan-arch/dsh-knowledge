@@ -886,8 +886,8 @@ export class KnowledgeApi {
     return this.call('GET', baseId !== undefined ? `/bases/${encodeURIComponent(baseId)}/stats` : '/stats', undefined, undefined, signal)
   }
 
-  startReindexBase(baseId: string): Promise<{ jobId: string; total: number }> {
-    return this.call('POST', `/bases/${encodeURIComponent(baseId)}/reindex`)
+  startReindexBase(baseId: string, mode?: 'reparse' | 'rechunk'): Promise<{ jobId: string; total: number }> {
+    return this.call('POST', `/bases/${encodeURIComponent(baseId)}/reindex`, mode === undefined ? undefined : { mode })
   }
 
   restoreBase(baseId: string, name: string, config?: BaseConfig): Promise<{ id: string; name: string }> {
@@ -1059,8 +1059,8 @@ export class KnowledgeApi {
     return this.call('POST', `/documents/${encodeURIComponent(documentId)}/refresh`, undefined, DOCUMENT_INDEX_TIMEOUT_MS)
   }
 
-  reindexDocuments(ids: string[]): Promise<{ reindexed: number; skipped: number; failed: number; items: DirectorySyncItem[] }> {
-    return this.call('POST', '/documents/reindex', { ids }, 30 * 60_000)
+  reindexDocuments(ids: string[], mode?: 'reparse' | 'rechunk'): Promise<{ reindexed: number; skipped: number; failed: number; items: DirectorySyncItem[] }> {
+    return this.call('POST', '/documents/reindex', { ids, ...(mode !== undefined ? { mode } : {}) }, 30 * 60_000)
   }
 
   /** Preview the subtree and durable snapshots a delete would remove. */

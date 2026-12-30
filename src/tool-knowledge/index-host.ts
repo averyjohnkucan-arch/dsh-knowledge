@@ -209,22 +209,32 @@ async function executeSearchOrRead(
   if (!bases.length) return reader ? 'No matching passages.' : 'No visible libraries.'
 
   if (req.kind === 'read') {
-    if (reader && ext.canAccessDocument && !await ext.canAccessDocument(reader, req.documentId, signal, true)) {
-      return 'No matching passages.'
+    let doc: ReturnType<KnowledgeService['getDocument']>
+    if (reader) {
+      if (ext.canAccessDocument && !await ext.canAccessDocument(reader, req.documentId, signal, true)) {
+        return 'No matching passages.'
+      }
+      try {
+        doc = service.getDocument(req.documentId, { includeChunks: false })
+      } catch {
+        return 'No matching passages.'
+      }
+    } else {
+      if (service.documentVisibleToService?.(req.documentId) === false) {
+        return 'No matching passages.'
+      }
+      doc = requireDocumentEnabled(service, req.documentId)
     }
-    if (!reader && service.documentVisibleToService?.(req.documentId) === false) {
-      return 'No matching passages.'
-    }
-    const doc = requireDocumentEnabled(service, req.documentId)
     if (!bases.includes(doc.baseId)) return 'No matching passages.'
-    const full = service.getDocument(req.documentId, { includeChunks: true })
-    const chunk = full.chunks?.find(item => item.index === req.index)
+    const chunk = typeof service.chunkAtIndex === 'function'
+      ? service.chunkAtIndex(req.documentId, req.index)
+      : service.getDocument(req.documentId, { includeChunks: true }).chunks?.find(item => item.index === req.index)
     if (!chunk) return 'No matching passages.'
     return renderKnowledgeDocumentPage({
-      title: full.title,
-      chunkCount: full.chunkCount,
+      title: doc.title,
+      chunkCount: doc.chunkCount,
       chunks: [{ index: chunk.index, heading: chunk.heading, text: chunk.text, sourceSpans: chunk.sourceSpans }],
-      processing: full.processing,
+      processing: doc.processing,
       truncated: false,
     })
   }

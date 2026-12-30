@@ -852,7 +852,15 @@ async function route(
           : service.documentPage(baseId, pageRequest)
       }
       if (segments[2] === 'reindex' && method === 'POST') {
-        return service.startReindexBase(baseId, authMode !== 'none' ? (user ?? null) : undefined, searchSignal)
+        if (body.mode !== undefined && body.mode !== 'reparse' && body.mode !== 'rechunk') {
+          throw new InvalidRequestError('mode must be reparse or rechunk')
+        }
+        return service.startReindexBase(
+          baseId,
+          authMode !== 'none' ? (user ?? null) : undefined,
+          searchSignal,
+          body.mode as 'reparse' | 'rechunk' | undefined,
+        )
       }
       if (segments[2] === 'files-batch' && method === 'POST') {
         const bodyRequest = body as Partial<AddFilesRequest>
@@ -983,13 +991,28 @@ async function route(
     }
     if (segments.length === 2 && segments[1] === 'reindex' && method === 'POST') {
       const ids = readIds(body)
+      if (body.mode !== undefined && body.mode !== 'reparse' && body.mode !== 'rechunk') {
+        throw new InvalidRequestError('mode must be reparse or rechunk')
+      }
+      const mode = body.mode as 'reparse' | 'rechunk' | undefined
       if (authMode !== 'none') {
         await service.assertSubtreeAccess(user, ids, searchSignal)
-        if (user?.permissions.includes('settings') !== true && service.hasBoundDirectoryInSubtree(ids)) {
+        if (mode === undefined && user?.permissions.includes('settings') !== true && service.hasBoundDirectoryInSubtree(ids)) {
           throw new AuthError(403, 'forbidden', 'Host filesystem directory rescan requires the settings permission')
         }
       }
-      return service.reindexDocuments(ids)
+      const result = await service.reindexDocuments(ids, mode !== undefined ? { mode } : undefined)
+      if (authMode !== 'none' && user?.permissions.includes('settings') !== true) {
+        return {
+          ...result,
+          items: result.items.map(item => ({
+            ...item,
+            relativePath: safePathBasename(item.relativePath) || item.kind,
+            ...(item.error !== undefined ? { error: { code: item.error.code, message: 'reindex failed' } } : {}),
+          })),
+        }
+      }
+      return result
     }
     const documentId = segments[1]
     if (authMode !== 'none' && service.canAccessDocument) {
@@ -1270,13 +1293,23 @@ function redactJobForNonAdmin<T extends { current: string; errors: unknown[] }>(
 }
 
 function redactSourceInfoItem(item: NonNullable<BaseSummary['sourceInfo']>[number]): NonNullable<BaseSummary['sourceInfo']>[number] {
-  if (item.sourcePath === undefined) return item
-  const { sourcePath, ...rest } = item
+  const lastDirectorySync = item.lastDirectorySync
+    ? (({ error: _err, ...syncRest }) => syncRest)(item.lastDirectorySync)
+    : undefined
+  if (item.sourcePath === undefined) {
+    return lastDirectorySync !== undefined ? { ...item, lastDirectorySync } : item
+  }
+  const { sourcePath, lastDirectorySync: _oldSync, ...rest } = item
   const baseName = safePathBasename(sourcePath)
   const safeText = item.text === sourcePath || item.text.includes('/') || item.text.includes('\\')
     ? (baseName || item.kind)
     : item.text
-  return { ...rest, text: safeText, bound: true }
+  return {
+    ...rest,
+    text: safeText,
+    bound: true,
+    ...(lastDirectorySync !== undefined ? { lastDirectorySync } : {}),
+  }
 }
 
 function redactBasesForUser(bases: BaseSummary[], user: SessionUser | undefined): BaseSummary[] {

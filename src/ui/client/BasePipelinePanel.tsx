@@ -120,7 +120,7 @@ const emptyPipeline: PipelineSnapshot = {
 }
 
 /** Live scan -> import -> embed -> OCR pipeline bars for the selected base. */
-export function BasePipelinePanel({ t, baseId, canManage = false, compact = false, onPauseChange, onReindexChange }: { t: Translate; baseId: string; onReindexChange?: () => void; compact?: boolean; canManage?: boolean; onPauseChange?: (paused: boolean) => void }): JSX.Element | null {
+export function BasePipelinePanel({ t, baseId, canManage = false, canConfigure = true, compact = false, onPauseChange, onReindexChange }: { t: Translate; baseId: string; onReindexChange?: () => void; compact?: boolean; canManage?: boolean; canConfigure?: boolean; onPauseChange?: (paused: boolean) => void }): JSX.Element | null {
   const [rebuilding, setRebuilding] = useState(false)
   const [pausing, setPausing] = useState(false)
   const [processingError, setProcessingError] = useState<string | null>(null)
@@ -289,7 +289,7 @@ export function BasePipelinePanel({ t, baseId, canManage = false, compact = fals
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'content-type': 'application/json', 'x-dsh-knowledge-management': '1' },
-        body: JSON.stringify({ damagedOnly: true }),
+        body: JSON.stringify({ damagedOnly: true, ...(!canConfigure ? { mode: 'reparse' } : {}) }),
       })
       checkSession(response)
       if (mountSignal?.aborted) return

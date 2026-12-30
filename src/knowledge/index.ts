@@ -1003,9 +1003,7 @@ export class KnowledgeService extends Service {
       allowed,
     )
     const privileged = user?.permissions.includes('settings') === true
-    return docs.map(doc => (this.authMode !== 'none' && !privileged && doc.sourcePath !== undefined
-      ? (({ sourcePath: _sp, ...rest }) => rest)(doc)
-      : doc))
+    return this.authMode !== 'none' && !privileged ? docs.map(redactDocumentSummary) : docs
   }
 
   async documentPageFor(
@@ -1029,21 +1027,8 @@ export class KnowledgeService extends Service {
       : undefined
     const page = this.documentPage(baseId, request, allowed)
     const privileged = user?.permissions.includes('settings') === true
-    const stripPath = (doc: DocumentSummary): DocumentSummary => {
-      if (this.authMode === 'none' || privileged) return doc
-      const { sourcePath: _sp, directoryScan, lastDirectorySync, ...rest } = doc
-      const safeScan = directoryScan
-        ? (({ lastPath: _lp, ...scanRest }) => scanRest)(directoryScan)
-        : undefined
-      const safeLastSync = lastDirectorySync
-        ? (({ error: _err, ...syncRest }) => syncRest)(lastDirectorySync)
-        : undefined
-      return {
-        ...rest,
-        ...(safeScan !== undefined ? { directoryScan: safeScan } : {}),
-        ...(safeLastSync !== undefined ? { lastDirectorySync: safeLastSync } : {}),
-      }
-    }
+    const stripPath = (doc: DocumentSummary): DocumentSummary =>
+      this.authMode !== 'none' && !privileged ? redactDocumentSummary(doc) : doc
     const scans = this.authMode !== 'none' && !privileged
       ? page.scans.map(({ lastPath: _lp, ...scanRest }) => scanRest)
       : page.scans
@@ -1065,9 +1050,16 @@ export class KnowledgeService extends Service {
     if (!await this.canAccessDocument(user, id, signal)) throw new NotFoundError(`document not found: ${id}`)
     const detail = this.getDocument(id, opts)
     const privileged = user?.permissions.includes('settings') === true
-    if (this.authMode !== 'none' && !privileged && 'sourcePath' in detail) {
-      const { sourcePath: _sp, ...rest } = detail as typeof detail & { sourcePath?: string }
-      return rest as typeof detail
+    if (this.authMode !== 'none' && !privileged) {
+      const { sourcePath, lastDirectorySync, ...rest } = detail as typeof detail & { sourcePath?: string }
+      const safeLastSync = lastDirectorySync
+        ? (({ error: _err, ...syncRest }) => syncRest)(lastDirectorySync)
+        : undefined
+      return {
+        ...rest,
+        ...(sourcePath !== undefined ? { bound: true } : {}),
+        ...(safeLastSync !== undefined ? { lastDirectorySync: safeLastSync } : {}),
+      } as typeof detail
     }
     return detail
   }
@@ -4682,6 +4674,7 @@ export class KnowledgeService extends Service {
     baseId: string,
     actor?: SessionUser | null,
     signal?: AbortSignal,
+    mode?: 'reparse' | 'rechunk',
   ): Promise<{ jobId: string; total: number; documentTotal: number }> {
     this.assertProcessingAdmitted()
     const store = this.requireStore()
@@ -4690,6 +4683,10 @@ export class KnowledgeService extends Service {
       await this.assertFullBaseAccess(actor, baseId, signal)
     }
     const documents = store.listDocuments(baseId)
+    if (this.authMode !== 'none' && mode === undefined && actor !== undefined && actor?.permissions.includes('settings') !== true
+      && documents.some(doc => doc.sourceType === 'directory' && doc.sourcePath !== undefined)) {
+      throw new AuthError(403, 'forbidden', 'Host filesystem directory rescan requires the settings permission')
+    }
     const roots = this.outermostSelectedIds(documents.map(document => document.id))
     const jobId = crypto.randomUUID()
     const now = Date.now()
@@ -4708,7 +4705,7 @@ export class KnowledgeService extends Service {
       startedAt: now,
       attemptStartedAt: now,
     })
-    this.background.run('reindex job', this.runReindexJob(jobId, baseId))
+    this.background.run('reindex job', this.runReindexJob(jobId, baseId, mode))
     return { jobId, total: roots.length, documentTotal: documents.length }
   }
 
@@ -4725,7 +4722,7 @@ export class KnowledgeService extends Service {
     }
   }
 
-  private async runReindexJob(jobId: string, baseId: string): Promise<void> {
+  private async runReindexJob(jobId: string, baseId: string, mode?: 'reparse' | 'rechunk'): Promise<void> {
     const job = this.jobs.get(jobId)
     if (job === undefined) return
     const store = this.requireStore()
@@ -4754,7 +4751,7 @@ export class KnowledgeService extends Service {
             continue
           }
           try {
-            await this.reindexTarget(doc.id, {})
+            await this.reindexTarget(doc.id, mode !== undefined ? { mode } : {})
             job.imported += 1
           } catch (error) {
             if (job.cancelled || this.shutdown.signal.aborted || this.deletingBases.has(baseId)) break
@@ -4768,7 +4765,10 @@ export class KnowledgeService extends Service {
     })
   }
 
-  async reindexDocuments(ids: readonly string[]): Promise<ReindexDocumentsResult> {
+  async reindexDocuments(
+    ids: readonly string[],
+    options?: { mode?: 'reparse' | 'rechunk' },
+  ): Promise<ReindexDocumentsResult> {
     this.assertProcessingAdmitted()
     const store = this.requireStore()
     // Fold the selection to its outermost roots first (Cherry's
@@ -4788,7 +4788,7 @@ export class KnowledgeService extends Service {
         continue
       }
       try {
-        const result = await this.reindexDocument(id)
+        const result = await this.reindexDocument(id, options)
         reindexed += 1
         if (result.sync !== undefined) {
           items.push(...result.sync.items)
@@ -4918,7 +4918,7 @@ export class KnowledgeService extends Service {
     )
     if (!forTools) return summaries
     if (this.authMode === 'none') return summaries
-    return summaries.map(doc => (doc.sourcePath !== undefined ? (({ sourcePath: _sp, ...rest }) => rest)(doc) : doc))
+    return summaries.map(redactDocumentSummary)
   }
 
   /** Only an idle, durable inventory can reuse a previous revision. Live
@@ -6140,15 +6140,41 @@ function sha256(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex')
 }
 
+function redactDocumentSummary(doc: DocumentSummary): DocumentSummary {
+  const { sourcePath, directoryScan, lastDirectorySync, ...rest } = doc
+  const safeScan = directoryScan
+    ? (({ lastPath: _lp, ...scanRest }) => scanRest)(directoryScan)
+    : undefined
+  const safeLastSync = lastDirectorySync
+    ? (({ error: _err, ...syncRest }) => syncRest)(lastDirectorySync)
+    : undefined
+  return {
+    ...rest,
+    ...(sourcePath !== undefined ? { bound: true } : {}),
+    ...(safeScan !== undefined ? { directoryScan: safeScan } : {}),
+    ...(safeLastSync !== undefined ? { lastDirectorySync: safeLastSync } : {}),
+  }
+}
+
 function redactBaseSourceInfo(items: readonly BaseSourceInfo[]): BaseSourceInfo[] {
   return items.map(item => {
-    if (item.sourcePath === undefined) return item
-    const { sourcePath, ...rest } = item
+    const lastDirectorySync = item.lastDirectorySync
+      ? (({ error: _err, ...syncRest }) => syncRest)(item.lastDirectorySync)
+      : undefined
+    if (item.sourcePath === undefined) {
+      return lastDirectorySync !== undefined ? { ...item, lastDirectorySync } : item
+    }
+    const { sourcePath, lastDirectorySync: _oldSync, ...rest } = item
     const baseName = sourcePath.split(/[\\/]/).filter(Boolean).pop()
     const safeText = item.text === sourcePath || item.text.includes('/') || item.text.includes('\\')
       ? (baseName || item.kind)
       : item.text
-    return { ...rest, text: safeText, bound: true }
+    return {
+      ...rest,
+      text: safeText,
+      bound: true,
+      ...(lastDirectorySync !== undefined ? { lastDirectorySync } : {}),
+    }
   })
 }
 

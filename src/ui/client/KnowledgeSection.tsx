@@ -1354,7 +1354,7 @@ function KnowledgeWorkspace(props: {
         setCheckedDocIds(new Set())
         return
       }
-      const result = await api.reindexDocuments(ordinary.map(doc => doc.id))
+      const result = await api.reindexDocuments(ordinary.map(doc => doc.id), !canConfigure ? 'reparse' : undefined)
       const totalSkipped = skipped + (result.skipped ?? 0)
       const failed = result.failed ?? 0
       const summary = `${t('reindexDone')} ${result.reindexed}${totalSkipped > 0 ? ` · ${t('bulkReindexSkipped')} ${totalSkipped}` : ''}${failed > 0 ? ` · ${t('syncFailed')} ${failed}` : ''}`
@@ -1679,6 +1679,7 @@ function KnowledgeWorkspace(props: {
                   t={t}
                   baseId={selectedBase.id}
                   canManage={canSync}
+                  canConfigure={canConfigure}
                   onPauseChange={setPipelinePaused}
                   compact={selectedDoc !== null}
                   onReindexChange={() => { void reloadDocuments() }}

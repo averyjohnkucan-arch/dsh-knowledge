@@ -1783,3 +1783,161 @@ describe('Audit #5A regressions: upload ACL/detachment, doc redaction, subtree/r
     expect(pipeJson.value.embedding.canRepair).toBe(false)
   })
 })
+
+describe('Audit #6A regressions: index-host read, base/bulk reindex modes, sync-error redaction (#1-#4)', () => {
+  it('allows authenticated AD/SMB reader to call index-host { kind: read } via chunkAtIndex without loading all chunks (#1)', async () => {
+    vi.stubEnv('DSH_KNOWLEDGE_CHAT_READERS', '1')
+    const { ctx, service, login } = await startAdFixture()
+    const eng = await service.createBase({
+      name: 'Engineering',
+      config: { smb: { server: 'dc1.corp', share: 'Data', prefix: 'Engineering', localRoot: '/srv/kb', verifyFiles: 'open' } },
+    })
+    const allowedDoc = await service.addTextDocument({
+      baseId: eng.id,
+      title: 'allowed.md',
+      content: 'Paragraph zero about Nebula calibration protocol and telemetry checks.',
+    })
+    const deniedDoc = await service.addTextDocument({
+      baseId: eng.id,
+      title: 'secret.md',
+      content: 'Classified executive compensation schedule.',
+    })
+    const store = (service as unknown as { store: import('../src/knowledge/store.js').Store }).store
+    const hash = createHash('sha256').update('z').digest('hex')
+    await store.putDocument({ ...store.getDocument(allowedDoc.id)!, sourceType: 'file', sourcePath: '/srv/kb/allowed.md', sourceHash: hash })
+    await store.putDocument({ ...store.getDocument(deniedDoc.id)!, sourceType: 'file', sourcePath: '/srv/kb/secret.md', sourceHash: hash })
+
+    const alice = await login('alice', 'alice-password')
+    const getDocSpy = vi.spyOn(service, 'getDocument')
+    const chunkSpy = vi.spyOn(service, 'chunkAtIndex')
+    const handle = indexHandler(ctx)
+    const watchAbort = new AbortController()
+    let runId = ''
+    await new Promise<void>(resolve => {
+      void exchange(handle, watchAbort.signal, async client => {
+        client.send({ kind: 'watch', session: 'sess-read', origin: 'https://kb.example', message: 'm-read', reader: alice.readerToken })
+        const ack = await client.read() as { kind: string; run?: string }
+        runId = ack.run!
+        resolve()
+        await new Promise<void>(r => watchAbort.signal.addEventListener('abort', () => r(), { once: true }))
+      }).catch(() => {})
+    })
+    try {
+      // Authenticated AD/SMB reader CAN read allowedDoc (even though baseVisibleToService is false!):
+      expect(service.baseVisibleToService(eng.id)).toBe(false)
+      const okRes = await exchange(handle, AbortSignal.timeout(5000), async client => {
+        client.send({ kind: 'read', session: 'sess-read', run: runId, documentId: allowedDoc.id, index: 0 })
+        return client.read() as Promise<{ kind: string; value: string }>
+      })
+      expect(okRes.kind).toBe('result')
+      expect(okRes.value).toContain('Nebula calibration protocol')
+      expect(chunkSpy).toHaveBeenCalledWith(allowedDoc.id, 0)
+      expect(getDocSpy.mock.calls.some(([, opts]) => opts?.includeChunks === true)).toBe(false)
+
+      // Denied doc returns 'No matching passages.':
+      const deniedRes = await exchange(handle, AbortSignal.timeout(5000), async client => {
+        client.send({ kind: 'read', session: 'sess-read', run: runId, documentId: deniedDoc.id, index: 0 })
+        return client.read() as Promise<{ kind: string; value: string }>
+      })
+      expect(deniedRes.kind).toBe('result')
+      expect(deniedRes.value).toBe('No matching passages.')
+    } finally {
+      watchAbort.abort()
+      getDocSpy.mockRestore()
+      chunkSpy.mockRestore()
+    }
+  })
+
+  it('blocks sync-only host-disk rescans on POST /bases/:id/reindex & /documents/reindex without mode, allows mode=reparse, and redacts lastDirectorySync.error/lastPath (#2, #3, #4)', async () => {
+    const { service, call, login } = await startAdFixture()
+    const shared = await service.createBase({ name: 'SharedBound', config: { shared: true } })
+    const dir = await service.createDirectory(shared.id, 'BoundFolder')
+    const store = (service as unknown as { store: import('../src/knowledge/store.js').Store }).store
+    await store.putDocument({
+      ...store.getDocument(dir.id)!,
+      sourcePath: '/srv/secret-host/bound-folder',
+      lastDirectorySync: {
+        startedAt: 100, finishedAt: 200, status: 'failed',
+        created: 0, updated: 0, unchanged: 0, deleted: 0, failed: 1,
+        error: 'ENOENT /srv/secret-host/bound-folder/private.pdf',
+      },
+    })
+    const child = await service.addTextDocument({
+      baseId: shared.id,
+      title: 'child.md',
+      content: 'Stored child content for reparse.',
+      parentDirectoryId: dir.id,
+    })
+
+    // Seed an active directory scan with lastPath to verify redaction across listings:
+    const scansMap = (service as unknown as { directoryScans: Map<string, any> }).directoryScans
+    scansMap.set(dir.id, {
+      runId: 'scan-1',
+      items: [{ relativePath: 'secret-sub/hidden.pdf', kind: 'file', action: 'unchanged' }],
+      result: Promise.resolve(),
+    })
+
+    const syncer = await login('syncer', 'syncer-password') // read + sync (NO settings)
+
+    try {
+      // #2: POST /bases/:id/reindex without mode on a base with a bound directory returns 403 for sync-only user:
+      expect((await call('POST', `/bases/${shared.id}/reindex`, { cookie: syncer.cookie, body: {} })).status).toBe(403)
+      expect((await call('POST', `/bases/${shared.id}/reindex`, { cookie: syncer.cookie, body: { mode: 'invalid' } })).status).toBe(400)
+      // #2: With mode: 'reparse', sync-only user succeeds without touching host disk:
+      const baseReparse = await call<{ jobId: string }>('POST', `/bases/${shared.id}/reindex`, {
+        cookie: syncer.cookie,
+        body: { mode: 'reparse' },
+      })
+      expect(baseReparse.status).toBe(200)
+      expect(baseReparse.data?.value?.jobId).toBeTruthy()
+      await service.waitForIdle()
+
+      // #4: POST /documents/reindex without mode returns 403 on a bound directory for sync-only user,
+      //     while mode: 'reparse' succeeds on stored children without touching disk:
+      expect((await call('POST', '/documents/reindex', { cookie: syncer.cookie, body: { ids: [dir.id] } })).status).toBe(403)
+      expect((await call('POST', '/documents/reindex', { cookie: syncer.cookie, body: { ids: [dir.id], mode: 'bad' } })).status).toBe(400)
+      const bulkReparse = await call<{ reindexed: number; failed: number }>('POST', '/documents/reindex', {
+        cookie: syncer.cookie,
+        body: { ids: [dir.id], mode: 'reparse' },
+      })
+      expect(bulkReparse.status).toBe(200)
+      expect(bulkReparse.data?.value?.reindexed).toBe(1)
+
+      // #3: lastDirectorySync.error and directoryScan.lastPath are redacted across GET /bases,
+      //     GET /bases/:id/documents, GET /documents/:id, and listDocuments(baseId, true):
+      const basesRes = await call<Array<{ id: string; sourceInfo?: Array<{ sourcePath?: string; bound?: boolean; lastDirectorySync?: { error?: string } }> }>>(
+        'GET', '/bases', { cookie: syncer.cookie },
+      )
+      const srcInfo = basesRes.data?.value?.find(b => b.id === shared.id)?.sourceInfo?.[0]
+      expect(srcInfo?.sourcePath).toBeUndefined()
+      expect(srcInfo?.bound).toBe(true)
+      expect(srcInfo?.lastDirectorySync?.error).toBeUndefined()
+
+      const docsRes = await call<Array<{ id: string; sourcePath?: string; bound?: boolean; directoryScan?: { lastPath?: string }; lastDirectorySync?: { error?: string } }>>(
+        'GET', `/bases/${shared.id}/documents`, { cookie: syncer.cookie },
+      )
+      const dirSummary = docsRes.data?.value?.find(d => d.id === dir.id)
+      expect(dirSummary?.sourcePath).toBeUndefined()
+      expect(dirSummary?.bound).toBe(true)
+      expect(dirSummary?.directoryScan?.lastPath).toBeUndefined()
+      expect(dirSummary?.lastDirectorySync?.error).toBeUndefined()
+
+      const detailRes = await call<{ id: string; sourcePath?: string; bound?: boolean; lastDirectorySync?: { error?: string } }>(
+        'GET', `/documents/${dir.id}?includeChunks=false`, { cookie: syncer.cookie },
+      )
+      expect(detailRes.status).toBe(200)
+      expect(detailRes.data?.value?.sourcePath).toBeUndefined()
+      expect(detailRes.data?.value?.bound).toBe(true)
+      expect(detailRes.data?.value?.lastDirectorySync?.error).toBeUndefined()
+
+      const toolDocs = service.listDocuments(shared.id, true)
+      const toolDir = toolDocs.find(d => d.id === dir.id)
+      expect(toolDir?.sourcePath).toBeUndefined()
+      expect(toolDir?.directoryScan?.lastPath).toBeUndefined()
+      expect(toolDir?.lastDirectorySync?.error).toBeUndefined()
+      void child
+    } finally {
+      scansMap.delete(dir.id)
+    }
+  })
+})

@@ -8,7 +8,7 @@
 
 import { parseHtml } from './html-dom.js'
 import { epubOrder, officeOrder, presentationText, sharedCellStrings, worksheetText } from './office-reading.js'
-import { createPageToken, pageMarker } from './page-markers.js'
+import { createPageToken, pageMarker, releaseMarkedPageTokens, releasePageToken, stripPageMarkers } from './page-markers.js'
 import { parsePdfPagesInWorker, PdfParseUnavailable, pdfParseSignal } from './pdf-parse-client.js'
 import { decodeMarkup, decodeText } from './text-encoding.js'
 export { disposePdfParseWorker } from './pdf-parse-client.js'
@@ -334,12 +334,23 @@ async function parsePdf(buffer: Uint8Array, signal: AbortSignal, markPages = fal
     const avgLine = averageLineLength(text)
     if (avgLine >= 5) {
       if (markPages && pages && pages.length > 0) {
-        const token = createPageToken()
-        const marked = pages
-          .map((pageText, index) => pageText.trim().length > 0 ? `${pageMarker(index + 1, token)}\n${pageText.trim()}` : '')
-          .filter(Boolean)
-          .join('\n\n')
-        if (marked.length > 0) return marked
+        let token: string | undefined
+        try {
+          const marked = pages
+            .map((pageText, index) => {
+              const trimmed = pageText.trim()
+              if (trimmed.length === 0) return ''
+              token ??= createPageToken()
+              return `${pageMarker(index + 1, token)}\n${trimmed}`
+            })
+            .filter(Boolean)
+            .join('\n\n')
+          if (marked.length > 0) return marked
+          if (token !== undefined) releasePageToken(token)
+        } catch (error) {
+          if (token !== undefined) releasePageToken(token)
+          throw error
+        }
       }
       return text
     }
@@ -349,11 +360,33 @@ async function parsePdf(buffer: Uint8Array, signal: AbortSignal, markPages = fal
     } catch {
       // reassembly unavailable — fall through to OCR
     }
-    signal.throwIfAborted()
-    if (averageLineLength(reassembled) >= 12 && reassembled.trim().length > 0) return reassembled
+    {
+      let returned = false
+      try {
+        signal.throwIfAborted()
+        const plain = markPages ? stripPageMarkers(reassembled) : reassembled
+        if (averageLineLength(plain) >= 12 && plain.trim().length > 0) {
+          returned = true
+          return reassembled
+        }
+      } finally {
+        if (!returned && markPages && reassembled.length > 0) releaseMarkedPageTokens(reassembled)
+      }
+    }
     const recognized = await ocrFallback(buffer, signal, markPages)
-    signal.throwIfAborted()
-    if (recognized.trim().length > 0) return recognized
+    {
+      let returned = false
+      try {
+        signal.throwIfAborted()
+        const plain = markPages ? stripPageMarkers(recognized) : recognized
+        if (plain.trim().length > 0) {
+          returned = true
+          return recognized
+        }
+      } finally {
+        if (!returned && markPages && recognized.length > 0) releaseMarkedPageTokens(recognized)
+      }
+    }
     // anydoc as the last resort before the fragmented original.
     try {
       const anydoc = await loadAnydoc()
@@ -371,8 +404,17 @@ async function parsePdf(buffer: Uint8Array, signal: AbortSignal, markPages = fal
   // and preserves per-page boundaries for citation links.
   try {
     const layoutText = await extractTextWithLayout(buffer, markPages)
-    signal.throwIfAborted()
-    if (layoutText.trim().length > 0) return layoutText
+    let returned = false
+    try {
+      signal.throwIfAborted()
+      const plain = markPages ? stripPageMarkers(layoutText) : layoutText
+      if (plain.trim().length > 0) {
+        returned = true
+        return layoutText
+      }
+    } finally {
+      if (!returned && markPages && layoutText.length > 0) releaseMarkedPageTokens(layoutText)
+    }
   } catch {
     signal.throwIfAborted()
     // fall through to anydoc / OCR
@@ -398,8 +440,17 @@ async function parsePdf(buffer: Uint8Array, signal: AbortSignal, markPages = fal
     ocrReady = isOcrReady()
     if (ocrReady) {
       const recognized = await ocrPdfText(buffer, signal, undefined, undefined, { includePageMarkers: markPages })
-      signal.throwIfAborted()
-      if (recognized.trim().length > 0) return recognized
+      let returned = false
+      try {
+        signal.throwIfAborted()
+        const plain = markPages ? stripPageMarkers(recognized) : recognized
+        if (plain.trim().length > 0) {
+          returned = true
+          return recognized
+        }
+      } finally {
+        if (!returned && markPages && recognized.length > 0) releaseMarkedPageTokens(recognized)
+      }
     }
   } catch (error) {
     signal?.throwIfAborted()
