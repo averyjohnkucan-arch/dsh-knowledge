@@ -1518,3 +1518,268 @@ describe('Audit #4A regressions: server-path perms, sourcePath/job redaction, mu
     }
   })
 })
+
+describe('Audit #5A regressions: upload ACL/detachment, doc redaction, subtree/rescan ACLs, settings-only & masked probe (#1-#6)', () => {
+  it('blocks unchecked parentDirectoryId, restricted same-name collisions, source-bound replacement, and redacts mutation responses (#1, #2)', async () => {
+    const { service, call, login } = await startAdFixture()
+    const eng = await service.createBase({
+      name: 'Engineering',
+      config: { smb: { server: 'dc1.corp', share: 'Data', prefix: 'Engineering', localRoot: '/srv/kb', verifyFiles: 'open' } },
+    })
+    const store = (service as unknown as { store: import('../src/knowledge/store.js').Store }).store
+    const hash = createHash('sha256').update('z').digest('hex')
+
+    const deniedDir = await service.createDirectory(eng.id, 'SecretDir')
+    await store.putDocument({ ...store.getDocument(deniedDir.id)!, sourcePath: '/srv/kb/secret-dir' })
+    const secretFile = await service.addTextDocument({ baseId: eng.id, title: 'secret.txt', content: 'TOP SECRET PAYROLL' })
+    await store.putDocument({
+      ...store.getDocument(secretFile.id)!,
+      sourceType: 'file',
+      fileName: 'secret.txt',
+      sourcePath: '/srv/kb/secret.txt',
+      sourceHash: hash,
+      acl: [{ kind: 'group', principal: 'admins' }] as never,
+    })
+    const allowedBound = await service.addTextDocument({ baseId: eng.id, title: 'allowed.md', content: 'Allowed bound text' })
+    await store.putDocument({
+      ...store.getDocument(allowedBound.id)!,
+      sourceType: 'file',
+      fileName: 'allowed.md',
+      sourcePath: '/srv/kb/allowed.md',
+      sourceHash: hash,
+    })
+
+    const syncer = await login('syncer', 'syncer-password') // read + sync, allowed Engineering/allowed.md only
+    const payload = Buffer.from('attacker replacement content', 'utf8').toString('base64')
+
+    // #1a: Unchecked parentDirectoryId returns 404 across documents, files-batch, and directories:
+    expect((await call('POST', `/bases/${eng.id}/documents`, {
+      cookie: syncer.cookie,
+      body: { title: 'note.txt', content: 'hello', parentDirectoryId: deniedDir.id },
+    })).status).toBe(404)
+    expect((await call('POST', `/bases/${eng.id}/files-batch`, {
+      cookie: syncer.cookie,
+      body: { parentDirectoryId: deniedDir.id, conflict: 'detect', files: [{ fileName: 'a.txt' }] },
+    })).status).toBe(404)
+    expect((await call('POST', `/bases/${eng.id}/directories`, {
+      cookie: syncer.cookie,
+      body: { title: 'sub', parentDirectoryId: deniedDir.id },
+    })).status).toBe(404)
+
+    // #1b: Same-name collision with restricted secret.txt rejects keep/detect/replace with 403 and never leaks secret.txt:
+    for (const conflict of ['keep', 'detect', 'replace'] as const) {
+      const res = await call('POST', `/bases/${eng.id}/documents`, {
+        cookie: syncer.cookie,
+        body: { fileName: 'secret.txt', contentBase64: payload, conflict },
+      })
+      expect(res.status).toBe(403)
+      expect(res.text).not.toContain('TOP SECRET PAYROLL')
+      expect(res.text).not.toContain(secretFile.id)
+    }
+    expect((await call('POST', `/bases/${eng.id}/files-batch`, {
+      cookie: syncer.cookie,
+      body: { conflict: 'detect', files: [{ fileName: 'secret.txt' }] },
+    })).status).toBe(403)
+
+    // #1c: conflict=rename skips past restricted secret.txt without touching it:
+    const renamedUpload = await call<{ id: string; fileName?: string; rawText?: string; acl?: unknown }>(
+      'POST', `/bases/${eng.id}/documents`,
+      { cookie: syncer.cookie, body: { fileName: 'secret.txt', contentBase64: payload, conflict: 'rename' } },
+    )
+    expect(renamedUpload.status).toBe(200)
+    expect(renamedUpload.data?.value?.fileName).toBe('secret_1.txt')
+    expect(renamedUpload.data?.value?.id).not.toBe(secretFile.id)
+    expect(store.getDocument(secretFile.id)?.rawText).toBe('TOP SECRET PAYROLL')
+
+    // #1d: Non-settings sync user cannot detach/replace a source-bound file via conflict=replace:
+    expect((await call('POST', `/bases/${eng.id}/documents`, {
+      cookie: syncer.cookie,
+      body: { fileName: 'allowed.md', contentBase64: payload, conflict: 'replace' },
+    })).status).toBe(403)
+
+    // #2: Mutation endpoints redact internal fields (rawText, acl, sharePoint*, sourcePath) and preserve bound: true:
+    const textCreated = await call<Record<string, unknown>>('POST', `/bases/${eng.id}/documents`, {
+      cookie: syncer.cookie,
+      body: { title: 'clean.md', content: 'Clean text body' },
+    })
+    expect(textCreated.status).toBe(200)
+    expect(textCreated.data?.value?.rawText).toBeUndefined()
+    expect(textCreated.data?.value?.acl).toBeUndefined()
+
+    const patched = await call<Record<string, unknown>>('PATCH', `/documents/${allowedBound.id}`, {
+      cookie: syncer.cookie,
+      body: { title: 'allowed-renamed.md' },
+    })
+    expect(patched.status).toBe(200)
+    expect(patched.data?.value?.sourcePath).toBeUndefined()
+    expect(patched.data?.value?.bound).toBe(true)
+    expect(patched.data?.value?.rawText).toBeUndefined()
+  })
+
+  it('enforces descendant subtree ACLs, settings permission on host rescans, and full base access on base reindex (#3)', async () => {
+    const { service, call, login } = await startAdFixture()
+    const eng = await service.createBase({
+      name: 'Engineering',
+      config: { smb: { server: 'dc1.corp', share: 'Data', prefix: 'Engineering', localRoot: '/srv/kb', verifyFiles: 'open' } },
+    })
+    const store = (service as unknown as { store: import('../src/knowledge/store.js').Store }).store
+    const hash = createHash('sha256').update('z').digest('hex')
+
+    // Directory visible to syncer, containing one allowed child and one denied child:
+    const mixedDir = await service.createDirectory(eng.id, 'Mixed')
+    await store.putDocument({ ...store.getDocument(mixedDir.id)!, sourcePath: '/srv/kb' })
+    const allowedChild = await service.addTextDocument({ baseId: eng.id, title: 'allowed.md', content: 'Allowed text', parentDirectoryId: mixedDir.id })
+    const deniedChild = await service.addTextDocument({ baseId: eng.id, title: 'secret.md', content: 'Secret text', parentDirectoryId: mixedDir.id })
+    await store.putDocument({ ...store.getDocument(allowedChild.id)!, sourceType: 'file', sourcePath: '/srv/kb/allowed.md', sourceHash: hash })
+    await store.putDocument({ ...store.getDocument(deniedChild.id)!, sourceType: 'file', sourcePath: '/srv/kb/secret.md', sourceHash: hash })
+
+    // Shared base with a bound directory (full subtree accessible to syncer):
+    const shared = await service.createBase({ name: 'SharedBound', config: { shared: true } })
+    const boundDir = await service.createDirectory(shared.id, 'BoundRoot')
+    await store.putDocument({
+      ...store.getDocument(boundDir.id)!,
+      sourcePath: '/srv/shared-root',
+      lastDirectorySync: { startedAt: 1, finishedAt: 2, status: 'failed', created: 0, updated: 0, unchanged: 0, deleted: 0, failed: 1, error: 'ENOENT /srv/shared-root/secret.pdf' },
+    })
+
+    const syncer = await login('syncer', 'syncer-password')
+
+    // #3a: Subtree endpoints return 403 when directory has a denied descendant:
+    expect((await call('GET', `/documents/${mixedDir.id}/delete-impact`, { cookie: syncer.cookie })).status).toBe(403)
+    expect((await call('POST', '/documents/delete-impact', { cookie: syncer.cookie, body: { ids: [mixedDir.id] } })).status).toBe(403)
+    expect((await call('DELETE', `/documents/${mixedDir.id}?recursive=true`, { cookie: syncer.cookie })).status).toBe(403)
+    expect((await call('DELETE', '/documents', { cookie: syncer.cookie, body: { ids: [mixedDir.id], recursive: true } })).status).toBe(403)
+    expect((await call('POST', `/documents/${mixedDir.id}/reindex`, { cookie: syncer.cookie, body: {} })).status).toBe(403)
+    expect((await call('POST', '/documents/reindex', { cookie: syncer.cookie, body: { ids: [mixedDir.id] } })).status).toBe(403)
+    expect(store.getDocument(deniedChild.id)).toBeDefined()
+
+    // #3b: Non-settings 'sync' user gets 403 on host-filesystem rescan & disk-rescan reindex even on accessible bound dir:
+    expect((await call('POST', `/documents/${boundDir.id}/rescan`, { cookie: syncer.cookie, body: {} })).status).toBe(403)
+    expect((await call('POST', `/documents/${boundDir.id}/reindex`, { cookie: syncer.cookie, body: {} })).status).toBe(403)
+    expect((await call('POST', '/documents/reindex', { cookie: syncer.cookie, body: { ids: [boundDir.id] } })).status).toBe(403)
+
+    // #3c: GET /documents/:id/rescan redacts last.error for non-settings users:
+    const rescanView = await call<{ last?: { error?: string } }>('GET', `/documents/${boundDir.id}/rescan`, { cookie: syncer.cookie })
+    expect(rescanView.status).toBe(200)
+    expect(rescanView.data?.value?.last?.error).toBeUndefined()
+
+    // #3d: POST /bases/:id/reindex requires full base access, and GET /reindex/:jobId + /pipeline clear reindex current/errors:
+    expect((await call('POST', `/bases/${eng.id}/reindex`, { cookie: syncer.cookie, body: {} })).status).toBe(403)
+    const jobsMap = (service as unknown as { jobs: Map<string, any> }).jobs
+    jobsMap.set('reindex-job-1', {
+      jobId: 'reindex-job-1',
+      baseId: eng.id,
+      kind: 'reindex',
+      cancelled: false,
+      imported: 1,
+      skipped: 0,
+      total: 2,
+      current: 'secret.md',
+      errors: [{ file: 'secret.md', error: 'parse failed on secret.md' }],
+      done: false,
+      startedAt: Date.now(),
+      attemptStartedAt: Date.now(),
+    })
+    const syncerReindex = await call<{ current: string; errors: unknown[] }>('GET', '/reindex/reindex-job-1', { cookie: syncer.cookie })
+    expect(syncerReindex.status).toBe(200)
+    expect(syncerReindex.data?.value?.current).toBe('')
+    expect(syncerReindex.data?.value?.errors).toEqual([])
+    const syncerPipe = await call<{ reindex: { current: string; errors: unknown[] } | null }>('GET', `/pipeline?baseId=${eng.id}`, { cookie: syncer.cookie })
+    expect(syncerPipe.data?.value?.reindex?.current).toBe('')
+    expect(syncerPipe.data?.value?.reindex?.errors).toEqual([])
+  })
+
+  it('allows settings-only admins on read-only model discovery/probe & import-directory, separates settings vs sync, and falls back on masked empty apiKey (#4, #5, #6)', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'kb-audit-5a-'))
+    cleanups.push(() => rm(root, { recursive: true, force: true }))
+    const usersFile = join(root, 'users.json')
+    const policyFile = join(root, 'policy.json')
+    await writeFile(usersFile, JSON.stringify({
+      users: {
+        setter: { password: 'setter-password', groups: ['KB-Readers', 'KB-Settings'], paths: ['**'] },
+      },
+    }))
+    await writeFile(policyFile, JSON.stringify({
+      read: ['KB-Readers'],
+      settings: ['KB-Settings'],
+      sync: ['KB-Syncers'],
+      models: ['KB-Modelers'],
+      policy: ['KB-Admins'],
+    }))
+
+    // Local stub OpenAI embedding server to capture Authorization header on probe:
+    let seenAuth: string | undefined
+    const embedSrv = createServer((req, res) => {
+      seenAuth = req.headers.authorization
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ data: [{ index: 0, embedding: [0.1, 0.2, 0.3, 0.4] }] }))
+    })
+    await new Promise<void>(resolve => embedSrv.listen(0, '127.0.0.1', resolve))
+    const embedPort = (embedSrv.address() as { port: number }).port
+    cleanups.push(() => new Promise<void>(resolve => { embedSrv.close(() => resolve()); embedSrv.closeAllConnections() }))
+
+    const ctx = new Context()
+    ctx.provide('webServer', { host: '127.0.0.1', register: () => () => {} })
+    ctx.provide('storageDomain', { open: async () => fakeDomain() })
+    const fiber = await ctx.plugin(KnowledgeService, {
+      ...Config({} as Config),
+      embeddingProvider: 'openai',
+      embeddingBaseUrl: `http://127.0.0.1:${embedPort}/v1`,
+      embeddingModel: 'text-embedding-3-small',
+      embeddingApiKey: 'sk-stored-secret-key',
+      chunkStorePath: join(root, 'chunks.sqlite'),
+      authMode: 'ad',
+      adBackend: 'mock',
+      adMockFile: usersFile,
+      adGroupPolicyFile: policyFile,
+    })
+    const service = ctx.get('knowledge') as KnowledgeService
+    await service.whenReady()
+    const route = knowledgeRoute(service)
+    if (route.kind !== 'prefix') throw new Error('Expected prefix route')
+    const srv = createServer((req, res) => { void route.handler(req, res) })
+    await new Promise<void>(resolve => srv.listen(0, '127.0.0.1', resolve))
+    const port = (srv.address() as { port: number }).port
+    cleanups.push(async () => {
+      await new Promise<void>(resolve => { srv.close(() => resolve()); srv.closeAllConnections() })
+      await fiber.dispose()
+    })
+
+    const loginRes = await fetch(`http://127.0.0.1:${port}/knowledge/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: 'setter', password: 'setter-password' }),
+    })
+    expect(loginRes.status).toBe(200)
+    const cookie = loginRes.headers.getSetCookie().find(h => h.startsWith('dsh_kb_session='))?.split(';')[0] ?? ''
+
+    // #4: 'settings'-only admin succeeds on read-only model discovery & dimension probe:
+    expect((await fetch(`http://127.0.0.1:${port}/knowledge/model-suggestions`, { headers: { cookie } })).status).toBe(200)
+    expect((await fetch(`http://127.0.0.1:${port}/knowledge/local-models`, { headers: { cookie } })).status).toBe(200)
+    // And still gets 403 on model mutations (requires 'models'):
+    expect((await fetch(`http://127.0.0.1:${port}/knowledge/ocr/install`, { method: 'POST', headers: { cookie, 'content-type': 'application/json' }, body: '{}' })).status).toBe(403)
+    expect((await fetch(`http://127.0.0.1:${port}/knowledge/local-ollama/pull`, { method: 'POST', headers: { cookie, 'content-type': 'application/json' }, body: JSON.stringify({ model: 'x' }) })).status).toBe(403)
+
+    // #4 & #5: 'settings'-only admin probing with masked empty apiKey: '' reuses stored embeddingApiKey on the SAME endpoint:
+    const probeRes = await fetch(`http://127.0.0.1:${port}/knowledge/probe-embedding-dimensions`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ provider: 'openai', baseUrl: `http://127.0.0.1:${embedPort}/v1`, model: 'text-embedding-3-large', apiKey: '' }),
+    })
+    expect(probeRes.status).toBe(200)
+    expect(seenAuth).toBe('Bearer sk-stored-secret-key')
+
+    // #6: 'settings'-only admin can poll import-directory jobs, AND /pipeline sets canRepair=false without 'sync':
+    const base = await service.createBase({ name: 'Ops', config: { shared: true } })
+    const jobsMap = (service as unknown as { jobs: Map<string, any> }).jobs
+    jobsMap.set('imp-1', {
+      jobId: 'imp-1', baseId: base.id, kind: 'directory', cancelled: false, imported: 0, skipped: 0, total: 1,
+      current: '/srv/ops/a.md', errors: [], done: false, startedAt: Date.now(), attemptStartedAt: Date.now(),
+    })
+    expect((await fetch(`http://127.0.0.1:${port}/knowledge/import-directory/imp-1`, { headers: { cookie } })).status).toBe(200)
+    const pipeRes = await fetch(`http://127.0.0.1:${port}/knowledge/pipeline?baseId=${base.id}`, { headers: { cookie } })
+    expect(pipeRes.status).toBe(200)
+    const pipeJson = await pipeRes.json() as { ok: boolean; value: { embedding: { canRepair: boolean } } }
+    expect(pipeJson.value.embedding.canRepair).toBe(false)
+  })
+})

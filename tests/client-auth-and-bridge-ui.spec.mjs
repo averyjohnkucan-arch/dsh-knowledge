@@ -504,8 +504,8 @@ describe('Client UI Audit #2A regressions (#1, #2, #3, #4, #7, #8)', () => {
     const { window } = dom
     const { document } = window
     try {
-      // Audit #4A #1: DirectorySyncControls shows Rescan for 'sync' user when bound=true & sourcePath is redacted,
-      // while hiding Bind & Interval controls when canConfigure=false:
+      // Audit #5A #3: DirectorySyncControls shows Rescan for 'settings' admin even when sourcePath is redacted (bound=true),
+      // and hides Rescan/Bind/Interval for non-'settings' sync users:
       const onScan = vi.fn()
       window.mountDirectorySyncControls({
         source: { sourceId: 'dir-1', kind: 'directory', text: 'contracts', bound: true },
@@ -513,12 +513,42 @@ describe('Client UI Audit #2A regressions (#1, #2, #3, #4, #7, #8)', () => {
         canConfigure: false,
         onScan,
       })
-      const buttons = [...document.querySelectorAll('button')]
-      expect(buttons).toHaveLength(1)
-      expect(buttons[0].textContent).toContain('Rescan')
-      buttons[0].click()
-      expect(onScan).toHaveBeenCalledTimes(1)
+      expect([...document.querySelectorAll('button')]).toHaveLength(0)
       expect(document.querySelector('select')).toBeNull()
+      window.unmountTest()
+
+      window.mountDirectorySyncControls({
+        source: { sourceId: 'dir-1', kind: 'directory', text: 'contracts', bound: true },
+        canSync: false,
+        canConfigure: true,
+        onScan,
+      })
+      const adminButtons = [...document.querySelectorAll('button')]
+      expect(adminButtons.some(b => b.textContent?.includes('Rescan'))).toBe(true)
+      adminButtons.find(b => b.textContent?.includes('Rescan')).click()
+      expect(onScan).toHaveBeenCalledTimes(1)
+      window.unmountTest()
+
+      // Audit #5A #6: 'settings'-only user in KnowledgePanel is NOT conflated with 'sync' (no Add Source button):
+      window.mountKnowledgePanel({
+        authStatus: async () => ({
+          mode: 'ad', signedIn: true, canConfigure: true, bootstrap: false,
+          user: { id: 'setter', name: 'Setter', kind: 'ad', groups: [], permissions: ['read', 'settings'] },
+        }),
+        getConfig: async () => ({
+          embeddingProvider: 'none', embeddingBaseUrl: '', embeddingModel: '', embeddingApiKey: '',
+          searchMode: 'lexical', autoRetrieve: false,
+        }),
+        listBases: async () => [{ id: 'b1', name: 'Ops', description: '', documentCount: 0, storedDocCount: 0, chunkCount: 0, charCount: 0, tokenCount: 0, createdAt: 1, updatedAt: 1 }],
+        listGroups: async () => [],
+        getStats: async () => ({ documentCount: 0, storedDocCount: 0, chunkCount: 0, charCount: 0, tokenCount: 0, embedded: false }),
+        listDocuments: async () => [],
+        documentPage: async () => ({ page: 0, count: 0, total: 0, scheduled: false, scans: [], active: [], importing: [], documents: [], context: [], failed: [] }),
+        listLocalModels: async () => [],
+        getLocalModelStatus: async () => null,
+      })
+      await flush()
+      expect(document.querySelector('.kb-add-source')).toBeNull()
       window.unmountTest()
 
       // Audit #4A #6a: 'models'-only user (canModels=true, canConfigure=false) never calls getConfig or MinerU,

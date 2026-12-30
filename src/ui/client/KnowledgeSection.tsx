@@ -398,7 +398,7 @@ function KnowledgeWorkspace(props: {
   const titlebarInset = useSyncExternalStore(subscribeTitlebarInset, getTitlebarInset, () => 0)
   const { api, t, onClose, auth, onSignOut } = props
   const canConfigure = auth.mode === 'none' || auth.canConfigure === true || Boolean(auth.user?.permissions.includes('settings'))
-  const canSync = auth.mode === 'none' || Boolean(auth.user?.permissions.includes('sync') || auth.user?.permissions.includes('settings'))
+  const canSync = auth.mode === 'none' || Boolean(auth.user?.permissions.includes('sync'))
   const panelRef = useRef<HTMLDivElement>(null)
   const mainRef = useRef<HTMLElement>(null)
   const tableRef = useRef<HTMLDivElement>(null)
@@ -1190,10 +1190,14 @@ function KnowledgeWorkspace(props: {
   }, [t])
 
   const reindexDoc = useCallback(async (doc: DocumentSummary, mode?: 'reparse' | 'rechunk'): Promise<void> => {
-    if (doc.sourceType === 'directory' && Boolean(doc.bound ?? doc.sourcePath !== undefined) && mode === undefined) {
+    const isBound = Boolean(doc.bound ?? doc.sourcePath !== undefined)
+    if (canConfigure && doc.sourceType === 'directory' && isBound && mode === undefined) {
       await run(() => requestDirectoryRescan(doc))
       return
     }
+    const effectiveMode = !canConfigure && doc.sourceType === 'directory' && isBound && mode === undefined
+      ? 'reparse'
+      : mode
     // Optimistic: mark the folder and its WHOLE subtree (all nesting levels)
     // as processing immediately — a fast reindex would otherwise finish
     // before any poll observes it, leaving deep folders/files on 'ready'.
@@ -1205,7 +1209,7 @@ function KnowledgeWorkspace(props: {
     // reindex job reports progress continuously).
     setPollKick(kick => kick + 1)
     await run(async () => {
-      const result = await api.reindexDocument(doc.id, mode)
+      const result = await api.reindexDocument(doc.id, effectiveMode)
       // A directory rescan reports per-file outcomes: without them a rescan whose
       // files all failed still showed the green "reindexed" toast (issue #20).
       if (result.sync !== undefined) notifySync(`${t('reindexDone')}: ${doc.title}`, result.sync)
@@ -1217,7 +1221,7 @@ function KnowledgeWorkspace(props: {
       for (const id of optimisticIds) next.delete(id)
       return next
     })
-  }, [api, run, reloadDocuments, notify, notifySync, t, collectSubtreeIds, requestDirectoryRescan])
+  }, [api, canConfigure, run, reloadDocuments, notify, notifySync, t, collectSubtreeIds, requestDirectoryRescan])
 
   const refreshUrlDoc = useCallback(async (doc: DocumentSummary): Promise<void> => {
     await run(async () => {
@@ -1332,7 +1336,9 @@ function KnowledgeWorkspace(props: {
     }
     const rootIds = new Set(outermostSelectedIds(reindexable.map(doc => doc.id)))
     const roots = reindexable.filter(doc => rootIds.has(doc.id))
-    const bound = roots.filter(doc => doc.sourceType === 'directory' && Boolean(doc.bound ?? doc.sourcePath !== undefined))
+    const bound = canConfigure
+      ? roots.filter(doc => doc.sourceType === 'directory' && Boolean(doc.bound ?? doc.sourcePath !== undefined))
+      : []
     const queuedIds = new Set(bound.map(doc => doc.id))
     const ordinary = roots.filter(doc => !queuedIds.has(doc.id))
     const optimisticIds = collectSubtreeIds(ordinary.map(doc => doc.id))
@@ -1367,7 +1373,7 @@ function KnowledgeWorkspace(props: {
       for (const id of optimisticIds) next.delete(id)
       return next
     })
-  }, [api, run, reloadDocuments, notify, checkedDocs, t, collectSubtreeIds, outermostSelectedIds, requestDirectoryRescan])
+  }, [api, canConfigure, run, reloadDocuments, notify, checkedDocs, t, collectSubtreeIds, outermostSelectedIds, requestDirectoryRescan])
 
   const bulkDelete = useCallback(async (ids: string[], recursive = false): Promise<void> => {
     // Keep the exact IDs the user confirmed. Selection may change while the
@@ -1499,7 +1505,7 @@ function KnowledgeWorkspace(props: {
       return [
         { key: 'open', label: t('openFolder'), icon: <IconFolderOpen size={14} />, onSelect: () => drillIntoDirectory(doc.id) },
         ...(canSync ? [
-          { key: 'reindex', label: t(isBound ? 'directoryRescan' : 'reindexButton'), icon: <IconRefresh size={14} />, onSelect: () => void reindexDoc(doc) },
+          { key: 'reindex', label: t(canConfigure && isBound ? 'directoryRescan' : 'reindexButton'), icon: <IconRefresh size={14} />, onSelect: () => void reindexDoc(doc) },
           ...(canConfigure && doc.parentDirectoryId === undefined ? [{ key: 'bind-source', label: t(isBound ? 'sourcePathEdit' : 'directoryBind'),
             onSelect: () => promptForSourcePath({ sourceId: doc.id, kind: 'directory', text: doc.title, sourcePath: doc.sourcePath, ...(isBound ? { bound: true } : {}) }) }] : []),
           ...(canConfigure && doc.parentDirectoryId === undefined && isBound ? [{ key: 'sync-interval', label: t('directorySyncInterval'), children: [0, 5, 15, 60].map(minutes => ({
@@ -1781,12 +1787,14 @@ function KnowledgeWorkspace(props: {
                           : localModelStatus.status === 'error'
                             ? ` · ${t('localModelErrorTitle')}`
                             : ` · ${t('localModelNotReadyTitle')}`}
-                        <button
-                          style={{ color: C.accent, cursor: 'pointer', background: 'none', border: 'none', fontSize: 11, padding: '0 2px', textDecoration: 'underline' }}
-                          onClick={() => setRagOpen(true)}
-                        >
-                          {t('goToSettings')}
-                        </button>
+                        {canConfigure && (
+                          <button
+                            style={{ color: C.accent, cursor: 'pointer', background: 'none', border: 'none', fontSize: 11, padding: '0 2px', textDecoration: 'underline' }}
+                            onClick={() => setRagOpen(true)}
+                          >
+                            {t('goToSettings')}
+                          </button>
+                        )}
                       </span>
                     )}
                     {count === 0

@@ -142,9 +142,13 @@ async function handleRequest(service: KnowledgeService, req: IncomingMessage, re
     if (mode !== 'none') {
       user = service.auth?.authenticate?.(req)
       if (user === undefined) throw new AuthError(401, 'unauthorized', 'Sign in to continue')
-      const permission = requiredPermission(method, segments)
-      if (permission !== undefined && !user.permissions.includes(permission)) {
-        throw new AuthError(403, 'forbidden', `Your account lacks the "${permission}" permission`)
+      const required = requiredPermission(method, segments)
+      if (required !== undefined) {
+        const allowed = Array.isArray(required) ? required : [required]
+        if (!allowed.some(permission => user!.permissions.includes(permission))) {
+          const label = allowed.map(permission => `"${permission}"`).join(' or ')
+          throw new AuthError(403, 'forbidden', `Your account lacks the ${label} permission`)
+        }
       }
     }
 
@@ -632,36 +636,49 @@ async function route(
     const snapshot = service.pipelineSnapshot(baseId)
     if (authMode === 'none') return snapshot
     const isAdmin = user?.permissions.includes('settings') === true
-    const canSync = isAdmin || user?.permissions.includes('sync') === true
+    const hasSync = user?.permissions.includes('sync') === true
     let active = snapshot.active
     if (active.length > 0 && service.filterDocumentIds) {
       const allowed = await service.filterDocumentIds(user, active.map(item => item.documentId), searchSignal)
       active = active.filter(item => allowed.has(item.documentId))
     }
-    if (isAdmin) return { ...snapshot, active }
-    const redactSyncJob = <T extends { current: string; errors: unknown[]; warnings?: unknown }>(job: T | null) => {
+    const fullAccess = isAdmin && (service.hasFullBaseAccess ? await service.hasFullBaseAccess(user, baseId, searchSignal) : true)
+    const baseCanRepair = (snapshot.embedding as { canRepair?: boolean }).canRepair ?? true
+    const embedding = { ...snapshot.embedding, canRepair: Boolean(baseCanRepair && hasSync) }
+    if (fullAccess) return { ...snapshot, embedding, active }
+    const redactSyncImport = <T extends { current: string; errors: unknown[]; warnings?: unknown }>(job: T | null) => {
       if (job === null) return null
       const { warnings: _w, ...rest } = job
       return { ...rest, current: safePathBasename(job.current), errors: [] }
     }
-    if (canSync) {
+    const redactPrivateJob = <T extends { current: string; errors: unknown[]; warnings?: unknown; jobId?: string }>(job: T | null, keepJobId: boolean) => {
+      if (job === null) return null
+      const { warnings: _w, jobId, ...rest } = job
+      return { ...rest, ...(keepJobId && jobId !== undefined ? { jobId } : {}), current: '', errors: [] }
+    }
+    if (isAdmin) {
       return {
         ...snapshot,
-        import: redactSyncJob(snapshot.import),
-        reindex: redactSyncJob(snapshot.reindex),
+        import: snapshot.import,
+        reindex: redactPrivateJob(snapshot.reindex, hasSync),
+        embedding,
         active,
       }
     }
-    const redactJob = <T extends { current: string; errors: unknown[]; warnings?: unknown; jobId?: string }>(job: T | null) => {
-      if (job === null) return null
-      const { warnings: _w, jobId: _id, ...rest } = job
-      return { ...rest, current: '', errors: [] }
+    if (hasSync) {
+      return {
+        ...snapshot,
+        import: redactSyncImport(snapshot.import),
+        reindex: redactPrivateJob(snapshot.reindex, true),
+        embedding,
+        active,
+      }
     }
     return {
       ...snapshot,
-      import: redactJob(snapshot.import),
-      reindex: redactJob(snapshot.reindex),
-      embedding: { ...snapshot.embedding, canRepair: false },
+      import: redactPrivateJob(snapshot.import, false),
+      reindex: redactPrivateJob(snapshot.reindex, false),
+      embedding,
       active,
     }
   }
@@ -728,8 +745,13 @@ async function route(
       }
     }
     if (method === 'GET') {
-      if (job && authMode !== 'none' && user?.permissions.includes('settings') !== true) {
-        return redactJobForNonAdmin(job)
+      if (job && authMode !== 'none') {
+        const fullAccess = user?.permissions.includes('settings') === true
+          && (service.hasFullBaseAccess ? await service.hasFullBaseAccess(user, job.baseId, searchSignal) : true)
+        if (!fullAccess) {
+          const { warnings: _w, ...rest } = job as typeof job & { warnings?: unknown }
+          return { ...rest, current: '', errors: [] }
+        }
       }
       return job
     }
@@ -829,7 +851,9 @@ async function route(
           ? service.documentPageFor(user, baseId, pageRequest, searchSignal)
           : service.documentPage(baseId, pageRequest)
       }
-      if (segments[2] === 'reindex' && method === 'POST') return service.startReindexBase(baseId)
+      if (segments[2] === 'reindex' && method === 'POST') {
+        return service.startReindexBase(baseId, authMode !== 'none' ? (user ?? null) : undefined, searchSignal)
+      }
       if (segments[2] === 'files-batch' && method === 'POST') {
         const bodyRequest = body as Partial<AddFilesRequest>
         // A malformed body is a client mistake, not a missing endpoint: returning
@@ -838,6 +862,8 @@ async function route(
         if (!Array.isArray(bodyRequest.files)) {
           throw new InvalidRequestError('files-batch requires a "files" array')
         }
+        const parentDirectoryId = typeof bodyRequest.parentDirectoryId === 'string' ? bodyRequest.parentDirectoryId : undefined
+        await assertParentDirectoryAccess(service, authMode, user, parentDirectoryId, searchSignal)
         return service.addFiles({
           baseId,
           files: bodyRequest.files
@@ -850,8 +876,8 @@ async function route(
           ...(bodyRequest.conflict === 'rename' || bodyRequest.conflict === 'replace' || bodyRequest.conflict === 'detect'
             ? { conflict: bodyRequest.conflict }
             : {}),
-          ...(typeof bodyRequest.parentDirectoryId === 'string' ? { parentDirectoryId: bodyRequest.parentDirectoryId } : {}),
-        })
+          ...(parentDirectoryId !== undefined ? { parentDirectoryId } : {}),
+        }, authMode !== 'none' ? (user ?? null) : undefined, searchSignal)
       }
       if (segments[2] === 'restore' && method === 'POST') {
         if (body.config !== undefined && (typeof body.config !== 'object' || body.config === null || Array.isArray(body.config))) {
@@ -885,26 +911,32 @@ async function route(
         )
       }
       if (segments[2] === 'directories' && method === 'POST') {
-        return service.createDirectory(
+        const parentDirectoryId = typeof body.parentDirectoryId === 'string' ? body.parentDirectoryId : undefined
+        await assertParentDirectoryAccess(service, authMode, user, parentDirectoryId, searchSignal)
+        const created = await service.createDirectory(
           baseId,
           typeof body.title === 'string' ? body.title : 'directory',
-          typeof body.parentDirectoryId === 'string' ? body.parentDirectoryId : undefined,
+          parentDirectoryId,
         )
+        return redactDocumentResponse(created, user, authMode)
       }
       if (segments[2] === 'documents') {
         if (method === 'POST') {
+          const parentDirectoryId = typeof body.parentDirectoryId === 'string' ? body.parentDirectoryId : undefined
+          await assertParentDirectoryAccess(service, authMode, user, parentDirectoryId, searchSignal)
           if (typeof body.url === 'string') {
-            return service.addUrlDocument({
+            const added = await service.addUrlDocument({
               baseId,
               url: body.url,
               ...(typeof body.title === 'string' ? { title: body.title } : {}),
-              ...(typeof body.parentDirectoryId === 'string' ? { parentDirectoryId: body.parentDirectoryId } : {}),
+              ...(parentDirectoryId !== undefined ? { parentDirectoryId } : {}),
             } satisfies ImportUrlRequest)
+            return redactDocumentResponse(added, user, authMode)
           }
           const request = body as Partial<AddTextDocumentRequest & AddFileDocumentRequest>
           if (typeof request.contentBase64 === 'string') {
             const conflict = body.conflict
-            return service.addFileDocument({
+            const added = await service.addFileDocument({
               baseId,
               fileName: typeof body.fileName === 'string' ? body.fileName : 'document',
               ...(typeof body.mimeType === 'string' ? { mimeType: body.mimeType } : {}),
@@ -912,16 +944,18 @@ async function route(
               ...(conflict === 'keep' || conflict === 'replace' || conflict === 'rename' || conflict === 'detect'
                 ? { conflict: conflict as 'keep' | 'replace' | 'rename' | 'detect' }
                 : {}),
-              ...(typeof body.parentDirectoryId === 'string' ? { parentDirectoryId: body.parentDirectoryId } : {}),
+              ...(parentDirectoryId !== undefined ? { parentDirectoryId } : {}),
               contentBase64: request.contentBase64,
-            })
+            }, authMode !== 'none' ? (user ?? null) : undefined, searchSignal)
+            return redactDocumentResponse(added, user, authMode)
           }
-          return service.addTextDocument({
+          const added = await service.addTextDocument({
             baseId,
             title: typeof body.title === 'string' ? body.title : 'untitled',
             content: typeof body.content === 'string' ? body.content : '',
-            ...(typeof body.parentDirectoryId === 'string' ? { parentDirectoryId: body.parentDirectoryId } : {}),
+            ...(parentDirectoryId !== undefined ? { parentDirectoryId } : {}),
           })
+          return redactDocumentResponse(added, user, authMode)
         }
       }
     }
@@ -933,12 +967,8 @@ async function route(
     if (segments.length === 1) {
       if (method === 'DELETE') {
         const ids = readIds(body)
-        if (authMode !== 'none' && service.canAccessDocument) {
-          for (const id of ids) {
-            if (!await service.canAccessDocument(user, id, searchSignal)) {
-              throw new NotFoundError(`document not found: ${id}`)
-            }
-          }
+        if (authMode !== 'none') {
+          await service.assertSubtreeAccess(user, ids, searchSignal)
         }
         return service.deleteDocuments(ids, readDeleteOptions(body))
       }
@@ -946,22 +976,17 @@ async function route(
     }
     if (segments.length === 2 && segments[1] === 'delete-impact' && method === 'POST') {
       const ids = readIds(body)
-      if (authMode !== 'none' && service.canAccessDocument) {
-        for (const id of ids) {
-          if (!await service.canAccessDocument(user, id, searchSignal)) {
-            throw new NotFoundError(`document not found: ${id}`)
-          }
-        }
+      if (authMode !== 'none') {
+        await service.assertSubtreeAccess(user, ids, searchSignal)
       }
       return service.getDeleteImpacts(ids)
     }
     if (segments.length === 2 && segments[1] === 'reindex' && method === 'POST') {
       const ids = readIds(body)
-      if (authMode !== 'none' && service.canAccessDocument) {
-        for (const id of ids) {
-          if (!await service.canAccessDocument(user, id, searchSignal)) {
-            throw new NotFoundError(`document not found: ${id}`)
-          }
+      if (authMode !== 'none') {
+        await service.assertSubtreeAccess(user, ids, searchSignal)
+        if (user?.permissions.includes('settings') !== true && service.hasBoundDirectoryInSubtree(ids)) {
+          throw new AuthError(403, 'forbidden', 'Host filesystem directory rescan requires the settings permission')
         }
       }
       return service.reindexDocuments(ids)
@@ -1003,8 +1028,14 @@ async function route(
           ? service.getDocumentFor(user, documentId, opts, searchSignal)
           : service.getDocument(documentId, opts)
       }
-      if (method === 'PATCH') return service.renameDocument(documentId, typeof body.title === 'string' ? body.title : '')
+      if (method === 'PATCH') {
+        const renamed = await service.renameDocument(documentId, typeof body.title === 'string' ? body.title : '')
+        return redactDocumentResponse(renamed, user, authMode)
+      }
       if (method === 'DELETE') {
+        if (authMode !== 'none') {
+          await service.assertSubtreeAccess(user, [documentId], searchSignal)
+        }
         return service.deleteDocument(documentId, readDeleteOptions(body, query.get('recursive') === 'true'))
           .then(() => ({ deleted: true }))
       }
@@ -1030,7 +1061,15 @@ async function route(
       }
       if (segments[2] === 'reindex' && method === 'POST') {
         if (body.mode !== undefined && body.mode !== 'reparse' && body.mode !== 'rechunk') throw new InvalidRequestError('mode must be reparse or rechunk')
-        return service.reindexDocument(documentId, { mode: body.mode as 'reparse' | 'rechunk' | undefined })
+        if (authMode !== 'none') {
+          await service.assertSubtreeAccess(user, [documentId], searchSignal)
+          if (body.mode === undefined && user?.permissions.includes('settings') !== true
+            && service.hasBoundDirectoryInSubtree([documentId])) {
+            throw new AuthError(403, 'forbidden', 'Host filesystem directory rescan requires the settings permission')
+          }
+        }
+        const reindexed = await service.reindexDocument(documentId, { mode: body.mode as 'reparse' | 'rechunk' | undefined })
+        return redactDocumentResponse(reindexed, user, authMode)
       }
       if (segments[2] === 'sync-settings' && method === 'PUT') {
         if (typeof body.intervalMinutes !== 'number' || ![0, 5, 15, 60].includes(body.intervalMinutes)) {
@@ -1039,15 +1078,25 @@ async function route(
         return service.setDirectorySyncInterval(documentId, body.intervalMinutes)
       }
       if (segments[2] === 'rescan') {
-        if (method === 'GET') return service.getDirectoryRescan(documentId)
+        if (method === 'GET') {
+          return redactRescanSnapshot(service.getDirectoryRescan(documentId), user, authMode)
+        }
         if (method === 'POST') {
+          if (authMode !== 'none') {
+            await service.assertSubtreeAccess(user, [documentId], searchSignal)
+          }
           if (body.runId !== undefined && (typeof body.runId !== 'string' || body.runId.length === 0 || body.runId.length > 128)) {
             throw new InvalidRequestError('runId must be a non-empty string of at most 128 characters')
           }
-          return service.startDirectoryRescan(documentId, body.runId as string | undefined)
+          return redactRescanSnapshot(service.startDirectoryRescan(documentId, body.runId as string | undefined), user, authMode)
         }
       }
-      if (segments[2] === 'delete-impact' && method === 'GET') return service.getDeleteImpact(documentId)
+      if (segments[2] === 'delete-impact' && method === 'GET') {
+        if (authMode !== 'none') {
+          await service.assertSubtreeAccess(user, [documentId], searchSignal)
+        }
+        return service.getDeleteImpact(documentId)
+      }
       if (segments[2] === 'refresh' && method === 'POST') return service.refreshUrlDocument(documentId)
       if (segments[2] === 'text-window' && method === 'GET') {
         const before = strictIntQuery(query, 'before', 0, Number.MAX_SAFE_INTEGER)
@@ -1289,15 +1338,99 @@ async function withModelEndpoint<T>(
   return await run(url.toString())
 }
 
-function requiredPermission(method: string, segments: string[]): Permission | undefined {
+async function assertParentDirectoryAccess(
+  service: KnowledgeService,
+  authMode: AuthMode,
+  user: SessionUser | undefined,
+  parentDirectoryId: string | undefined,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  if (authMode === 'none' || parentDirectoryId === undefined) return
+  if (service.canAccessDocument && !await service.canAccessDocument(user, parentDirectoryId, signal, true)) {
+    throw new NotFoundError(`document not found: ${parentDirectoryId}`)
+  }
+}
+
+const INTERNAL_DOC_RESPONSE_KEYS = new Set([
+  'acl',
+  'pendingSourceChildren',
+  'relocationRoots',
+  'sharePointDriveId',
+  'sharePointSiteId',
+  'sharePointItemId',
+  'sharePointETag',
+  'sharePointReconciled',
+  'sharePointReconciliation',
+  'sharePointWithheld',
+  'sharePointPath',
+  'sharePointContentUpdatedAt',
+  'graphPublicationPending',
+  'rawText',
+])
+
+function redactDocumentResponse<T extends object>(
+  value: T,
+  user: SessionUser | undefined,
+  authMode: AuthMode,
+): Record<string, unknown> | T {
+  if (authMode === 'none') return value
+  const isAdmin = user?.permissions.includes('settings') === true
+  const out: Record<string, unknown> = {}
+  const record = value as Record<string, unknown>
+  for (const [key, entry] of Object.entries(record)) {
+    if (INTERNAL_DOC_RESPONSE_KEYS.has(key)) continue
+    if (key === 'sourcePath' && !isAdmin) {
+      if (entry !== undefined) out.bound = true
+      continue
+    }
+    if (key === 'sync' && !isAdmin && entry && typeof entry === 'object') {
+      const syncObj = entry as Record<string, unknown>
+      out.sync = { ...syncObj, items: [] }
+      continue
+    }
+    if (key === 'lastDirectorySync' && !isAdmin && entry && typeof entry === 'object') {
+      const { error: _err, ...safeRun } = entry as Record<string, unknown>
+      out.lastDirectorySync = safeRun
+      continue
+    }
+    out[key] = entry
+  }
+  if (record.sourcePath !== undefined && isAdmin) out.bound = true
+  return out
+}
+
+function redactRescanSnapshot<T extends { active?: { lastPath?: string }; last?: { error?: string } }>(
+  snapshot: T,
+  user: SessionUser | undefined,
+  authMode: AuthMode,
+): T {
+  if (authMode === 'none' || user?.permissions.includes('settings') === true) return snapshot
+  const active = snapshot.active
+    ? (({ lastPath: _lp, ...rest }) => rest)(snapshot.active)
+    : undefined
+  const last = snapshot.last
+    ? (({ error: _err, ...rest }) => rest)(snapshot.last)
+    : undefined
+  return {
+    ...(active !== undefined ? { active } : {}),
+    ...(last !== undefined ? { last } : {}),
+  } as T
+}
+
+function requiredPermission(method: string, segments: string[]): Permission | readonly Permission[] | undefined {
   const root = segments[0]
   if (root === 'admin') return 'policy'
   if (root === 'config' || root === 'processors' || root === 'sharepoint') return 'settings'
-  if (root === 'import-directory' || root === 'reindex' || root === 'indexing-status') return 'sync'
+  if (root === 'import-directory') return ['sync', 'settings']
+  if (root === 'reindex' || root === 'indexing-status') return 'sync'
   if (root === 'local-model-status') return method === 'GET' ? 'read' : 'models'
   if (root === 'local-models' && (segments[1] === 'cache-directory' || segments[1] === 'migrate')) {
     return 'settings'
   }
+  if (root === 'model-suggestions' && method === 'GET') return ['models', 'settings']
+  if (root === 'local-models' && segments.length === 1 && method === 'GET') return ['models', 'settings']
+  if (root === 'local-ollama' && segments[1] === 'tags' && method === 'GET') return ['models', 'settings']
+  if (root === 'probe-embedding-dimensions' && method === 'POST') return ['models', 'settings']
   if (root === 'ocr' || root === 'local-models' || root === 'local-ocr' || root === 'local-ollama'
     || root === 'model-suggestions' || root === 'probe-embedding-dimensions') {
     return 'models'
@@ -1316,6 +1449,7 @@ function requiredPermission(method: string, segments: string[]): Permission | un
   }
   if (root === 'documents') {
     if (segments[2] === 'sync-settings') return 'settings'
+    if (segments[2] === 'rescan' && method === 'POST') return 'settings'
     return method === 'GET' ? 'read' : 'sync'
   }
   return method === 'GET' ? 'read' : 'sync'

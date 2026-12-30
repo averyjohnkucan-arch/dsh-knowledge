@@ -1029,12 +1029,27 @@ export class KnowledgeService extends Service {
       : undefined
     const page = this.documentPage(baseId, request, allowed)
     const privileged = user?.permissions.includes('settings') === true
-    const stripPath = (doc: DocumentSummary): DocumentSummary =>
-      this.authMode !== 'none' && !privileged && doc.sourcePath !== undefined
-        ? (({ sourcePath: _sp, ...rest }) => rest)(doc)
-        : doc
+    const stripPath = (doc: DocumentSummary): DocumentSummary => {
+      if (this.authMode === 'none' || privileged) return doc
+      const { sourcePath: _sp, directoryScan, lastDirectorySync, ...rest } = doc
+      const safeScan = directoryScan
+        ? (({ lastPath: _lp, ...scanRest }) => scanRest)(directoryScan)
+        : undefined
+      const safeLastSync = lastDirectorySync
+        ? (({ error: _err, ...syncRest }) => syncRest)(lastDirectorySync)
+        : undefined
+      return {
+        ...rest,
+        ...(safeScan !== undefined ? { directoryScan: safeScan } : {}),
+        ...(safeLastSync !== undefined ? { lastDirectorySync: safeLastSync } : {}),
+      }
+    }
+    const scans = this.authMode !== 'none' && !privileged
+      ? page.scans.map(({ lastPath: _lp, ...scanRest }) => scanRest)
+      : page.scans
     return {
       ...page,
+      scans,
       documents: page.documents.map(stripPath),
       context: page.context.map(stripPath),
       failed: allowed ? page.failed.filter(id => allowed.has(id)) : page.failed,
@@ -1694,6 +1709,62 @@ export class KnowledgeService extends Service {
     if (allowed.size !== headers.length) {
       throw new AuthError(403, 'forbidden', 'Full access to every document in this knowledge base is required.')
     }
+  }
+
+  /** Non-throwing check for whether `actor` has fresh access to every document in `baseId`. */
+  async hasFullBaseAccess(
+    actor: SessionUser | null | undefined,
+    baseId: string,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    try {
+      await this.assertFullBaseAccess(actor, baseId, signal)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /** Verify `actor` has fresh access to every root document in `ids` AND every
+   *  descendant in their directory subtrees. Throws 404 when a root is inaccessible
+   *  and 403 when any descendant is withheld from `actor`. */
+  async assertSubtreeAccess(
+    actor: SessionUser | null | undefined,
+    ids: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (this.authMode === 'none') return
+    if (!actor) throw new AuthError(403, 'forbidden', 'Sign in to continue')
+    const store = this.requireStore()
+    const subtreeIds = new Set<string>()
+    for (const id of ids) {
+      if (!await this.canAccessDocument(actor, id, signal, true)) {
+        throw new NotFoundError(`document not found: ${id}`)
+      }
+      const doc = store.getDocument(id)
+      if (!doc) throw new NotFoundError(`document not found: ${id}`)
+      for (const node of this.documentTree(doc)) {
+        subtreeIds.add(node.id)
+      }
+    }
+    if (subtreeIds.size === 0) return
+    const allowed = await this.filterDocumentIds(actor, [...subtreeIds], signal, true)
+    if (allowed.size !== subtreeIds.size) {
+      throw new AuthError(403, 'forbidden', 'Full access to every document in this directory subtree is required.')
+    }
+  }
+
+  /** True if any document in `ids` or any descendant directory is bound to a host filesystem path. */
+  hasBoundDirectoryInSubtree(ids: readonly string[]): boolean {
+    const store = this.requireStore()
+    for (const id of ids) {
+      const doc = store.getDocument(id)
+      if (!doc) continue
+      for (const node of this.documentTree(doc)) {
+        if (node.sourceType === 'directory' && node.sourcePath !== undefined) return true
+      }
+    }
+    return false
   }
 
   /** Estimate uncompressed export size for one base using indexed catalog iteration. */
@@ -2711,12 +2782,20 @@ export class KnowledgeService extends Service {
     }))
   }
 
-  async addFileDocument(request: AddFileDocumentRequest): Promise<KnowledgeDocument & { skipped?: boolean; indexingStatus?: 'queued' }> {
+  async addFileDocument(
+    request: AddFileDocumentRequest,
+    actor?: SessionUser | null,
+    signal?: AbortSignal,
+  ): Promise<KnowledgeDocument & { skipped?: boolean; indexingStatus?: 'queued' }> {
     this.assertProcessingAdmitted()
-    return this.trackImport(() => this.prepareFileImport(request))
+    return this.trackImport(() => this.prepareFileImport(request, actor, signal))
   }
 
-  private async prepareFileImport(request: AddFileDocumentRequest): Promise<KnowledgeDocument & { skipped?: boolean; indexingStatus?: 'queued' }> {
+  private async prepareFileImport(
+    request: AddFileDocumentRequest,
+    actor?: SessionUser | null,
+    signal?: AbortSignal,
+  ): Promise<KnowledgeDocument & { skipped?: boolean; indexingStatus?: 'queued' }> {
     const store = this.requireStore()
     if (store.getBase(request.baseId) === undefined) throw new Error(`knowledge base not found: ${request.baseId}`)
     // Reject unsupported formats before the row is created (Cherry's
@@ -2743,6 +2822,18 @@ export class KnowledgeService extends Service {
       this.assertDestination(request.baseId, request.parentDirectoryId)
       const conflictStrategyNow = request.conflict ?? this.getConfigFor(request.baseId).conflictStrategy
       const matches = store.catalog.files(request.baseId, request.parentDirectoryId, request.fileName)
+      if (this.authMode !== 'none' && actor !== undefined && matches.length > 0) {
+        let hasRestricted = false
+        for (const match of matches) {
+          if (!await this.canAccessDocument(actor ?? undefined, match.id, signal, true)) {
+            hasRestricted = true
+            break
+          }
+        }
+        if (hasRestricted && conflictStrategyNow !== 'rename') {
+          throw new AuthError(403, 'forbidden', 'Cannot access or replace a restricted document with the same name')
+        }
+      }
       const existing = matches[0]
       if (existing && conflictStrategyNow === 'keep') return { skippedDoc: existing }
       if (existing && conflictStrategyNow === 'detect') {
@@ -2752,6 +2843,11 @@ export class KnowledgeService extends Service {
         throw new ConflictError('multiple same-name documents in this folder; select a different file name')
       }
       const replacing = conflictStrategyNow === 'replace' ? existing : undefined
+      if (replacing && this.authMode !== 'none' && actor !== undefined && actor?.permissions.includes('settings') !== true) {
+        if (replacing.sourcePath !== undefined || replacing.sharePointDriveId !== undefined || replacing.externalOriginal === true) {
+          throw new AuthError(403, 'forbidden', 'Cannot overwrite a source-bound or SharePoint-managed document via manual upload')
+        }
+      }
       if (replacing && !request.contentBase64.trim()) throw new Error('replacement file content is required')
       let resolvedFileName = request.fileName
       let resolvedTitle = request.title?.trim() || replacing?.title || request.fileName
@@ -2951,7 +3047,11 @@ export class KnowledgeService extends Service {
    * contents (names alone suffice); a clean detect returns `clean` so the
    * caller re-submits with contents under the rename strategy.
    */
-  async addFiles(request: AddFilesRequest): Promise<AddFilesResult> {
+  async addFiles(
+    request: AddFilesRequest,
+    actor?: SessionUser | null,
+    signal?: AbortSignal,
+  ): Promise<AddFilesResult> {
     if (request.conflict !== 'detect') this.assertProcessingAdmitted()
     const store = this.requireStore()
     this.assertDestination(request.baseId, request.parentDirectoryId)
@@ -2967,7 +3067,15 @@ export class KnowledgeService extends Service {
     const conflicts: string[] = []
     for (const file of request.files) {
       const name = file.fileName
-      if (seen.has(name) || store.catalog.files(request.baseId, request.parentDirectoryId, name).length) conflicts.push(name)
+      const existing = store.catalog.files(request.baseId, request.parentDirectoryId, name)
+      if (this.authMode !== 'none' && actor !== undefined && existing.length > 0 && request.conflict !== 'rename') {
+        for (const match of existing) {
+          if (!await this.canAccessDocument(actor ?? undefined, match.id, signal, true)) {
+            throw new AuthError(403, 'forbidden', 'Cannot access or replace a restricted document with the same name')
+          }
+        }
+      }
+      if (seen.has(name) || existing.length) conflicts.push(name)
       seen.add(name)
     }
     const uniqueConflicts = [...new Set(conflicts)]
@@ -2986,7 +3094,7 @@ export class KnowledgeService extends Service {
         ...(request.parentDirectoryId !== undefined ? { parentDirectoryId: request.parentDirectoryId } : {}),
         contentBase64: file.contentBase64 ?? '',
         ...(strategy !== undefined ? { conflict: strategy } : {}),
-      })
+      }, actor, signal)
       accepted.push({
         id: doc.id,
         title: doc.title,
@@ -4570,10 +4678,17 @@ export class KnowledgeService extends Service {
    *  size of the base in documents, because a client that compares the job's
    *  total with its document count would otherwise read one directory holding 200
    *  files as a single unit of work. */
-  async startReindexBase(baseId: string): Promise<{ jobId: string; total: number; documentTotal: number }> {
+  async startReindexBase(
+    baseId: string,
+    actor?: SessionUser | null,
+    signal?: AbortSignal,
+  ): Promise<{ jobId: string; total: number; documentTotal: number }> {
     this.assertProcessingAdmitted()
     const store = this.requireStore()
     if (store.getBase(baseId) === undefined) throw new Error(`knowledge base not found: ${baseId}`)
+    if (this.authMode !== 'none' && actor !== undefined) {
+      await this.assertFullBaseAccess(actor, baseId, signal)
+    }
     const documents = store.listDocuments(baseId)
     const roots = this.outermostSelectedIds(documents.map(document => document.id))
     const jobId = crypto.randomUUID()
@@ -4966,7 +5081,7 @@ export class KnowledgeService extends Service {
     const targetBaseUrl = options.baseUrl ?? config.embeddingBaseUrl
     const sameEndpoint = provider === config.embeddingProvider
       && normalizeEndpoint(targetBaseUrl) === normalizeEndpoint(config.embeddingBaseUrl)
-    const apiKey = options.apiKey !== undefined
+    const apiKey = options.apiKey !== undefined && options.apiKey !== ''
       ? options.apiKey
       : (sameEndpoint ? config.embeddingApiKey : '')
     const [vector] = await embedTexts(

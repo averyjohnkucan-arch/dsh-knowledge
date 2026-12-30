@@ -15,7 +15,7 @@ export function DirectorySyncControls({ source, busy, scanning, expanded = true,
   const last = source.lastDirectorySync
   return (
     <>
-      {canSync && bound && <button type="button" className="kb-row kb-source-action" disabled={busy || scanning} onClick={onScan}>{t('directoryRescan')}</button>}
+      {canConfigure && bound && <button type="button" className="kb-row kb-source-action" disabled={busy || scanning} onClick={onScan}>{t('directoryRescan')}</button>}
       {canConfigure && (!bound || expanded) && (
         <button type="button" className="kb-row kb-source-action" disabled={busy} onClick={onBind}
           title={bound ? source.sourcePath : t('directoryUnboundHint')}>{t(bound ? 'sourcePathEdit' : 'directoryBind')}</button>
