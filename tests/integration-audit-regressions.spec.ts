@@ -2105,3 +2105,210 @@ describe('Audit #7A regressions: bootstrapSetupToken, storageUnavailable, allowH
     }
   })
 })
+
+describe('Audit #8A regressions: restoreBase SMB/SharePoint ACL preservation & externalOriginal reparse (#1, #2)', () => {
+  it('preserves SMB sourcePath & ACL enforcement on restoreBase while still detaching sourcePath on non-SMB local bases (#1)', async () => {
+    const { service, login } = await startAdFixture()
+    const smbBase = await service.createBase({
+      name: 'EngineeringSMB',
+      config: { smb: { server: 'dc1.corp', share: 'Data', prefix: 'Engineering', localRoot: '/srv/kb', verifyFiles: 'open' } },
+    })
+    const localBase = await service.createBase({ name: 'LocalPlain', config: { shared: true } })
+    const store = (service as unknown as { store: import('../src/knowledge/store.js').Store }).store
+    const hash = createHash('sha256').update('z').digest('hex')
+
+    const smbDir = await service.createDirectory(smbBase.id, 'Docs')
+    await store.putDocument({
+      ...store.getDocument(smbDir.id)!,
+      sourcePath: '/srv/kb',
+      syncIntervalMinutes: 15,
+      relocatingSource: true,
+    })
+    const allowedDoc = await service.addTextDocument({
+      baseId: smbBase.id,
+      title: 'allowed.md',
+      content: 'Allowed SMB restored content',
+      parentDirectoryId: smbDir.id,
+    })
+    const secretDoc = await service.addTextDocument({
+      baseId: smbBase.id,
+      title: 'secret.md',
+      content: 'Restricted SMB restored content',
+      parentDirectoryId: smbDir.id,
+    })
+    await store.putDocument({ ...store.getDocument(allowedDoc.id)!, sourceType: 'file', fileName: 'allowed.md', sourcePath: '/srv/kb/allowed.md', sourceHash: hash })
+    await store.putDocument({ ...store.getDocument(secretDoc.id)!, sourceType: 'file', fileName: 'secret.md', sourcePath: '/srv/kb/secret.md', sourceHash: hash })
+
+    const localDir = await service.createDirectory(localBase.id, 'LocalFolder')
+    await store.putDocument({ ...store.getDocument(localDir.id)!, sourcePath: '/srv/local-disk/folder' })
+    const localDoc = await service.addTextDocument({ baseId: localBase.id, title: 'local.md', content: 'Plain local doc', parentDirectoryId: localDir.id })
+    await store.putDocument({ ...store.getDocument(localDoc.id)!, sourceType: 'file', fileName: 'local.md', sourcePath: '/srv/local-disk/folder/local.md' })
+
+    const bob = await login('bob', 'bob-password') // full admin
+    const alice = await login('alice', 'alice-password') // allowed Engineering/allowed.md only
+    const bobUser = service.auth.authenticate({ headers: { cookie: bob.cookie } })!
+    const aliceUser = service.auth.authenticate({ headers: { cookie: alice.cookie } })!
+
+    // Restore SMB base: must preserve sourcePath (without transient watcher fields) and enforce SMB ACLs for alice:
+    const restoredSmb = await service.restoreBase(smbBase.id, 'EngineeringSMB Restored', undefined, bobUser)
+    const smbDocs = store.listDocuments(restoredSmb.id)
+    const restoredDir = smbDocs.find(d => d.sourceType === 'directory')!
+    expect(restoredDir.sourcePath).toBe('/srv/kb')
+    expect(restoredDir.syncIntervalMinutes).toBeUndefined()
+    expect(restoredDir.relocatingSource).toBeUndefined()
+    const restoredAllowed = smbDocs.find(d => d.title === 'allowed.md')!
+    const restoredSecret = smbDocs.find(d => d.title === 'secret.md')!
+    expect(restoredAllowed.sourcePath).toBe('/srv/kb/allowed.md')
+    expect(restoredSecret.sourcePath).toBe('/srv/kb/secret.md')
+    expect(await service.canAccessDocument(aliceUser, restoredAllowed.id, undefined, true)).toBe(true)
+    expect(await service.canAccessDocument(aliceUser, restoredSecret.id, undefined, true)).toBe(false)
+
+    // Restore non-SMB local base: MUST still detach sourcePath on all docs & dirs:
+    const restoredLocal = await service.restoreBase(localBase.id, 'LocalPlain Restored', undefined, bobUser)
+    expect(store.listDocuments(restoredLocal.id).every(d => d.sourcePath === undefined)).toBe(true)
+  })
+
+  it('preserves SharePoint externalOriginal & ACL metadata on restoreBase (including failed-parse leaves) and reparses externalOriginal without source_unavailable (#1, #2)', async () => {
+    const { service, login } = await startAdFixture()
+    const spBase = await service.createBase({
+      name: 'SharePointExternal',
+      config: {
+        sharepoint: {
+          target: 'https://contoso.sharepoint.com/sites/eng/Shared Documents',
+          siteId: 'site-1',
+          driveId: 'drive-sp-8a',
+          deltaToken: 'tok-keep',
+          continuation: { path: '/Specs', offset: 2, cycle: { anchor: 'a', distance: 1, span: 1 }, retry: false, directorySids: false },
+        },
+      },
+    })
+    const reconBase = await service.createBase({
+      name: 'SharePointReconcilingEmpty',
+      config: {
+        sharepoint: {
+          target: 'https://contoso.sharepoint.com/sites/eng/Empty',
+          siteId: 'site-1',
+          driveId: 'drive-sp-empty',
+          deltaToken: 'tok-empty',
+          continuation: { path: '/', offset: 0, cycle: { anchor: 'a', distance: 1, span: 1 }, retry: false, directorySids: false },
+          reconciliation: 'recon-drop',
+        },
+      },
+    })
+    const store = (service as unknown as { store: import('../src/knowledge/store.js').Store }).store
+
+    const bytes = new TextEncoder().encode('Reparsed external SharePoint text body with fresh content.')
+    const digest = createHash('sha256').update(bytes).digest('hex')
+    const failedDigest = createHash('sha256').update('unparsed-bytes').digest('hex')
+
+    const indexedDoc = await service.addTextDocument({
+      baseId: spBase.id,
+      title: 'spec.txt',
+      content: 'Initial SharePoint spec text.',
+    })
+    await store.putDocument({
+      ...store.getDocument(indexedDoc.id)!,
+      sourceType: 'file',
+      fileName: 'spec.txt',
+      mimeType: 'text/plain',
+      rawFilePath: undefined,
+      externalOriginal: true,
+      sharePointDriveId: 'drive-sp-8a',
+      sharePointItemId: 'item-spec-1',
+      sharePointPath: '/Specs/spec.txt',
+      sharePointETag: 'etag-1',
+      sharePointReconciliation: 'recon-drop',
+      sharePointContentUpdatedAt: 1700000000,
+      sourceHash: digest,
+      fileSize: bytes.byteLength,
+      acl: [{ kind: 'group', principal: 'KB-Readers', permission: 'read' }],
+    })
+
+    // Retryable failed-parse externalOriginal leaf (no rawFilePath, no rawText, no chunks):
+    const failedId = 'sp-failed-parse-1'
+    await store.putDocument({
+      id: failedId,
+      baseId: spBase.id,
+      title: 'broken.txt',
+      sourceType: 'file',
+      fileName: 'broken.txt',
+      mimeType: 'text/plain',
+      externalOriginal: true,
+      sharePointDriveId: 'drive-sp-8a',
+      sharePointItemId: 'item-broken-2',
+      sharePointPath: '/Specs/broken.txt',
+      sharePointReconciliation: 'recon-drop',
+      sourceHash: failedDigest,
+      fileSize: 14,
+      acl: [{ kind: 'group', principal: 'KB-Admins', permission: 'read' }],
+      charCount: 0,
+      chunkCount: 0,
+      createdAt: Date.now(),
+      incomplete: false,
+      errorCode: 'parse_failed',
+      embeddingError: 'previous parse error',
+    })
+
+    const bob = await login('bob', 'bob-password')
+    const alice = await login('alice', 'alice-password')
+    const bobUser = service.auth.authenticate({ headers: { cookie: bob.cookie } })!
+    const aliceUser = service.auth.authenticate({ headers: { cookie: alice.cookie } })!
+
+    // #1: Restore strips reconciliation/continuation while preserving deltaToken, ACLs, and externalOriginal on both indexed & failed leaves:
+    const restoredRecon = await service.restoreBase(reconBase.id, 'SharePointReconciling Restored', undefined, bobUser)
+    expect(restoredRecon.config?.sharepoint?.deltaToken).toBe('tok-empty')
+    expect(restoredRecon.config?.sharepoint?.reconciliation).toBeUndefined()
+    expect(restoredRecon.config?.sharepoint?.continuation).toBeUndefined()
+
+    const restored = await service.restoreBase(spBase.id, 'SharePointExternal Restored', undefined, bobUser)
+    expect(restored.config?.sharepoint?.deltaToken).toBe('tok-keep')
+    expect(restored.config?.sharepoint?.continuation).toBeUndefined()
+    expect(restored.config?.sharepoint?.reconciliation).toBeUndefined()
+
+    const restoredDocs = store.listDocuments(restored.id)
+    const copySpec = restoredDocs.find(d => d.title === 'spec.txt')!
+    const copyBroken = restoredDocs.find(d => d.title === 'broken.txt')!
+    expect(copySpec.externalOriginal).toBe(true)
+    expect(copySpec.sharePointDriveId).toBe('drive-sp-8a')
+    expect(copySpec.sharePointItemId).toBe('item-spec-1')
+    expect(copySpec.sourceHash).toBe(digest)
+    expect(copySpec.fileSize).toBe(bytes.byteLength)
+    expect(copySpec.acl).toEqual([{ kind: 'group', principal: 'KB-Readers', permission: 'read' }])
+
+    expect(copyBroken.externalOriginal).toBe(true)
+    expect(copyBroken.sharePointItemId).toBe('item-broken-2')
+    expect(copyBroken.sourceHash).toBe(failedDigest)
+    expect(copyBroken.acl).toEqual([{ kind: 'group', principal: 'KB-Admins', permission: 'read' }])
+    expect(copyBroken.errorCode).toBe('parse_failed')
+
+    // Per-document ACLs remain enforced on restored base:
+    expect(await service.canAccessDocument(aliceUser, copySpec.id, undefined, true)).toBe(true)
+    expect(await service.canAccessDocument(aliceUser, copyBroken.id, undefined, true)).toBe(false)
+
+    // Citations & getRawFileFor work on the restored externalOriginal doc:
+    vi.stubEnv('DSH_KNOWLEDGE_PUBLIC_ORIGIN', 'https://kb.example')
+    const chunk = service.chunkAtIndex(copySpec.id, 0)!
+    expect(service.citationFor({
+      chunkId: chunk.id, docId: copySpec.id, baseId: restored.id, index: 0,
+      documentTitle: 'spec.txt', text: chunk.text, score: 1,
+    })?.href).toContain(`/knowledge/documents/${copySpec.id}/raw`)
+
+    const downloadSpy = vi.fn(async () => bytes)
+    const graphSpy = vi.spyOn(service as unknown as { createGraphClient: () => unknown }, 'createGraphClient')
+      .mockReturnValue({ downloadItem: downloadSpy })
+    try {
+      const raw = await service.getRawFileFor(aliceUser, copySpec.id)
+      expect(Buffer.from(raw!.bytes).toString('utf8')).toBe('Reparsed external SharePoint text body with fresh content.')
+
+      // #2: reindexDocument(id, { mode: 'reparse' }) loads externalOriginal bytes via loadRawFileBytes,
+      //     reparses without writing to store.raw, and does NOT stamp source_unavailable warning:
+      const reindexed = await service.reindexDocument(copySpec.id, { mode: 'reparse' })
+      expect(reindexed.rawText).toContain('Reparsed external SharePoint text body with fresh content.')
+      expect(reindexed.rawFilePath).toBeUndefined()
+      expect(reindexed.externalOriginal).toBe(true)
+      expect(reindexed.processing?.warnings?.some(w => w.code === 'source_unavailable')).not.toBe(true)
+    } finally {
+      graphSpy.mockRestore()
+    }
+  })
+})
