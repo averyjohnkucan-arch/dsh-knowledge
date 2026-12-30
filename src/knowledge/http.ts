@@ -8,6 +8,7 @@
 
 import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { isIP } from 'node:net'
 import { listingRevisions, sendStoredList } from './http-list-response.js'
 import type { KnowledgeService } from './index.js'
 import { ConflictError, DirectorySourceError, DocumentChangedError, ExportCancelledError, InvalidRequestError, NotFoundError } from './service-errors.js'
@@ -25,21 +26,57 @@ import { OcrCapacityError } from './citation-ocr.js'
 import { PdfViewBusyError } from './pdf-view-workers.js'
 import { documentRevision } from './publication.js'
 import { OcrInstallError } from './ocr3-release.js'
+import { AuthError } from './auth/service.js'
+import { chatReaderCookie, splitChatReaderEnabled } from './auth/chat-reader.js'
+import {
+  canConfigure,
+  publicUser,
+  sessionCookie,
+  tokenFromCookie,
+  type AuthStatus,
+  type Permission,
+  type SessionUser,
+} from './auth/session.js'
+import { OneDriveError } from './onedrive-graph.js'
+import { ONE_DRIVE_CALLBACK, oneDriveCallback, oneDriveConfig } from './onedrive.js'
 import type {
   AddFileDocumentRequest,
   AddFilesItem,
   AddFilesRequest,
   AddTextDocumentRequest,
+  AuthMode,
   BaseConfig,
+  BaseSummary,
   CreateBaseRequest,
   EmbeddingProvider,
   ImportUrlRequest,
+  KnowledgeConfig,
   SearchRequest,
   UpdateBaseRequest,
 } from './types.js'
 
 /** Headroom for a base64 file upload plus envelope. */
 const MAX_BODY_BYTES = 32 * 1024 * 1024
+/** Auth routes are unauthenticated; keep their request body strictly bounded. */
+const AUTH_BODY_BYTES = 16 * 1024
+const SECRET_MASK_SENTINEL = '********'
+
+const ALL_SECRET_CONFIG_KEYS = [
+  ['sharepointClientSecret', 'hasSharepointClientSecret'],
+  ['embeddingApiKey', 'hasEmbeddingApiKey'],
+  ['rerankApiKey', 'hasRerankApiKey'],
+  ['mineruApiKey', 'hasMineruApiKey'],
+  ['mineruLocalApiKey', 'hasMineruLocalApiKey'],
+  ['imageCaptionApiKey', 'hasImageCaptionApiKey'],
+] as const
+
+const BASE_SECRET_KEYS = [
+  'embeddingApiKey',
+  'rerankApiKey',
+  'mineruApiKey',
+  'mineruLocalApiKey',
+  'imageCaptionApiKey',
+] as const
 
 export function knowledgeRoute(service: KnowledgeService): WebRoute {
   return {
@@ -68,11 +105,53 @@ async function handleRequest(service: KnowledgeService, req: IncomingMessage, re
       }
     })
     const method = (req.method ?? 'GET').toUpperCase()
+    const mode = authModeOf(service)
+
+    // Delegated OneDrive OAuth redirect callback (returns strict CSP nonce HTML).
+    if (method === 'GET' && pathname === ONE_DRIVE_CALLBACK && mode !== 'none' && oneDriveConfig()) {
+      const { html, nonce } = oneDriveCallback()
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'cache-control': 'private, no-store',
+        'referrer-policy': 'no-referrer',
+        'x-content-type-options': 'nosniff',
+        'content-security-policy': `default-src 'none'; script-src 'nonce-${nonce}'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'`,
+      })
+      res.end(html)
+      return
+    }
+
+    // Public authentication endpoints (/knowledge/auth/*).
+    if (segments[0] === 'auth') {
+      const rawPath = (req.url ?? '').split('?')[0]
+      if (url.hash !== '' || rawPath !== '/knowledge/' + segments.join('/')) {
+        throw new InvalidRequestError('Invalid authentication path')
+      }
+      const authBody = method === 'GET' ? undefined : await readJson(req, AUTH_BODY_BYTES)
+      await handleAuth(service, req, res, method, segments, authBody ?? {})
+      return
+    }
+
+    // Authenticate and authorize when opt-in auth mode is enabled ('local' | 'ad').
+    let user: SessionUser | undefined
+    if (mode !== 'none') {
+      user = service.auth?.authenticate?.(req)
+      if (user === undefined) throw new AuthError(401, 'unauthorized', 'Sign in to continue')
+      const permission = requiredPermission(method, segments)
+      if (permission !== undefined && !user.permissions.includes(permission)) {
+        throw new AuthError(403, 'forbidden', `Your account lacks the "${permission}" permission`)
+      }
+    }
 
     if (segments[0] === 'processors' && segments[1] === 'managed') requireLocalManagement(req, service.managementBindHost)
 
     if (method === 'GET' && segments.length === 3 && segments[0] === 'bases' && segments[2] === 'documents') {
       if (res.destroyed) return
+      if (mode !== 'none' && service.listDocumentsFor) {
+        const docs = await service.listDocumentsFor(user, segments[1], service.auth?.requestSignal?.(req))
+        await sendStoredList(res, docs, req.headers['accept-encoding'])
+        return
+      }
       const condition = req.headers['if-none-match']
       const listing = service.documentListing?.(segments[1], listingRevisions(condition))
         ?? { documents: service.listDocuments(segments[1]) }
@@ -85,13 +164,18 @@ async function handleRequest(service: KnowledgeService, req: IncomingMessage, re
     // A completed POST body closes the request stream even on success.
     // Watch the response instead. Never cancel a write on client disconnect.
     if ((method === 'POST' && (segments[0] === 'search' || segments[0] === 'chat-view'))
+      || segments[0] === 'onedrive'
       || (method === 'GET' && segments[0] === 'documents' && segments.length === 3
         && (segments[2] === 'citation-view' || segments[2] === 'text-window' || segments[2] === 'page-image'))) {
       if (res.destroyed) return
       requestAbort = new AbortController()
       res.once('close', abortRequest)
     }
-    const value = await route(service, method, segments, body ?? {}, url.searchParams, requestAbort?.signal)
+    const sessionSignal = mode !== 'none' ? service.auth?.requestSignal?.(req) : undefined
+    const effectiveSignal = requestAbort?.signal && sessionSignal
+      ? AbortSignal.any([requestAbort.signal, sessionSignal])
+      : requestAbort?.signal ?? sessionSignal
+    const value = await route(service, method, segments, body ?? {}, url.searchParams, effectiveSignal, user, mode)
     if (res.destroyed) return
     if (value === undefined) {
       writeJson(res, 404, { ok: false, error: { code: 'not-found', message: `no route for ${method} ${pathname}` } })
@@ -137,6 +221,15 @@ async function handleRequest(service: KnowledgeService, req: IncomingMessage, re
     }
     if (error instanceof OcrCapacityError) {
       writeJson(res, error.status, { ok: false, error: { code: error.code, message: error.message } })
+      return
+    }
+    if (error instanceof AuthError) {
+      writeJson(res, error.status, { ok: false, error: { code: error.code, message: error.message } })
+      return
+    }
+    if (error instanceof OneDriveError) {
+      writeJson(res, error.status === 401 ? 409 : error.status,
+        { ok: false, error: { code: 'onedrive', message: error.message } })
       return
     }
     if (error instanceof DeploymentError) {
@@ -217,7 +310,71 @@ async function route(
   body: Record<string, unknown>,
   query: URLSearchParams,
   searchSignal?: AbortSignal,
+  user?: SessionUser,
+  authMode: AuthMode = 'none',
 ): Promise<unknown | undefined> {
+  // /onedrive/* — delegated OneDrive connector (requires an authenticated session)
+  if (segments[0] === 'onedrive' && segments.length === 2) {
+    const action = segments[1]
+    if (authMode === 'none') {
+      if (action === 'status' && method === 'GET') return { enabled: false, phase: 'idle' }
+      if (method === 'POST' && ['start', 'complete', 'preview', 'bind', 'sync', 'disconnect'].includes(action)) {
+        throw new OneDriveError(403, 'A signed-in Knowledge session and OneDrive configuration are required.')
+      }
+      return undefined
+    }
+    const actor = user ?? service.auth?.authenticate?.({ headers: {} })
+    if (!actor) throw new AuthError(401, 'unauthorized', 'Sign in to continue')
+    const signal = searchSignal ?? new AbortController().signal
+    if (action === 'status' && method === 'GET') return service.oneDrive.status(actor)
+    if (method === 'POST') {
+      if (action === 'start') {
+        const sessionSignal = service.auth.sessionSignal(actor)
+        return service.oneDrive.start(actor, sessionSignal, signal)
+      }
+      if (action === 'complete') return service.oneDrive.complete(actor, body.callback, signal)
+      if (action === 'preview') return service.oneDrive.preview(actor, body.path, signal)
+      if (action === 'bind') return service.oneDrive.bind(actor, signal)
+      if (action === 'sync') return service.syncOneDrive(actor, signal)
+      if (action === 'disconnect') return service.oneDrive.disconnect(actor)
+    }
+    return undefined
+  }
+
+  // /sharepoint/resolve
+  if (segments[0] === 'sharepoint' && segments[1] === 'resolve' && segments.length === 2 && method === 'POST') {
+    if (typeof body.target !== 'string' || body.target.trim() === '') {
+      throw new InvalidRequestError('sharepoint resolve requires a non-empty "target"')
+    }
+    return service.resolveSharePoint(body.target)
+  }
+
+  // /admin/users and /admin/auth-events
+  if (segments[0] === 'admin') {
+    if (segments[1] === 'users') {
+      if (segments.length === 2 && method === 'GET') return service.listManagedUsers()
+      if (segments.length === 3 && method === 'PUT') {
+        const userId = segments[2]!.trim()
+        if (!userId) throw new InvalidRequestError('userId is required')
+        if (body.disabled !== undefined && typeof body.disabled !== 'boolean') {
+          throw new InvalidRequestError('disabled must be a boolean')
+        }
+        if (body.storageLimitBytes !== undefined && body.storageLimitBytes !== null
+          && (!Number.isSafeInteger(body.storageLimitBytes) || (body.storageLimitBytes as number) < 0)) {
+          throw new InvalidRequestError('storageLimitBytes must be a non-negative integer or null')
+        }
+        return service.setManagedUser(userId, {
+          ...(body.disabled !== undefined ? { disabled: body.disabled as boolean } : {}),
+          ...(body.storageLimitBytes !== undefined ? { storageLimitBytes: body.storageLimitBytes as number | null } : {}),
+        })
+      }
+    }
+    if (segments[1] === 'auth-events' && segments.length === 2 && method === 'GET') {
+      return service.listAuthEvents(strictIntQuery(query, 'limit', 1, 1000) ?? 100)
+    }
+    return undefined
+  }
+
   // /config
   if (segments[0] === 'processors' && segments[1] === 'managed' && segments.length === 3) {
     const action = segments[2]
@@ -247,7 +404,7 @@ async function route(
     return service.mineruDeployment.preflight({ root: body.root, existingModels: body.existingModels as string | undefined, pythonExecutable: body.pythonExecutable as string | undefined, hfEndpoint: config.hfEndpoint, pythonIndexUrl: config.mineruPythonIndexUrl })
   }
   if (segments[0] === 'config') {
-    if (method === 'GET') return service.getConfig()
+    if (method === 'GET') return maskConfigForHttp(service.getConfig(), authMode)
     if (method === 'PUT') {
       if (body.vectorIndex !== undefined && body.vectorIndex !== 'exact' && body.vectorIndex !== 'int8' && body.vectorIndex !== 'compact') {
         throw new InvalidRequestError('vectorIndex must be exact, compact or int8')
@@ -262,7 +419,9 @@ async function route(
       if (body.collapseWorking !== undefined && typeof body.collapseWorking !== 'boolean') {
         throw new InvalidRequestError('collapseWorking must be a boolean')
       }
-      return service.setConfig(body as ConfigOverrides)
+      const sanitized = sanitizeConfigWrite(body)
+      const updated = await service.setConfig(sanitized as ConfigOverrides)
+      return maskConfigForHttp(updated, authMode)
     }
     return undefined
   }
@@ -487,7 +646,12 @@ async function route(
   // /bases
   if (segments[0] === 'bases') {
     if (segments.length === 1) {
-      if (method === 'GET') return service.listBases()
+      if (method === 'GET') {
+        const list = authMode !== 'none' && service.listBasesFor
+          ? await service.listBasesFor(user, undefined, searchSignal)
+          : service.listBases()
+        return authMode !== 'none' ? redactBasesForUser(list, user) : list
+      }
       if (method === 'POST') {
         // Validate the two fields the service dereferences immediately: without
         // this, `{}` produced an internal `Cannot read properties of undefined`
@@ -500,17 +664,32 @@ async function route(
       return undefined
     }
     const baseId = segments[1]
+    if (segments.length === 4 && segments[2] === 'sharepoint') {
+      if (authMode !== 'none' && service.canAccessBase && !await service.canAccessBase(user, baseId, searchSignal)) {
+        throw new NotFoundError(`knowledge base not found: ${baseId}`)
+      }
+      if (segments[3] === 'status' && method === 'GET') return service.sharePointStatus(baseId)
+      if (segments[3] === 'sync' && method === 'POST') return service.syncSharePointBase(baseId)
+      return undefined
+    }
     if (segments.length === 2) {
       if (method === 'PATCH') return service.renameBase(baseId, body as unknown as UpdateBaseRequest)
       if (method === 'DELETE') return service.deleteBase(baseId).then(() => ({ deleted: true }))
       return undefined
     }
     if (segments.length === 4 && segments[2] === 'export' && method === 'POST') {
+      if (authMode !== 'none' && service.canAccessBase && !await service.canAccessBase(user, baseId, searchSignal)) {
+        throw new NotFoundError(`knowledge base not found: ${baseId}`)
+      }
       if (segments[3] === 'cancel') return service.cancelBaseExport(baseId, body.exportId)
       if (segments[3] === 'estimate') return service.estimateBaseExport(baseId, searchSignal)
       return undefined
     }
     if (segments.length === 3) {
+      const isRestore = segments[2] === 'restore' && method === 'POST'
+      if (authMode !== 'none' && !isRestore && service.canAccessBase && !await service.canAccessBase(user, baseId, searchSignal)) {
+        throw new NotFoundError(`knowledge base not found: ${baseId}`)
+      }
       if (segments[2] === 'stats' && method === 'GET') return service.stats(baseId)
       if (segments[2] === 'export' && method === 'POST') {
         if (typeof body.directory !== 'string') throw new InvalidRequestError('Select an export directory')
@@ -525,11 +704,14 @@ async function route(
         return runExport()
       }
       if (segments[2] === 'document-page' && method === 'GET') {
-        return service.documentPage(baseId, {
+        const pageRequest = {
           parent: query.get('parent') ?? undefined, query: query.get('query') ?? '',
           page: strictIntQuery(query, 'page', 0, Number.MAX_SAFE_INTEGER) ?? 0,
           size: strictIntQuery(query, 'size', 1, 100) ?? 100,
-        })
+        }
+        return authMode !== 'none' && service.documentPageFor
+          ? service.documentPageFor(user, baseId, pageRequest, searchSignal)
+          : service.documentPage(baseId, pageRequest)
       }
       if (segments[2] === 'reindex' && method === 'POST') return service.startReindexBase(baseId)
       if (segments[2] === 'files-batch' && method === 'POST') {
@@ -624,16 +806,49 @@ async function route(
   // /documents/:id (and sub-resources) + bulk routes
   if (segments[0] === 'documents') {
     if (segments.length === 1) {
-      if (method === 'DELETE') return service.deleteDocuments(readIds(body), readDeleteOptions(body))
+      if (method === 'DELETE') {
+        const ids = readIds(body)
+        if (authMode !== 'none' && service.canAccessDocument) {
+          for (const id of ids) {
+            if (!await service.canAccessDocument(user, id, searchSignal)) {
+              throw new NotFoundError(`document not found: ${id}`)
+            }
+          }
+        }
+        return service.deleteDocuments(ids, readDeleteOptions(body))
+      }
       return undefined
     }
     if (segments.length === 2 && segments[1] === 'delete-impact' && method === 'POST') {
-      return service.getDeleteImpacts(readIds(body))
+      const ids = readIds(body)
+      if (authMode !== 'none' && service.canAccessDocument) {
+        for (const id of ids) {
+          if (!await service.canAccessDocument(user, id, searchSignal)) {
+            throw new NotFoundError(`document not found: ${id}`)
+          }
+        }
+      }
+      return service.getDeleteImpacts(ids)
     }
     if (segments.length === 2 && segments[1] === 'reindex' && method === 'POST') {
-      return service.reindexDocuments(readIds(body))
+      const ids = readIds(body)
+      if (authMode !== 'none' && service.canAccessDocument) {
+        for (const id of ids) {
+          if (!await service.canAccessDocument(user, id, searchSignal)) {
+            throw new NotFoundError(`document not found: ${id}`)
+          }
+        }
+      }
+      return service.reindexDocuments(ids)
     }
     const documentId = segments[1]
+    if (authMode !== 'none' && service.canAccessDocument) {
+      const fresh = method === 'GET' && segments.length === 3
+        && (segments[2] === 'raw' || segments[2] === 'citation-view' || segments[2] === 'text-window' || segments[2] === 'page-image')
+      if (!await service.canAccessDocument(user, documentId, searchSignal, fresh)) {
+        throw new NotFoundError(`document not found: ${documentId}`)
+      }
+    }
     const processing = query.get('processingRevision')
     if (method === 'GET' && processing !== null && ['raw', 'citation-view', 'text-window'].includes(segments[2] ?? '')) {
       if (!processing || service.getDocumentHeader(documentId).processing?.revision !== processing) {
@@ -655,10 +870,13 @@ async function route(
       if (method === 'GET') {
         const rawTextLimit = readIntQuery(query, 'rawTextLimit')
         const includeChunks = query.get('includeChunks') !== 'false'
-        return service.getDocument(documentId, {
+        const opts = {
           includeChunks,
           ...(rawTextLimit !== undefined ? { rawTextLimit } : {}),
-        })
+        }
+        return authMode !== 'none' && service.getDocumentFor
+          ? service.getDocumentFor(user, documentId, opts, searchSignal)
+          : service.getDocument(documentId, opts)
       }
       if (method === 'PATCH') return service.renameDocument(documentId, typeof body.title === 'string' ? body.title : '')
       if (method === 'DELETE') {
@@ -759,7 +977,9 @@ async function route(
       }
       if (segments[2] === 'raw' && method === 'GET') {
         if (!isValidDocumentId(documentId)) throw new SourceUnavailableError()
-        const raw = await service.getRawFile(documentId)
+        const raw = service.getRawFileFor
+          ? await service.getRawFileFor(user, documentId, searchSignal)
+          : await service.getRawFile(documentId)
         if (raw === undefined) throw new SourceUnavailableError()
         // `?inline=1` serves the bytes for in-panel embedding (Cherry's file
         // preview); the default stays an attachment download.
@@ -804,6 +1024,9 @@ async function route(
       }
       for (const key of ['docIds', 'sourceTypes', 'excludeDocIds', 'titleExcludes']) searchStringList(filter[key], `filter.${key}`)
     }
+    if (authMode !== 'none' && service.searchFor) {
+      return service.searchFor(user, body as unknown as SearchRequest, { signal: searchSignal })
+    }
     return service.search(body as unknown as SearchRequest, { signal: searchSignal })
   }
 
@@ -824,6 +1047,213 @@ function readDeleteOptions(body: Record<string, unknown>, queryRecursive = false
   return { recursive, revisions }
 }
 
+function authModeOf(service: KnowledgeService): AuthMode {
+  return service.authMode ?? 'none'
+}
+
+/** Mask secrets on GET/PUT /knowledge/config so plaintext credentials are never
+ *  echoed back over HTTP. `sharepointClientSecret` is always masked; all API
+ *  keys are masked whenever opt-in authentication (`local` | `ad`) is enabled. */
+export function maskConfigForHttp(
+  config: KnowledgeConfig,
+  authMode: AuthMode,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...config }
+  const pairs = authMode === 'none'
+    ? ALL_SECRET_CONFIG_KEYS.filter(([key]) => key === 'sharepointClientSecret')
+    : ALL_SECRET_CONFIG_KEYS
+  for (const [key, flag] of pairs) {
+    if (!(key in out)) continue
+    const value = out[key]
+    const present = typeof value === 'string' && value.length > 0
+    out[key] = ''
+    out[flag] = present
+  }
+  return out
+}
+
+/** Preserve saved secrets when the client omits a secret or echoes the mask sentinel. */
+function sanitizeConfigWrite(body: Record<string, unknown>): Record<string, unknown> {
+  const next: Record<string, unknown> = {}
+  const flags = new Set<string>(ALL_SECRET_CONFIG_KEYS.map(([, flag]) => flag))
+  const secrets = new Set<string>(ALL_SECRET_CONFIG_KEYS.map(([key]) => key))
+  for (const [key, value] of Object.entries(body)) {
+    if (flags.has(key)) continue
+    if (secrets.has(key) && (value === undefined || value === SECRET_MASK_SENTINEL)) continue
+    next[key] = value
+  }
+  return next
+}
+
+function redactBasesForUser(bases: BaseSummary[], user: SessionUser | undefined): BaseSummary[] {
+  const isAdmin = user?.permissions.includes('settings') === true
+  if (isAdmin) return bases
+  return bases.map(base => {
+    if (!base.config) return base
+    const cfg: Record<string, unknown> = { ...base.config }
+    for (const secret of BASE_SECRET_KEYS) delete cfg[secret]
+    if (base.config.sharepoint) {
+      const { deltaToken: _dt, deltaLink: _dl, continuation: _c, reconciliation: _r, ...safeSp } = base.config.sharepoint
+      cfg.sharepoint = safeSp
+    }
+    return { ...base, config: cfg as BaseConfig }
+  })
+}
+
+function requiredPermission(method: string, segments: string[]): Permission | undefined {
+  const root = segments[0]
+  if (root === 'admin') return 'policy'
+  if (root === 'config' || root === 'processors' || root === 'sharepoint') return 'settings'
+  if (root === 'import-directory' || root === 'reindex' || root === 'indexing-status') return 'sync'
+  if (root === 'local-models' || root === 'local-ocr' || root === 'local-ollama'
+    || root === 'local-model-status' || root === 'probe-embedding-dimensions') {
+    return method === 'GET' ? 'read' : 'models'
+  }
+  if (root === 'onedrive' || root === 'search' || root === 'chat-view' || root === 'notifications') return 'read'
+  if (root === 'groups' || root === 'knowledge-toggle') return method === 'GET' ? 'read' : 'settings'
+  if (root === 'bases') {
+    if (segments.length === 1) return method === 'GET' ? 'read' : 'settings'
+    if (segments.length === 2) return 'settings'
+    if (segments[2] === 'sharepoint') return segments[3] === 'sync' ? 'sync' : 'read'
+    if (segments[2] === 'restore') return 'settings'
+    if (method === 'GET') return 'read'
+    return 'sync'
+  }
+  if (root === 'documents') {
+    if (segments[2] === 'sync-settings') return 'settings'
+    return method === 'GET' ? 'read' : 'sync'
+  }
+  return method === 'GET' ? 'read' : 'sync'
+}
+
+function isLoopbackAddress(address: string | undefined): boolean {
+  if (!address) return false
+  const normalized = address.startsWith('::ffff:') ? address.slice('::ffff:'.length) : address
+  return normalized === '127.0.0.1' || normalized === '::1'
+}
+
+function requestIsSecure(req: IncomingMessage): boolean {
+  if ((req.socket as { encrypted?: boolean } | undefined)?.encrypted === true) return true
+  const proto = req.headers['x-forwarded-proto']
+  const first = (Array.isArray(proto) ? proto[0] : proto)?.split(',')[0]?.trim().toLowerCase()
+  return first === 'https' && isLoopbackAddress(req.socket?.remoteAddress)
+}
+
+function loginPeerAddress(req: IncomingMessage): string {
+  const remote = req.socket?.remoteAddress ?? ''
+  if (isLoopbackAddress(remote)) {
+    const forwarded = req.headers['x-forwarded-for']
+    const raw = (Array.isArray(forwarded) ? forwarded[0] : forwarded)?.split(',')[0]?.trim()
+    if (raw && isIP(raw) !== 0) return raw
+  }
+  return remote
+}
+
+async function handleAuth(
+  service: KnowledgeService,
+  req: IncomingMessage,
+  res: ServerResponse,
+  method: string,
+  segments: string[],
+  body: Record<string, unknown>,
+): Promise<void> {
+  const action = segments[1]
+  const mode = authModeOf(service)
+  const chatReaders = splitChatReaderEnabled() && mode !== 'none'
+  const secure = requestIsSecure(req)
+  const setAuthCookies = (token: string, maxAgeSeconds: number) => {
+    const main = sessionCookie(token, maxAgeSeconds, { secure })
+    res.setHeader('set-cookie', chatReaders && service.auth
+      ? [main, chatReaderCookie(service.auth, token, secure)]
+      : main)
+  }
+
+  if (action === 'status' && method === 'GET' && segments.length === 2) {
+    writeJson(res, 200, { ok: true, value: service.authStatus(req) })
+    return
+  }
+
+  if (action === 'chat-reader' && method === 'POST' && segments.length === 2 && chatReaders && service.auth) {
+    res.setHeader('set-cookie', chatReaderCookie(service.auth, tokenFromCookie(req.headers.cookie), secure))
+    writeJson(res, 200, { ok: true, value: { issued: true } })
+    return
+  }
+
+  if (action === 'login' && method === 'POST' && segments.length === 2) {
+    const password = body.password
+    if (typeof password !== 'string' || password.length === 0) throw new InvalidRequestError('password is required')
+    const username = typeof body.username === 'string' ? body.username : ''
+    // Capture any existing session cookie so account switches revoke the old
+    // session and dispose its Kerberos ticket cache immediately upon login.
+    const priorToken = tokenFromCookie(req.headers.cookie)
+    const result = await service.login(username, password, loginPeerAddress(req))
+    if (priorToken && priorToken !== result.token) {
+      await service.logout(priorToken).catch(() => {})
+    }
+    setAuthCookies(result.token, result.maxAgeSeconds)
+    const status: AuthStatus = {
+      mode: service.authMode,
+      signedIn: true,
+      user: publicUser(result.user),
+      canConfigure: canConfigure(result.user),
+      bootstrap: false,
+    }
+    writeJson(res, 200, { ok: true, value: status })
+    return
+  }
+
+  if (action === 'logout' && method === 'POST' && segments.length === 2) {
+    const token = tokenFromCookie(req.headers.cookie)
+    const signedOut = await service.logout(token)
+    setAuthCookies('', 0)
+    writeJson(res, 200, { ok: true, value: { signedOut } })
+    return
+  }
+
+  if (action === 'password' && method === 'POST' && segments.length === 2) {
+    const password = body.password
+    if (typeof password !== 'string' || password.length === 0) throw new InvalidRequestError('password is required')
+    const bootstrap = service.authStatus(req).bootstrap
+    if (bootstrap) {
+      if (!isLoopbackAddress(req.socket?.remoteAddress)) {
+        throw new AuthError(403, 'forbidden', 'first-run admin setup is only allowed from this machine')
+      }
+      if (req.headers['x-forwarded-for'] !== undefined || req.headers.forwarded !== undefined) {
+        throw new AuthError(403, 'forbidden', 'first-run admin setup refuses proxied requests')
+      }
+    }
+    const actor = service.auth.authenticate(req)
+    const setupToken = typeof body.setupToken === 'string' ? body.setupToken : undefined
+    await service.setAdminPassword(password, actor, setupToken)
+    if (bootstrap) {
+      const result = await service.login('', password, req.socket?.remoteAddress ?? '')
+      setAuthCookies(result.token, result.maxAgeSeconds)
+      writeJson(res, 200, {
+        ok: true,
+        value: {
+          mode: service.authMode,
+          signedIn: true,
+          user: publicUser(result.user),
+          canConfigure: canConfigure(result.user),
+          bootstrap: false,
+        } satisfies AuthStatus,
+      })
+      return
+    }
+    setAuthCookies('', 0)
+    writeJson(res, 200, { ok: true, value: service.authStatus(req) })
+    return
+  }
+
+  if (action === 'policy' && method === 'GET' && segments.length === 2) {
+    service.requirePermission(req, 'policy')
+    writeJson(res, 200, { ok: true, value: service.auth.policySnapshot() })
+    return
+  }
+
+  throw new AuthError(404, 'not_found', 'Unknown authentication route')
+}
+
 function searchStringList(value: unknown, name: string): void {
   if (optionalStringList(value, name) === null) throw new InvalidRequestError(`${name} must be an array of strings`)
 }
@@ -836,11 +1266,11 @@ function optionalStringList(value: unknown, name: string): string[] | null | und
   return value
 }
 
-async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readJson(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Record<string, unknown>> {
   const mediaType = (req.headers['content-type'] ?? '').split(';', 1)[0]?.trim().toLowerCase()
   if (mediaType === '') return {}
   if (mediaType !== 'application/json') throw new InvalidRequestError('content type must be application/json')
-  const text = await readBody(req)
+  const text = await readBody(req, maxBytes)
   if (text.trim().length === 0) return {}
   try {
     return JSON.parse(text) as Record<string, unknown>
@@ -849,13 +1279,13 @@ async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> 
   }
 }
 
-async function readBody(req: IncomingMessage): Promise<string> {
+async function readBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<string> {
   let size = 0
   const chunks: Buffer[] = []
   for await (const chunk of req) {
     const buffer = chunk as Buffer
     size += buffer.byteLength
-    if (size > MAX_BODY_BYTES) throw new InvalidRequestError('request body too large')
+    if (size > maxBytes) throw new InvalidRequestError('request body too large')
     chunks.push(buffer)
   }
   return Buffer.concat(chunks).toString('utf8')

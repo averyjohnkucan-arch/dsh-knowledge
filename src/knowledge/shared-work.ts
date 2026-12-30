@@ -10,6 +10,7 @@ export class Capacity {
     return Number.isSafeInteger(cost) && cost >= 1 && cost <= this.limit
       && this.waiting.length === 0 && this.used + cost <= this.limit
   }
+
   async acquire(cost: number, signal?: AbortSignal): Promise<() => void> {
     signal?.throwIfAborted()
     if (!Number.isSafeInteger(cost) || cost < 1 || cost > this.limit) throw new Error('Request exceeds the available resource budget')
@@ -41,6 +42,11 @@ export class Capacity {
     }
   }
 }
+
+const configuredMiB = Number(process.env.DSH_KNOWLEDGE_SOURCE_BUFFER_MIB ?? 512)
+export const sourceBufferBudget = new Capacity(
+  (Number.isSafeInteger(configuredMiB) && configuredMiB >= 1 && configuredMiB <= 4096 ? configuredMiB : 512) * 1024 * 1024,
+)
 
 export function untilAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise

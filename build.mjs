@@ -14,7 +14,7 @@
  */
 import { build } from 'esbuild'
 import { copyFileSync, mkdirSync } from 'node:fs'
-import { readFile, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -217,8 +217,8 @@ await build({
 
 await scrubMachinePaths('lib/client.js')
 
-// Copy non-TypeScript runtime assets (OvisOCR3 pins + Python embedding workers)
-// so packed installs resolve them next to the compiled lib/ bundles.
+// Copy non-TypeScript runtime assets (OvisOCR3 pins + Python embedding workers
+// + AD Kerberos/LDAP/SMB worker) so packed installs resolve them next to lib/.
 mkdirSync('lib/runtime/embed', { recursive: true })
 for (const worker of ['ov_embed.py', 'ov_adapter.py', 'cuda_embed.py', 'cuda_qwen.py']) {
   copyFileSync(`src/runtime/embed/${worker}`, `lib/runtime/embed/${worker}`)
@@ -227,6 +227,8 @@ mkdirSync('lib/runtime/ocr3', { recursive: true })
 for (const asset of ['release.json', 'bootstrap.json', 'requirements.txt']) {
   copyFileSync(`src/runtime/ocr3/${asset}`, `lib/runtime/ocr3/${asset}`)
 }
+await mkdir('lib/runtime/ad', { recursive: true })
+await copyFile('src/runtime/ad/check_access.py', 'lib/runtime/ad/check_access.py')
 
 // Type declarations for the `exports.types` entries. esbuild strips types, so
 // `tsc` emits them separately from the same sources into `lib/types`.
