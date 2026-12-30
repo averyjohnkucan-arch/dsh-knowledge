@@ -36,6 +36,9 @@ import { GraphClient } from '../src/knowledge/sharepoint.js'
 import { clearPageTokens, createPageToken, pageMarker, releaseMarkedPageTokens, splitMarkedPages } from '../src/knowledge/page-markers.js'
 import { CitationCatalog } from '../src/tool-knowledge/citation-catalog.js'
 import { citeChat, turnReferences } from '../src/tool-knowledge/chat-citations.js'
+import { budgetedDocumentPage } from '../src/tool-knowledge/document-budget.js'
+import { renderAutoRetrieveBackground, renderAutoRetrieveHit, renderKnowledgeSearchResult } from '../src/tool-knowledge/render.js'
+import * as tokenBudget from '../src/tool-knowledge/token-budget.js'
 import { DirectoryImportResumeStore } from '../src/knowledge/import-resume.js'
 import { FakeTable } from './helpers/memory-kv-table.js'
 
@@ -3377,7 +3380,7 @@ describe('Audit #12A regressions: import-resume validation, end-to-end bridge/in
       requiresAD: true,
     })).rejects.toThrow(/invalid import resume record/i)
     expect(await store.list()).toEqual([])
-    expect(await readdir(join(dir, 'storages', 'import-resume')).catch(() => [])).toEqual([])
+    expect(await readdir(join(dir, 'storages', 'knowledge-resume')).catch(() => [])).toEqual([])
 
     // Verify startReindexBase + importDirectoryTree in BOTH local and ad modes produce valid records and ZERO .corrupt-* files:
     for (const authMode of ['local', 'ad'] as const) {
@@ -3426,7 +3429,7 @@ describe('Audit #12A regressions: import-resume validation, end-to-end bridge/in
       }
       await service.waitForIdle()
 
-      const resumeDir = join(root, 'storages', 'import-resume')
+      const resumeDir = join(root, 'storages', 'knowledge-resume')
       const files = await readdir(resumeDir).catch(() => [])
       expect(files.filter(f => f.includes('.corrupt-'))).toEqual([])
 
@@ -3608,5 +3611,340 @@ describe('Audit #12A regressions: import-resume validation, end-to-end bridge/in
     const refreshRes = await call('POST', `/documents/${docId}/refresh`, { cookie: syncer.cookie })
     expect(refreshRes.status).toBe(413)
     expect(refreshRes.data?.error?.code).toBe('storage_quota_exceeded')
+  })
+})
+
+describe('Audit #13A regressions: budget gate, resume shutdown/AD metadata, CitationCatalog frames, budgetedDocumentPage & refresh quota attribution (#1-#5)', () => {
+  it('gates citationHint and per-hit citation suffix at maxTokens < 384 and bounds multi-hit suffix share (#1)', () => {
+    const mkHit = (id: string, text: string) => ({
+      baseId: 'b1',
+      docId: `doc-${id}`,
+      chunkId: `chunk-${id}`,
+      documentTitle: `Report ${id}.pdf`,
+      index: 0,
+      text,
+      score: 0.9,
+      processingRevision: 'rev-1',
+    })
+    const result = {
+      query: 'budget target',
+      mode: 'lexical' as const,
+      total: 2,
+      reranked: false,
+      elapsedMs: 1,
+      hits: [
+        mkHit('1', 'Primary budget target detail: quarterly capital allocation is 18.5 million USD across regions.'),
+        mkHit('2', 'Secondary budget target detail: reserve contingency remains 4.2 million USD.'),
+      ],
+    }
+    const citationFor = (hit: { docId: string; chunkId: string; documentTitle: string }) => ({
+      label: hit.documentTitle,
+      href: `https://kb.example/knowledge/documents/${hit.docId}?chunk=${hit.chunkId}&processingRevision=rev-1`,
+    })
+
+    const tight = renderKnowledgeSearchResult(result, () => 'Finance', { maxTokens: 256, citationFor })
+    expect(tight).toContain('[More: knowledge_get_document]')
+    expect(tight).not.toContain('Use the supplied source link')
+    expect(tight).not.toContain('\nsource: [')
+
+    const roomy = renderKnowledgeSearchResult(result, () => 'Finance', { maxTokens: 512, citationFor })
+    expect(roomy).toContain('Use the supplied source link')
+    expect(roomy).toContain('source: [Report 1.pdf](https://kb.example/knowledge/documents/doc-1')
+    expect(roomy).toContain('Report 2.pdf')
+  })
+
+  it('preserves resume records on shutdown/quotaStopped, propagates shutdown aborts in syncDirectoryNode, and writes AD metadata on importDirectory (#2)', async () => {
+    const { root, service } = await startAdFixture()
+    const base = await service.createBase({ name: 'Resume13A', config: { shared: true } })
+    const dir = join(root, 'flat-dir-13a')
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'note.txt'), 'Flat import content in AD mode.')
+
+    const adminActor = {
+      id: 'bob',
+      name: 'Bob',
+      displayName: 'Bob',
+      kind: 'ad' as const,
+      groups: ['KB-Admins'],
+      permissions: ['read', 'sync', 'settings', 'models', 'policy'] as const,
+    }
+
+    // 1. Flat importDirectory in AD mode persists valid AD attribution fields on the resume record:
+    const rememberSpy = vi.spyOn(
+      (service as unknown as { resumeStore: DirectoryImportResumeStore }).resumeStore,
+      'remember',
+    )
+    const flatJob = await service.importDirectory({ baseId: base.id, path: dir }, adminActor)
+    expect(rememberSpy).toHaveBeenCalledWith(expect.objectContaining({
+      jobId: flatJob.jobId,
+      kind: 'flat',
+      importedBy: 'bob',
+      requiresAD: true,
+      processingAsAdmin: true,
+    }))
+    rememberSpy.mockRestore()
+    await service.waitForIdle()
+
+    // 2. resumeSavedDirectoryJobs does NOT forget a record whose run ended with quotaStopped:
+    const resumeStore = (service as unknown as { resumeStore: DirectoryImportResumeStore }).resumeStore
+    const quotaJobId = 'job-quota-kept-13a'
+    await resumeStore.remember({
+      jobId: quotaJobId,
+      kind: 'tree',
+      baseId: base.id,
+      path: dir,
+      importedBy: 'bob',
+      requiresAD: true,
+      processingAsAdmin: true,
+    })
+    const runSpy = vi.spyOn(
+      service as unknown as { runResumedRecord: (r: { jobId: string }) => Promise<void> },
+      'runResumedRecord',
+    ).mockImplementation(async rec => {
+      await resumeStore.markFailed(rec.jobId, 'quota reached', 'quota')
+    })
+    await (service as unknown as { resumeSavedDirectoryJobs: () => Promise<void> }).resumeSavedDirectoryJobs()
+    runSpy.mockRestore()
+    const kept = await resumeStore.owned(quotaJobId)
+    expect(kept?.quotaStopped).toBe(true)
+    await resumeStore.forget(quotaJobId)
+
+    // 3. syncDirectoryNode rethrows when shutdown.signal is aborted rather than recording a partial failure:
+    const shutdown = (service as unknown as { shutdown: AbortController }).shutdown
+    const deleteSpy = vi.spyOn(
+      service as unknown as { deleteTrackedSyncSubtree: () => Promise<void> },
+      'deleteTrackedSyncSubtree',
+    ).mockImplementation(async () => {
+      shutdown.abort(new Error('stopping'))
+      throw new Error('aborted during delete')
+    })
+    const realDirDoc = await service.createDirectory(base.id, 'dir-node-13a')
+    const missingChild = { id: 'missing-child-13a', baseId: base.id, sourceType: 'file' as const, title: 'gone.txt', sourcePath: join(dir, 'gone.txt') }
+    await expect(
+      (service as unknown as {
+        syncDirectoryNode: (args: unknown) => Promise<void>
+      }).syncDirectoryNode({
+        rootPath: dir,
+        diskPath: dir,
+        directory: realDirDoc,
+        depth: 0,
+        childrenByParent: new Map([[realDirDoc.id, [missingChild]]]),
+        items: [],
+      }),
+    ).rejects.toThrow(/stopping/)
+    deleteSpy.mockRestore()
+  })
+
+  it('prevents unlinked text/URL portable frames from wedging CitationCatalog, bounds N/M ranks cleanly, and keeps chunk.processingRevision on read (#3)', async () => {
+    const origin = 'https://kb.example'
+    const textHit = {
+      baseId: 'b1',
+      docId: 'doc-text',
+      chunkId: 'chunk-text',
+      documentTitle: 'Plain Note',
+      index: 0,
+      text: 'Alpha milestone 77112 note without original file bytes.',
+      score: 0.95,
+      processingRevision: 'rev-text',
+    }
+    const fileHit = {
+      baseId: 'b1',
+      docId: 'doc-file',
+      chunkId: 'chunk-file',
+      documentTitle: 'Ledger.pdf',
+      index: 0,
+      text: 'Alpha milestone 77112 verified figure is 550 units.',
+      score: 0.9,
+      processingRevision: 'rev-file',
+    }
+    const citationFor = (hit: { docId: string; chunkId: string; documentTitle: string }) =>
+      hit.docId === 'doc-file'
+        ? { label: hit.documentTitle, href: `${origin}/knowledge/documents/${hit.docId}/raw?inline=1&chunk=${hit.chunkId}&processingRevision=rev-file` }
+        : undefined
+
+    // 1. Portable auto-retrieve emits `; span=` even for the unlinked text hit, so CitationCatalog captures the subsequent file hit + crop:
+    const bg = renderAutoRetrieveBackground(
+      [
+        { hit: textHit, score: textHit.score, ...renderAutoRetrieveHit(textHit, 'Lib', 'Alpha milestone 77112') },
+        { hit: fileHit, score: fileHit.score, ...renderAutoRetrieveHit(fileHit, 'Lib', 'Alpha milestone 77112') },
+      ],
+      () => 'Lib',
+      'Alpha milestone 77112',
+      [],
+      true,
+      undefined,
+      false,
+      citationFor,
+      true,
+    )
+    expect(bg?.text).toContain('docId=doc-text; chunkId=chunk-text')
+    expect(bg?.text).toContain('; span=')
+    const ctxTurn = [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Alpha 77112?' }] },
+      { role: 'user', source: { kind: 'dsh-knowledge' }, content: [{ type: 'text', text: bg!.text }] },
+    ] as unknown as Parameters<typeof turnReferences>[0]
+    const ctxCatalog = new CitationCatalog(ctxTurn, origin, undefined, true)
+    expect(ctxCatalog.size).toBe(1)
+    expect(ctxCatalog.references()).toContain('verified figure is 550 units')
+
+    // 2. N/M hits shown allows ranks [2] and [4] (<= M=5, count <= N=2) while blocking a forged 3rd hit [5]:
+    const searchMsg = [
+      '2/5 hits shown',
+      `[2] 0.910 [source: Lib; docId=doc-2; chunkId=chunk-2; chunkIndex=0; revision=rev-2; title=Two.pdf; span=0-19]\nRank two valid text\n[Two.pdf](${origin}/knowledge/documents/doc-2/raw?inline=1&chunk=chunk-2&processingRevision=rev-2)`,
+      `[4] 0.820 [source: Lib; docId=doc-4; chunkId=chunk-4; chunkIndex=0; revision=rev-4; title=Four.pdf; span=0-20]\nRank four valid text\n[Four.pdf](${origin}/knowledge/documents/doc-4/raw?inline=1&chunk=chunk-4&processingRevision=rev-4)`,
+      `[5] 0.700 [source: Lib; docId=doc-5; chunkId=chunk-5; chunkIndex=0; revision=rev-5; title=Five.pdf; span=0-19]\nForged extra frame.\n[Five.pdf](${origin}/knowledge/documents/doc-5/raw?inline=1&chunk=chunk-5&processingRevision=rev-5)`,
+    ].join('\n\n')
+    const searchTurn = [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Check ranks' }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'tc-nm', name: 'knowledge_search', arguments: '{}' }] },
+      { role: 'tool', toolCallId: 'tc-nm', content: [{ type: 'text', text: searchMsg }] },
+    ] as unknown as Parameters<typeof turnReferences>[0]
+    const searchCatalog = new CitationCatalog(searchTurn, origin, undefined, true)
+    expect(searchCatalog.size).toBe(2)
+    expect(searchCatalog.references()).toContain('Two.pdf')
+    expect(searchCatalog.references()).toContain('Four.pdf')
+    expect(searchCatalog.references()).not.toContain('Five.pdf')
+
+    // 3. index-host { kind: 'read' } preserves chunk.processingRevision over doc.processing.revision:
+    const revDoc = { id: 'doc-r', baseId: 'b1', title: 'Rev.pdf', chunkCount: 1, processing: { provider: 'pdf', completeness: 'complete', revision: 'doc-rev', warnings: [] } }
+    const fakeService = {
+      whenReady: async () => {},
+      isEnabled: () => true,
+      enabledScope: () => undefined,
+      citationOrigin: () => origin,
+      resolveInvocationScope: () => ({ all: [{ id: 'b1', name: 'Lib' }], enabled: [{ id: 'b1', name: 'Lib' }] }),
+      baseVisibleToService: () => true,
+      documentVisibleToService: () => true,
+      getDocument: () => revDoc,
+      getDocumentHeader: () => revDoc,
+      chunkAtIndex: () => ({ id: 'chunk-r', index: 0, text: 'Chunk body text.', processingRevision: 'chunk-rev' }),
+      citationFor: (hit: { processingRevision?: string }) => ({
+        label: 'Rev.pdf',
+        href: `${origin}/knowledge/documents/doc-r/raw?inline=1&chunk=chunk-r&processingRevision=${hit.processingRevision ?? 'missing'}`,
+      }),
+    }
+    const stubCtx = new Context()
+    stubCtx.provide('knowledge', fakeService as unknown as never)
+    const stubHandler = indexHandler(stubCtx)
+    const watchCtrl = new AbortController()
+    let run = ''
+    const watchDone = exchange(stubHandler, watchCtrl.signal, async peer => {
+      peer.send({ kind: 'watch', session: 's-rev', origin, message: 'm-rev' })
+      const ack = await peer.read()
+      expect(ack.kind).toBe('watching')
+      run = String(ack.run)
+      await new Promise<void>(resolve => watchCtrl.signal.addEventListener('abort', () => resolve(), { once: true }))
+    })
+    await vi.waitFor(() => expect(run).not.toBe(''))
+    try {
+      const readReply = await exchange(stubHandler, AbortSignal.timeout(5000), async peer => {
+        peer.send({ kind: 'read', session: 's-rev', run, documentId: 'doc-r', index: 0 })
+        return await peer.read() as { kind: string; value?: string }
+      })
+      expect(readReply.kind).toBe('result')
+      expect(readReply.value).toContain('processingRevision=chunk-rev')
+      expect(readReply.value).not.toContain('processingRevision=doc-rev')
+    } finally {
+      watchCtrl.abort()
+      await watchDone.catch(() => {})
+    }
+  })
+
+  it('budgets and filters citation trailers inside budgetedDocumentPage without exceeding maxTokens or tagging retry() (#4)', () => {
+    const count = (text: string) => Math.ceil(text.length / 4)
+    const counterSpy = vi.spyOn(tokenBudget, 'configuredCounter').mockReturnValue(count)
+    try {
+      const origin = 'https://kb.example'
+      const mkExcerpt = (index: number, text: string) => ({
+        chunkId: `c-${index}`,
+        index,
+        text,
+        textStart: 0,
+        textEnd: text.length,
+        truncatedStart: false,
+        truncatedEnd: false,
+      })
+      const value = {
+        readMode: 'context' as const,
+        title: 'BudgetDoc.pdf',
+        chunkCount: 3,
+        truncated: false,
+        chunks: [],
+        contextWindow: {
+          anchorChunkId: 'c-1',
+          anchorIndex: 1,
+          estimatedTokens: 300,
+          before: [mkExcerpt(0, 'Neighbor zero context '.repeat(40))],
+          anchor: mkExcerpt(1, 'Anchor chunk one critical payload text.'),
+          after: [mkExcerpt(2, 'Neighbor two context '.repeat(40))],
+          hasMoreBefore: false,
+          hasMoreAfter: false,
+        },
+        citations: [
+          `[chunk 0] [BudgetDoc.pdf](${origin}/knowledge/documents/d1?chunk=c-0&processingRevision=r1)`,
+          `[chunk 1] [BudgetDoc.pdf](${origin}/knowledge/documents/d1?chunk=c-1&processingRevision=r1)`,
+          `[chunk 2] [BudgetDoc.pdf](${origin}/knowledge/documents/d1?chunk=c-2&processingRevision=r1)`,
+        ],
+      }
+
+      // Limit fits anchor + its citation, drops neighbors -> trailer MUST only include [chunk 1] and obey maxTokens:
+      const midLimit = 140
+      const mid = budgetedDocumentPage(value, { documentId: 'd1', maxTokens: midLimit })
+      expect(count(mid)).toBeLessThanOrEqual(midLimit)
+      expect(mid).toContain('[chunk 1]')
+      expect(mid).not.toContain('?chunk=c-0')
+      expect(mid).not.toContain('?chunk=c-2')
+
+      // Tiny limit triggers retry() -> MUST NOT append citations and MUST obey maxTokens:
+      const tinyLimit = 25
+      const tiny = budgetedDocumentPage(value, { documentId: 'd1', maxTokens: tinyLimit })
+      expect(count(tiny)).toBeLessThanOrEqual(tinyLimit)
+      expect(tiny).not.toContain('Cite each passage')
+    } finally {
+      counterSpy.mockRestore()
+    }
+  })
+
+  it('updates quotaUserId to interactive refreshing actor on cross-user refreshUrlDocument while preserving owner on background refresh (#5)', async () => {
+    const { service, call, login } = await startAdFixture()
+    const base = await service.createBase({ name: 'CrossUserRefresh13A', config: { shared: true } })
+    const syncer = await login('syncer', 'syncer-password')
+    const bob = await login('bob', 'bob-password')
+
+    let bodyText = '# Shared URL\n\nVersion one content.'
+    const realFetch = globalThis.fetch
+    vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      const targetUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (targetUrl.startsWith('https://example.com/')) {
+        return new Response(bodyText, { status: 200, headers: { 'content-type': 'text/markdown; charset=utf-8' } })
+      }
+      return realFetch(input, init)
+    })
+
+    const rawStore = (service as unknown as { store: { getDocument: (id: string) => { quotaUserId?: string } | undefined } }).store
+    // Created by syncer -> attributed to syncer:
+    const addRes = await call<{ id: string }>('POST', `/bases/${base.id}/documents`, {
+      cookie: syncer.cookie,
+      body: { url: 'https://example.com/cross-13a.md', title: 'CrossDoc' },
+    })
+    expect(addRes.status).toBe(200)
+    const docId = addRes.data!.value!.id
+    await service.waitForIdle()
+    expect(rawStore.getDocument(docId)?.quotaUserId).toBe('syncer')
+    expect(service.userStorageBytes('syncer')).toBeGreaterThan(0)
+    expect(service.userStorageBytes('bob')).toBe(0)
+
+    // Refreshed interactively by bob -> quotaUserId updates to bob:
+    bodyText = '# Shared URL\n\nVersion two content refreshed by bob.'
+    const bobRefresh = await call('POST', `/documents/${docId}/refresh`, { cookie: bob.cookie })
+    expect(bobRefresh.status).toBe(200)
+    expect(rawStore.getDocument(docId)?.quotaUserId).toBe('bob')
+    expect(service.userStorageBytes('bob')).toBeGreaterThan(0)
+    expect(service.userStorageBytes('syncer')).toBe(0)
+
+    // Refreshed by background (no actor) -> quotaUserId stays bob:
+    bodyText = '# Shared URL\n\nVersion three content refreshed in background.'
+    await service.refreshUrlDocument(docId)
+    expect(rawStore.getDocument(docId)?.quotaUserId).toBe('bob')
   })
 })

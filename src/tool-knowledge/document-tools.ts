@@ -81,10 +81,6 @@ function readCitations(
   return citations.length ? { citations } : {}
 }
 
-function withCitations(text: string, citations?: readonly string[]): string {
-  return citations?.length ? `${text}\n\nCite each passage with its supplied link.\n${citations.join('\n')}` : text
-}
-
 export function registerDocumentTools(ctx: Context): void {
   const knowledge = ctx.knowledge
   ctx.tools.register(defineTool({
@@ -134,7 +130,7 @@ export function registerDocumentTools(ctx: Context): void {
           },
         },
       },
-      render: (args, value) => modelText(withCitations(budgetedDocumentPage(value, { ...args, documentId: value.id }), value.citations)),
+      render: (args, value) => modelText(budgetedDocumentPage(value, { ...args, documentId: value.id })),
     },
     async execute(args) {
       const cited = citationChunkId(args.documentId)

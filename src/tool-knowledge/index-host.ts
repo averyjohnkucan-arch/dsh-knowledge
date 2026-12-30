@@ -248,7 +248,7 @@ async function executeSearchOrRead(
       docId: doc.id,
       documentTitle: doc.title,
       baseId: doc.baseId,
-      processingRevision: doc.processing?.revision,
+      processingRevision: chunk.processingRevision ?? doc.processing?.revision,
       score: 1,
     })
     if (!citation) return page

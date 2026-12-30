@@ -7,9 +7,23 @@ import type { ContextChunkExcerpt } from '../knowledge/types.js'
 import { renderKnowledgeDocumentPage, renderKnowledgeEvidence } from './render.js'
 import { configuredCounter } from './token-budget.js'
 
-type Page = Parameters<typeof renderKnowledgeDocumentPage>[0]
+type Page = Parameters<typeof renderKnowledgeDocumentPage>[0] & { citations?: readonly string[] }
 type Count = (text: string) => number
 const insufficient = 'Insufficient space for cited evidence and metadata. Increase maxTokens.'
+
+function withCitations(text: string, citations?: readonly string[]): string {
+  return citations?.length ? `${text}\n\nCite each passage with its supplied link.\n${citations.join('\n')}` : text
+}
+
+function visibleCitationsFor(citations: readonly string[] | undefined, ordered: readonly ContextChunkExcerpt[]): string[] | undefined {
+  if (!citations?.length) return undefined
+  const visible = new Set(ordered.map(part => part.index))
+  const filtered = citations.filter(row => {
+    const match = /^\[chunk (\d+)(?:;|])/.exec(row)
+    return match !== null && visible.has(Number(match[1]))
+  })
+  return filtered.length ? filtered : undefined
+}
 
 /** Check complete strings, including provenance and continuation. BPE
  * joins are not additive, so only a measured candidate may be returned. */
@@ -35,9 +49,9 @@ function retry(count: Count, limit: number) {
 
 export function budgetedDocumentPage(value: Page, args: { documentId: string; maxTokens?: number; focus?: string }): string {
   const window = value.contextWindow
-  if (value.readMode !== 'context' || !window) return renderKnowledgeDocumentPage(value)
+  if (value.readMode !== 'context' || !window) return withCitations(renderKnowledgeDocumentPage(value), value.citations)
   const count = configuredCounter()
-  if (!count) return renderKnowledgeDocumentPage(value)
+  if (!count) return withCitations(renderKnowledgeDocumentPage(value), value.citations)
   const limit = args.maxTokens ?? 1600
   const { before, anchor, after, hasMoreBefore, hasMoreAfter } = window
   if (!anchor.text && (anchor.truncatedStart || anchor.truncatedEnd)) return retry(count, limit)
@@ -50,7 +64,7 @@ export function budgetedDocumentPage(value: Page, args: { documentId: string; ma
     ] : []),
   ].join('\n')
   const neighbours = [...before, ...after].sort((a, b) => Math.abs(a.index - anchor.index) - Math.abs(b.index - anchor.index))
-  function render(part: ContextChunkExcerpt, n: number) {
+  function render(part: ContextChunkExcerpt, n: number, includeCitations = true) {
     const ordered = [...neighbours.slice(0, n), part].sort((a, b) => a.index - b.index)
     const partial = value.truncated || n < neighbours.length || hasMoreBefore || hasMoreAfter
       || ordered.some(p => p.truncatedStart || p.truncatedEnd)
@@ -66,17 +80,20 @@ export function budgetedDocumentPage(value: Page, args: { documentId: string; ma
       ? `[partial context; knowledge_get_document(documentId=${JSON.stringify(args.documentId)}, chunkOffset=${next}, chunkLimit=1)${other}]`
       : processing && processing.completeness !== 'complete' ? '[end of available context]' : '[complete context window]'
     const body = ordered.map(p => `[chunk ${p.index}; UTF-16 ${p.textStart}-${p.textEnd}] ${serializeExcerpt(p, p === part)}`)
-    return ensureWellFormed([header, ...body, more].join('\n\n'))
+    const rendered = ensureWellFormed([header, ...body, more].join('\n\n'))
+    return includeCitations ? withCitations(rendered, visibleCitationsFor(value.citations, ordered)) : rendered
   }
-  const full = render(anchor, neighbours.length)
+  const full = render(anchor, neighbours.length, true)
   if (count(full) <= limit) return full
-  const single = render(anchor, 0)
-  if (count(single) <= limit) return fit(count, limit, neighbours.length - 1, n => render(anchor, n)).text || single
+  const single = render(anchor, 0, true)
+  if (count(single) <= limit) return fit(count, limit, neighbours.length - 1, n => render(anchor, n, true)).text || single
+  const singleNoCite = render(anchor, 0, false)
+  if (count(singleNoCite) <= limit) return singleNoCite
 
   const { text } = anchor
   const focus = args.focus && passageFocus(text, args.focus)
   const centre = focus ? Math.floor((focus.start + focus.end) / 2) : 0
-  return fit(count, limit, text.length - 1, length => {
+  const cropRender = (includeCitations: boolean) => (length: number) => {
     const offset = Math.max(0, Math.min(text.length - length, centre - Math.floor(length / 2)))
     const start = snapSliceStart(text, offset)
     const end = snapSliceEnd(text, offset + length)
@@ -85,8 +102,11 @@ export function budgetedDocumentPage(value: Page, args: { documentId: string; ma
       ...anchor, text: text.slice(start, end), textStart: anchor.textStart + start, textEnd: anchor.textStart + end,
       truncatedStart: anchor.truncatedStart || start > 0, truncatedEnd: anchor.truncatedEnd || end < text.length,
       sourceSpans: sliceSourceSpans(anchor.sourceSpans, start, end),
-    }, 0)
-  }).text || retry(count, limit)
+    }, 0, includeCitations)
+  }
+  return fit(count, limit, text.length - 1, cropRender(true)).text
+    || fit(count, limit, text.length - 1, cropRender(false)).text
+    || retry(count, limit)
 }
 
 export function budgetedEvidence(value: DocumentEvidence, args: {

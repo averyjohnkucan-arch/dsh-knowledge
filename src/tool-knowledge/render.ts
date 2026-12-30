@@ -176,10 +176,12 @@ function renderSearch(
   }
   const header = (count: number) => `${warning}${count}/${value.hits.length} hits shown (${value.scoreKind ?? value.mode})\n`
   const researchOnly = process.env.DSH_KNOWLEDGE_RESEARCH_ONLY === '1'
-  const citationHint = options.citationFor !== undefined ? ' Use the supplied source link when available. Otherwise cite the source label.' : ''
+  const citationHint = options.citationFor !== undefined && limit >= 384
+    ? ' Use the supplied source link when available. Otherwise cite the source label.'
+    : ''
   const continuation = researchOnly
     ? (value.hits[0] ? `\n[Need more context? Call knowledge_read_document with documentId=${JSON.stringify(safeLabelValue(value.hits[0].docId))}${citationHint}]` : '')
-    : exact && limit < 384
+    : limit < 384
       ? '\n[More: knowledge_get_document]'
       : `\n[Need more context? knowledge_get_document(documentId=docId, anchorChunkId=chunkId)${citationHint}]`
   const lines: string[] = []
@@ -284,12 +286,13 @@ function renderSearch(
       if (!name) continue
       line = label + '[' + name + '] ' + body
     }
-    if (options.citationFor !== undefined) {
+    if (options.citationFor !== undefined && limit >= 384) {
       const citation = options.citationFor(hit)
       const suffix = citation !== undefined
         ? `\nsource: [${citation.label}](${citation.href})`
         : '\n[source unavailable]'
-      if (displayTokens(line + suffix) <= remaining) line += suffix
+      const maxLineTokens = value.hits.length > 1 ? Math.min(share, remaining) : remaining
+      if (displayTokens(line + suffix) <= maxLineTokens) line += suffix
     }
     const tokens = displayTokens(line)
     if (tokens > remaining) continue
@@ -367,7 +370,7 @@ export function renderAutoRetrieveHit(
   const label = compact ? `[source: ${searchReference(hit)}]` : fitSourceLabel(source.text, labelBudget)
   const complete = label === source.text
   const titleVisible = complete || !compact && label.length - '…]'.length >= source.titleEnd
-  if (portable && citation) {
+  if (portable) {
     const portableLabel = /\[source: [^\]\n]*?; docId=[^;\]\n]+; chunkId=[^;\]\n]+;[^\]\n]*\]$/.test(label)
       ? label
       : `[source: …; ${searchReference(hit)}]`
@@ -401,6 +404,7 @@ export function renderAutoRetrieveHit(
         }
       }
     }
+    return { evidence: '', bodyText: '', matchText: '', anchorText: '', evidenceKeys: [] }
   }
   const separator = ' '
   const evidenceBudget = Math.max(0, budget - displayTokens(`${label}${separator}`))
@@ -529,10 +533,7 @@ function formatProof(passages: VerifiedPassage[], nameOf: (id: string) => string
       if (containsStrictIdentifier(body, id) || containsStrictIdentifier(label.title, id)) missing.delete(id)
     }
     const resolvedCitation = portable ? citationFor?.(hit) : undefined
-    if (portable && resolvedCitation && spans.length === 1) {
-      const [lo, hi] = spans[0]!
-      lines.push(portableEvidence(label.text, hit.text, { start: lo, end: hi }, resolvedCitation))
-    } else if (portable && resolvedCitation) {
+    if (portable) {
       for (const [lo, hi] of spans) {
         lines.push(portableEvidence(label.text, hit.text, { start: lo, end: hi }, resolvedCitation))
       }
@@ -570,7 +571,7 @@ export function renderAutoRetrieveBackground(
     )
     if (available <= 0) break
     const resolvedCitation = portable ? citationFor?.(candidate.hit) : undefined
-    const { evidence: line, evidenceKeys, matchText, bodyText } = !resolvedCitation && available >= AUTO_RETRIEVE_HIT_MAX_TOKENS
+    const { evidence: line, evidenceKeys, matchText, bodyText } = !portable && !resolvedCitation && available >= AUTO_RETRIEVE_HIT_MAX_TOKENS
       ? candidate
       : renderAutoRetrieveHit(candidate.hit, nameOf(candidate.hit.baseId), query, available, resolvedCitation, portable)
     if (evidenceKeys.length === 0 || displayTokens(line) > available) continue

@@ -2281,7 +2281,11 @@ export class KnowledgeService extends Service {
         if (updated === undefined) continue
         try {
           await this.runResumedRecord(updated)
-          await this.resumeStore.forget(updated.jobId)
+          if (this.shutdown.signal.aborted) return
+          const currentRecord = await this.resumeStore.owned(updated.jobId)
+          if (!currentRecord?.quotaStopped) {
+            await this.resumeStore.forget(updated.jobId)
+          }
         } catch (error) {
           if (this.shutdown.signal.aborted) return
           const message = error instanceof Error ? error.message : String(error)
@@ -3613,7 +3617,20 @@ export class KnowledgeService extends Service {
     const jobId = crypto.randomUUID()
     const now = Date.now()
     if (store.materialDirectory !== undefined && isAbsolute(request.path)) {
-      await this.resumeStore.remember({ jobId, kind: 'flat', baseId: request.baseId, path: request.path, startedAt: now })
+      await this.resumeStore.remember({
+        jobId,
+        kind: 'flat',
+        baseId: request.baseId,
+        path: request.path,
+        ...(this.authMode === 'ad'
+          ? {
+              importedBy: actor?.id ?? 'service',
+              requiresAD: true,
+              processingAsAdmin: actor ? actor.permissions.includes('settings') : true,
+            }
+          : actor?.id ? { importedBy: actor.id } : {}),
+        startedAt: now,
+      })
     }
     this.pruneJobs()
     this.jobs.set(jobId, {
@@ -4140,13 +4157,14 @@ export class KnowledgeService extends Service {
         if (this.getConfigFor(current.baseId).urlRefreshHours > 0) await store.putDocument({ ...current, urlCheckedAt })
         return { document: current, changed: false }
       }
-      const commitRefresh = async () => {
+      const commitRefresh = async (quotaUserId?: string) => {
         const latest = store.getDocument(id)
         if (!latest) throw new Error(`document not found: ${id}`)
         const rawFilePath = await store.raw?.write(latest.baseId, crypto.randomUUID(), '.md', encodeUtf8(extracted.text))
         const refreshed = await this.commitRebuiltDocument(latest, {
           text: extracted.text, title, urlCheckedAt, rawFilePath,
           candidateRawFilePath: rawFilePath, previousRawFilePath: latest.rawFilePath,
+          ...(quotaUserId !== undefined ? { quotaUserId } : {}),
         }, signal)
         return { document: refreshed, changed: true }
       }
@@ -4163,7 +4181,7 @@ export class KnowledgeService extends Service {
             ? storedDocumentBytes(latest.fileSize, latest.charCount, latest.chunkCount)
             : 0
           this.checkUserStorageQuota(actor, Math.max(0, incomingEstimate - existingBytes))
-          return commitRefresh()
+          return commitRefresh(actor.id)
         })
       }
       if (this.authMode !== 'none' && !actor) {
@@ -4184,7 +4202,7 @@ export class KnowledgeService extends Service {
           })
         }
       }
-      return commitRefresh()
+      return commitRefresh(this.authMode !== 'none' && actor ? actor.id : undefined)
     })
     return { changed: result.changed, title: result.document.title, chunkCount: result.document.chunkCount }
   }
@@ -5071,6 +5089,7 @@ export class KnowledgeService extends Service {
         children = children.filter(candidate => candidate.id !== child.id)
         childrenByParent.set(directory.id, children)
       } catch (error) {
+        this.shutdown.signal.throwIfAborted()
         items.push({
           relativePath: this.relativeSourcePath(rootPath, path),
           kind: expectedKind,
@@ -5118,6 +5137,7 @@ export class KnowledgeService extends Service {
           items.push({ relativePath, kind: 'directory', documentId: bound.id, action })
           await this.syncDirectoryNode({ rootPath, diskPath: fullPath, directory: bound, depth: depth + 1, childrenByParent, items })
         } catch (error) {
+          this.shutdown.signal.throwIfAborted()
           items.push({ relativePath, kind: 'directory', action: 'failed', error: this.directoryItemError(error) })
         }
         continue
@@ -5154,6 +5174,7 @@ export class KnowledgeService extends Service {
           ? { relativePath, kind: 'file', documentId: document.id, action: 'failed', error: { code: document.errorCode ?? 'embedding_provider', message: safeIndexingErrorMessage(document.embeddingError) } }
           : { relativePath, kind: 'file', documentId: document.id, action })
       } catch (error) {
+        this.shutdown.signal.throwIfAborted()
         items.push({ relativePath, kind: 'file', documentId: resolved.document?.id, action: 'failed', error: this.directoryItemError(error) })
       }
     }
