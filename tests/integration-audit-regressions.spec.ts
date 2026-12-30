@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
 import { createHash } from 'node:crypto'
-import { readFile, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { readFile, readdir, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -34,6 +34,9 @@ import { ConflictError, InvalidRequestError } from '../src/knowledge/service-err
 import { MemoryStore } from '../src/knowledge/memory-store.js'
 import { GraphClient } from '../src/knowledge/sharepoint.js'
 import { clearPageTokens, createPageToken, pageMarker, releaseMarkedPageTokens, splitMarkedPages } from '../src/knowledge/page-markers.js'
+import { CitationCatalog } from '../src/tool-knowledge/citation-catalog.js'
+import { citeChat, turnReferences } from '../src/tool-knowledge/chat-citations.js'
+import { DirectoryImportResumeStore } from '../src/knowledge/import-resume.js'
 import { FakeTable } from './helpers/memory-kv-table.js'
 
 const cleanups: Array<() => Promise<void>> = []
@@ -3347,5 +3350,263 @@ describe('Audit #11A regressions: bridge researchOnly/citeChat/harness/durable j
     // Disabling another non-admin user still succeeds (200):
     const aliceRes = await call('PUT', '/admin/users/alice', { cookie: bob.cookie, body: { disabled: true } })
     expect(aliceRes.status).toBe(200)
+  })
+})
+
+describe('Audit #12A regressions: import-resume validation, end-to-end bridge/indexHandler citations & URL refresh quota (#1-#3)', () => {
+  it('validates DirectoryImportResumeStore records, persists clean local/AD reindex & tree records, and reuses jobId on tree resume (#1)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'kb-resume-12a-'))
+    cleanups.push(() => rm(dir, { recursive: true, force: true }))
+    const store = new DirectoryImportResumeStore({ home: dir, chunkStorePath: join(dir, 'chunks.sqlite') }, () => {})
+
+    // Invalid combinations rejected BEFORE writing:
+    await expect(store.remember({
+      jobId: 'job-invalid-reindex-12a',
+      kind: 'reindex',
+      baseId: 'base-1',
+      path: dir,
+      importedBy: 'bob',
+      processingAsAdmin: true,
+      plan: { mode: 'full', roots: [] },
+    })).rejects.toThrow(/invalid import resume record/i)
+    await expect(store.remember({
+      jobId: 'job-invalid-ad-12a',
+      kind: 'tree',
+      baseId: 'base-1',
+      path: dir,
+      requiresAD: true,
+    })).rejects.toThrow(/invalid import resume record/i)
+    expect(await store.list()).toEqual([])
+    expect(await readdir(join(dir, 'storages', 'import-resume')).catch(() => [])).toEqual([])
+
+    // Verify startReindexBase + importDirectoryTree in BOTH local and ad modes produce valid records and ZERO .corrupt-* files:
+    for (const authMode of ['local', 'ad'] as const) {
+      const root = await mkdtemp(join(tmpdir(), `kb-resume-mode-${authMode}-`))
+      cleanups.push(() => rm(root, { recursive: true, force: true }))
+      const treeDir = join(root, 'tree')
+      await mkdir(treeDir, { recursive: true })
+      await writeFile(join(treeDir, 'doc.txt'), 'Tree document content for resume check.')
+
+      const ctx = new Context()
+      ctx.provide('webServer', { host: '127.0.0.1', register: () => () => {} })
+      ctx.provide('storageDomain', { open: async () => fakeDomain() })
+      const fiber = await ctx.plugin(KnowledgeService, {
+        ...Config({} as Config),
+        embeddingProvider: 'none',
+        embeddingModel: '',
+        chunkStorePath: join(root, 'chunks.sqlite'),
+        authMode,
+        ...(authMode === 'ad' ? { adBackend: 'mock' as const } : {}),
+      })
+      const service = ctx.get('knowledge') as KnowledgeService
+      await service.whenReady()
+      cleanups.push(() => fiber.dispose())
+      const base = await service.createBase({ name: `Resume-${authMode}`, config: { shared: true } })
+      const adminActor = {
+        id: 'bob',
+        name: 'Bob',
+        displayName: 'Bob',
+        kind: authMode,
+        groups: ['KB-Admins'],
+        permissions: ['read', 'sync', 'settings', 'models', 'policy'] as const,
+      }
+
+      // importDirectoryTree succeeds, writes valid resume record, then cleanly forgets it:
+      await service.importDirectoryTree(base.id, treeDir, undefined, adminActor)
+      await service.waitForIdle()
+
+      // startReindexBase succeeds with admin actor AND with undefined actor (service):
+      const job1 = await service.startReindexBase(base.id, adminActor)
+      const job2 = await service.startReindexBase(base.id)
+      for (let i = 0; i < 60; i++) {
+        const s1 = service.reindexJobStatus(job1.jobId)
+        const s2 = service.reindexJobStatus(job2.jobId)
+        if ((!s1 || s1.done) && (!s2 || s2.done)) break
+        await new Promise(resolve => setTimeout(resolve, 25))
+      }
+      await service.waitForIdle()
+
+      const resumeDir = join(root, 'storages', 'import-resume')
+      const files = await readdir(resumeDir).catch(() => [])
+      expect(files.filter(f => f.includes('.corrupt-'))).toEqual([])
+
+      // runResumedRecord for kind: 'tree' reuses record.jobId without calling importDirectoryTree / minting a duplicate record:
+      const treeSpy = vi.spyOn(service, 'importDirectoryTree')
+      await (service as unknown as { runResumedRecord: (r: Record<string, unknown>) => Promise<void> }).runResumedRecord({
+        jobId: 'job-resumed-tree-12a',
+        kind: 'tree',
+        baseId: base.id,
+        path: treeDir,
+        startedAt: Date.now(),
+        attempts: 1,
+      })
+      expect(treeSpy).not.toHaveBeenCalled()
+      treeSpy.mockRestore()
+    }
+  })
+
+  it('wires end-to-end indexHandler (search, read, context) -> CitationCatalog/citeChat/turnReferences in split and combined reader modes (#2)', async () => {
+    const { ctx, service, login } = await startAdFixture()
+    vi.stubEnv('DSH_KNOWLEDGE_PUBLIC_ORIGIN', 'https://kb.example')
+    vi.stubEnv('DSH_KNOWLEDGE_GROUNDED', '1')
+    vi.stubEnv('DSH_KNOWLEDGE_CHAT_READERS', '1')
+
+    const origin = 'https://kb.example'
+    // Private ownerId base (NOT visible to sessionless requireDocumentEnabled):
+    const privateBase = await service.createBase({ name: 'AlicePrivate12A' })
+    const rawStore = (service as unknown as { store: { putBase: (b: unknown) => Promise<void> } }).store
+    await rawStore.putBase({ ...privateBase, config: { ...privateBase.config, ownerId: 'alice' } })
+    await service.setInvocationSettings({ enabled: true, enabledBaseIds: [privateBase.id] })
+    await service.setConfig({ autoRetrieve: true, autoRetrieveCitation: true })
+    const doc = await service.addFileDocument({
+      baseId: privateBase.id,
+      fileName: 'private-ledger.txt',
+      contentBase64: Buffer.from('Project Orion milestone 99421 completed on 2026-08-19 under strict review.').toString('base64'),
+    })
+    await service.waitForIdle()
+
+    const alice = await login('alice', 'alice-password')
+    expect(alice.readerToken).toBeTruthy()
+
+    const handler = indexHandler(ctx)
+    const session = 'sess-12a'
+    const watchAbort = new AbortController()
+    let watchRun = ''
+    const watchDone = exchange(handler, watchAbort.signal, async peer => {
+      peer.send({ kind: 'watch', session, origin, message: 'msg-12a', reader: alice.readerToken })
+      const ack = await peer.read()
+      expect(ack.kind).toBe('watching')
+      watchRun = String(ack.run)
+      await new Promise<void>(resolve => watchAbort.signal.addEventListener('abort', () => resolve(), { once: true }))
+    })
+    await vi.waitFor(() => expect(watchRun).not.toBe(''))
+
+    const listChunksSpy = vi.spyOn(service, 'listChunks')
+    try {
+      // 1. Real indexHandler search -> CitationCatalog populates crops WITHOUT PassageReader:
+      const searchReply = await exchange(handler, AbortSignal.timeout(5000), async peer => {
+        peer.send({ kind: 'search', session, run: watchRun, query: 'Orion milestone 99421', topK: 4 })
+        return await peer.read() as { kind: string; value?: string; message?: string }
+      })
+      expect(searchReply.kind).toBe('result')
+      expect(searchReply.value).toContain('; span=')
+      expect(searchReply.value).toContain(`(${origin}/knowledge/documents/${doc.id}`)
+
+      const searchTurn = [
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'What is milestone 99421?' }] },
+        { role: 'assistant', content: [{ type: 'tool-call', id: 'tc-search', name: 'knowledge_search', arguments: '{}' }] },
+        { role: 'tool', toolCallId: 'tc-search', content: [{ type: 'text', text: searchReply.value! }] },
+      ] as unknown as Parameters<typeof turnReferences>[0]
+      const searchRefs = turnReferences(searchTurn, origin)
+      expect(searchRefs).toContain('[K1]')
+      expect(searchRefs).toContain('Project Orion milestone 99421')
+
+      // Split mode citeChat (passageReader === undefined) expands [K1] with precise excerpt= crop!
+      async function* splitStream() {
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: 'Orion milestone 99421 completed on 2026-08-19 [K1].' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'Orion milestone 99421 completed on 2026-08-19 [K1].' } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+      let splitOut = ''
+      for await (const chunk of citeChat({ provider: 'p', model: 'm', messages: searchTurn }, splitStream() as never, origin, undefined, true)) {
+        if (chunk.type === 'text-delta' && chunk.text) splitOut += chunk.text
+      }
+      expect(splitOut).toContain(`${origin}/knowledge/documents/${doc.id}`)
+      expect(splitOut).toContain('excerpt=')
+
+      // 2. Real indexHandler read -> verified trailer + span -> CitationCatalog populates crops WITHOUT PassageReader:
+      const readReply = await exchange(handler, AbortSignal.timeout(5000), async peer => {
+        peer.send({ kind: 'read', session, run: watchRun, documentId: doc.id, index: 0 })
+        return await peer.read() as { kind: string; value?: string }
+      })
+      expect(readReply.kind).toBe('result')
+      expect(readReply.value).toContain('\n\nCite each passage with its supplied link.\n[chunk 0; span=')
+      const readTurn = [
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Read Orion' }] },
+        { role: 'assistant', content: [{ type: 'tool-call', id: 'tc-read', name: 'knowledge_read_document', arguments: '{}' }] },
+        { role: 'tool', toolCallId: 'tc-read', content: [{ type: 'text', text: readReply.value! }] },
+      ] as unknown as Parameters<typeof turnReferences>[0]
+      const readCatalog = new CitationCatalog(readTurn, origin, undefined, true)
+      expect(readCatalog.size).toBe(1)
+      expect(readCatalog.references()).toContain('Project Orion milestone 99421')
+
+      // 3. Real indexHandler context -> portable span + link -> CitationCatalog populates crops:
+      const ctxText = await exchange(handler, AbortSignal.timeout(5000), async peer => {
+        peer.send({ kind: 'context', session, run: watchRun, text: 'Tell me about Project Orion milestone 99421', lifetime: '11111111-1111-4111-8111-111111111111', delivered: false })
+        const reply = await peer.read() as { kind: string; value?: { content?: Array<{ text?: string }> } | null }
+        expect(reply.kind).toBe('result')
+        peer.send({ kind: 'folded' })
+        await peer.read()
+        return reply.value?.content?.map(c => c.text ?? '').join('\n') ?? ''
+      })
+      expect(ctxText).toContain('; span=')
+      expect(ctxText).toContain(`(${origin}/knowledge/documents/${doc.id}`)
+      const ctxTurn = [
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Orion 99421?' }] },
+        { role: 'user', source: { kind: 'dsh-knowledge' }, content: [{ type: 'text', text: ctxText }] },
+      ] as unknown as Parameters<typeof turnReferences>[0]
+      const ctxCatalog = new CitationCatalog(ctxTurn, origin, undefined, true)
+      expect(ctxCatalog.size).toBe(1)
+      expect(ctxCatalog.references()).toContain('Project Orion milestone 99421')
+
+      // 4. Combined reader mode registerBridge does NOT wire unauthenticated passageReader / listChunks on private ownerId base:
+      const bridgeCtx = new Context()
+      bridgeCtx.provide('knowledge', service as never)
+      bridgeCtx.provide('tools', { register: () => {}, guard: () => {}, get: () => undefined } as unknown as never)
+      bridgeCtx.provide('systemPrompt', { section: () => {} } as unknown as never)
+      bridgeCtx.provide('webServer', { host: '127.0.0.1', register: () => () => {} })
+      registerBridge(bridgeCtx, handler, origin)
+      const bridgeStream = (bridgeCtx as unknown as {
+        bail: (event: string, opts: unknown, next: () => AsyncIterable<{ type: string; text?: string }>) => AsyncIterable<{ type: string; text?: string }>
+      }).bail('llm/stream', { provider: 'p', model: 'm', messages: searchTurn }, splitStream)
+      let bridgeOut = ''
+      for await (const chunk of bridgeStream) {
+        if (chunk.type === 'text-delta' && chunk.text) bridgeOut += chunk.text
+      }
+      expect(bridgeOut).toContain(`${origin}/knowledge/documents/${doc.id}`)
+      expect(bridgeOut).toContain('excerpt=')
+      expect(listChunksSpy).not.toHaveBeenCalled()
+    } finally {
+      listChunksSpy.mockRestore()
+      watchAbort.abort()
+      await watchDone.catch(() => {})
+    }
+  })
+
+  it('enforces per-user storageLimitBytes on POST /knowledge/documents/:id/refresh (#3)', async () => {
+    const { service, call, login } = await startAdFixture()
+    const base = await service.createBase({ name: 'UrlQuota12A', config: { shared: true } })
+    const syncer = await login('syncer', 'syncer-password')
+
+    // First import a small URL document (intercept only external example.com fetches, keep local HTTP server calls real):
+    let bodyText = '# QuotaDoc\n\nInitial tiny URL payload.'
+    const realFetch = globalThis.fetch
+    vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      const targetUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (targetUrl.startsWith('https://example.com/')) {
+        return new Response(bodyText, {
+          status: 200,
+          headers: { 'content-type': 'text/markdown; charset=utf-8' },
+        })
+      }
+      return realFetch(input, init)
+    })
+    const addRes = await call<{ id: string }>('POST', `/bases/${base.id}/documents`, {
+      cookie: syncer.cookie,
+      body: { url: 'https://example.com/quota-12a.md', title: 'QuotaDoc' },
+    })
+    expect(addRes.status).toBe(200)
+    const docId = addRes.data?.value?.id
+    expect(docId).toBeTruthy()
+    await service.waitForIdle()
+
+    // Set a tight quota that the initial tiny doc fits under, then serve a much larger refreshed payload:
+    service.setManagedUser('syncer', { storageLimitBytes: 8_000 })
+    bodyText = 'Expanded URL payload content. '.repeat(2_000)
+
+    const refreshRes = await call('POST', `/documents/${docId}/refresh`, { cookie: syncer.cookie })
+    expect(refreshRes.status).toBe(413)
+    expect(refreshRes.data?.error?.code).toBe('storage_quota_exceeded')
   })
 })

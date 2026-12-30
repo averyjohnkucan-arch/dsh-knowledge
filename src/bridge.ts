@@ -432,11 +432,15 @@ export function registerBridge(ctx: Context, socket: IndexEndpoint, origin: stri
   registerActivity(ctx)
 
   const localKnowledge = typeof ctx.get === 'function' ? ctx.get('knowledge') : undefined
-  const passageReader: PassageReader | undefined = localKnowledge
-    ? (docId, chunkId) => {
+  const passageReader: PassageReader | undefined = !chatReaders && !splitChatReaderRequired() && localKnowledge
+    ? (docId, chunkId, revision) => {
         try {
-          requireDocumentEnabled(localKnowledge, docId)
-          return localKnowledge.listChunks(docId).find(chunk => chunk.id === chunkId)?.text
+          if (!localKnowledge.isEnabled() || requireDocumentEnabled(localKnowledge, docId).processing?.revision !== revision) return undefined
+          const chunk = localKnowledge.getChunk(chunkId, false)
+          if (chunk?.id !== chunkId || chunk.docId !== docId
+            || (chunk.processingRevision && chunk.processingRevision !== revision)
+            || chunk.sourceSpans?.some(span => span.revision !== revision)) return undefined
+          return chunk.text
         } catch {
           return undefined
         }

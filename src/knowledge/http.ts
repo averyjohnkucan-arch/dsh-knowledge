@@ -1172,7 +1172,9 @@ async function route(
         }
         return service.getDeleteImpact(documentId)
       }
-      if (segments[2] === 'refresh' && method === 'POST') return service.refreshUrlDocument(documentId)
+      if (segments[2] === 'refresh' && method === 'POST') {
+        return service.refreshUrlDocument(documentId, authMode !== 'none' ? (user ?? null) : undefined)
+      }
       if (segments[2] === 'text-window' && method === 'GET') {
         const before = strictIntQuery(query, 'before', 0, Number.MAX_SAFE_INTEGER)
         const after = strictIntQuery(query, 'after', 0, Number.MAX_SAFE_INTEGER)

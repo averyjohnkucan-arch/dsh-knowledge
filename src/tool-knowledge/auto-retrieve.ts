@@ -188,6 +188,8 @@ export interface AutoRetrieveAccessOptions {
   readonly filterHitIds?: (docIds: readonly string[], signal: AbortSignal) => Promise<ReadonlySet<string>>
   /** Never invoke remote rerankers for signed-in reader requests. */
   readonly localOnlyRerank?: boolean
+  /** Emit portable `; span=start-end]` + `[label](href)` frames for split/reader CitationCatalog. */
+  readonly portable?: boolean
 }
 
 /** Search the bases for `text` and build the background message to fold into
@@ -430,8 +432,11 @@ async function prepareBackground(
         counts.set(hit.baseId, count)
       }
       if (!fresh) return
+      const citationFor = access?.portable
+        ? (hit: SearchHit) => knowledge.citationFor?.(hit)
+        : undefined
       const verified = renderVerifiedBackground(passages, id => bases.find(b => b.id === id)?.name ?? id,
-        knowledge.getConfig().autoRetrieveCitation !== false, identifiers)
+        knowledge.getConfig().autoRetrieveCitation !== false, identifiers, citationFor, access?.portable === true)
       if (!verified) return
       return { ...background(verified), answerCheck: createAnswerCheck(text, passages, verified.sections, verified.origins) }
     }
@@ -612,9 +617,18 @@ async function prepareBackground(
         }
       }
     }
+    const citationFor = access?.portable
+      ? (hit: SearchHit) => {
+          const { contextWindow, ...anchor } = hit
+          return knowledge.citationFor?.(contextWindow
+            ? { ...anchor, sourceSpans: [...(hit.sourceSpans ?? []), ...(contextWindow.anchor.sourceSpans ?? [])] }
+            : hit)
+        }
+      : undefined
     const rendered = renderAutoRetrieveBackground(companion ? [...compact, companion] : compact, nameOf, relevanceQuery, identifiers,
       knowledge.getConfig().autoRetrieveCitation !== false, (match, title, body) =>
-        supportsQuestion(match, title, body) || (companion?.matchText === match && companion.hit.documentTitle === title), comparison)
+        supportsQuestion(match, title, body) || (companion?.matchText === match && companion.hit.documentTitle === title),
+      comparison, citationFor, access?.portable === true)
     if (rendered === undefined || signal?.aborted) return undefined
 
     return background(rendered)

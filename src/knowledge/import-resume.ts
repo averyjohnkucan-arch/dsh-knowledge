@@ -274,7 +274,7 @@ export class DirectoryImportResumeStore {
       throw new Error(`refusing to overwrite import resume record ${input.jobId}: it belongs to another store/profile`)
     }
     if (existing?.retired) throw new Error(`cannot reopen retired job ${input.jobId}`)
-    await this.writeRecord({
+    const record: ResumeRecord = {
       version: 1,
       jobId: input.jobId,
       kind: input.kind,
@@ -291,7 +291,10 @@ export class DirectoryImportResumeStore {
       startedAt: input.startedAt ?? now,
       updatedAt: now,
       store: this.identity,
-    })
+    }
+    const parsed = parseRecord(record)
+    if (!parsed) throw new Error(`invalid import resume record for job ${input.jobId}`)
+    await this.writeRecord(parsed)
   }
 
   /**

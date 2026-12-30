@@ -1,8 +1,9 @@
 import { clampInt } from '../knowledge/bounds.js'
+import { originalCitationFor } from '../knowledge/citations.js'
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import type { DirectorySyncItem, DirectorySyncResult } from '../knowledge/types.js'
-import type { DocumentEvidence } from '../knowledge/processing-types.js'
+import type { DirectorySyncItem, DirectorySyncResult, KnowledgeDocument } from '../knowledge/types.js'
+import type { DocumentEvidence, DocumentSourceSpan } from '../knowledge/processing-types.js'
 import { budgetedDocumentPage, budgetedEvidence } from './document-budget.js'
 import { modelText, renderKnowledgeReadResult } from './render.js'
 import { citationChunkId } from './short-citation.js'
@@ -49,6 +50,41 @@ function assertToolRange(name: string, value: number | undefined, min: number, m
   }
 }
 
+const citationsSchema = { type: 'array', items: { type: 'string' } } as const
+
+function readCitations(
+  knowledge: Context['knowledge'],
+  doc: KnowledgeDocument,
+  chunks: ReadonlyArray<{
+    index: number
+    id?: string
+    chunkId?: string
+    sourceSpans?: readonly DocumentSourceSpan[]
+    processingRevision?: string
+  }>,
+): { citations?: string[] } {
+  const origin = knowledge.citationOrigin?.()
+  if (!origin || (!doc.rawFilePath && !doc.externalOriginal)) return {}
+  const citations: string[] = []
+  for (const chunk of chunks) {
+    const chunkId = chunk.chunkId ?? chunk.id
+    if (!chunkId) continue
+    const source = originalCitationFor({
+      docId: doc.id,
+      chunkId,
+      sourceSpans: chunk.sourceSpans,
+      processingRevision: chunk.processingRevision ?? doc.processing?.revision,
+    }, doc, origin)
+    if (!source) continue
+    citations.push(`[chunk ${chunk.index}] [${source.label}](${source.href})`)
+  }
+  return citations.length ? { citations } : {}
+}
+
+function withCitations(text: string, citations?: readonly string[]): string {
+  return citations?.length ? `${text}\n\nCite each passage with its supplied link.\n${citations.join('\n')}` : text
+}
+
 export function registerDocumentTools(ctx: Context): void {
   const knowledge = ctx.knowledge
   ctx.tools.register(defineTool({
@@ -71,6 +107,7 @@ export function registerDocumentTools(ctx: Context): void {
         type: 'object',
         additionalProperties: false,
         properties: {
+          citations: citationsSchema,
           readMode: { type: 'string', enum: ['page', 'context'], required: true },
           id: { type: 'string', required: true },
           title: { type: 'string', required: true },
@@ -97,7 +134,7 @@ export function registerDocumentTools(ctx: Context): void {
           },
         },
       },
-      render: (args, value) => modelText(budgetedDocumentPage(value, { ...args, documentId: value.id })),
+      render: (args, value) => modelText(withCitations(budgetedDocumentPage(value, { ...args, documentId: value.id }), value.citations)),
     },
     async execute(args) {
       const cited = citationChunkId(args.documentId)
@@ -145,6 +182,7 @@ export function registerDocumentTools(ctx: Context): void {
           ...result.contextWindow.after,
         ]
         return toolOutput({
+          ...readCitations(knowledge, doc, ordered),
           readMode: 'context' as const,
           id: result.id,
           title: result.title,
@@ -170,6 +208,7 @@ export function registerDocumentTools(ctx: Context): void {
       const chunks = knowledge.listChunks(documentId, limit, offset, false)
       const nextChunkOffset = offset + chunks.length
       return toolOutput({
+        ...readCitations(knowledge, doc, chunks),
         readMode: 'page' as const,
         id: doc.id,
         title: doc.title,

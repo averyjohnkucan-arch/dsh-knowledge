@@ -10,7 +10,11 @@ import { buildAutoRetrieveMessage } from './auto-retrieve.js'
 import { chatReaderPattern, splitChatReaderEnabled, splitChatReaderRequired } from './chat-reader-admission.js'
 import { MAX_INDEX_EVENTS, serveIndex, untilAbort, type Channel } from './index-channel.js'
 import { readerSearchPolicy } from './reader-policy.js'
-import { renderKnowledgeDocumentPage, renderKnowledgeSearchResult, SEARCH_RENDER_MAX_TOKENS } from './render.js'
+import {
+  clipRange, portableEvidence, renderKnowledgeDocumentPage, renderKnowledgeSearchResult,
+  SEARCH_RENDER_MAX_TOKENS, sourceLabel,
+} from './render.js'
+import { displayTokens } from './token-budget.js'
 import { IndexResearchJobs } from './index-research-jobs.js'
 import { ResearchOutputLimit, runResearch, type Decide, type ResearchStep } from './research.js'
 import { indexerRoute, modelDecisions } from './research-tool.js'
@@ -231,13 +235,34 @@ async function executeSearchOrRead(
       ? service.chunkAtIndex(req.documentId, req.index)
       : service.getDocument(req.documentId, { includeChunks: true }).chunks?.find(item => item.index === req.index)
     if (!chunk) return 'No matching passages.'
-    return renderKnowledgeDocumentPage({
+    const page = renderKnowledgeDocumentPage({
       title: doc.title,
       chunkCount: doc.chunkCount,
       chunks: [{ index: chunk.index, heading: chunk.heading, text: chunk.text, sourceSpans: chunk.sourceSpans }],
       processing: doc.processing,
       truncated: false,
     })
+    const citation = service.citationFor?.({
+      ...chunk,
+      chunkId: chunk.id,
+      docId: doc.id,
+      documentTitle: doc.title,
+      baseId: doc.baseId,
+      processingRevision: doc.processing?.revision,
+      score: 1,
+    })
+    if (!citation) return page
+    const bodyStart = page.indexOf('\n') + 1
+    const renderedChunk = ensureWellFormed(chunk.text)
+    const completeSuffix = '\n\n[complete]'
+    const chunkEnd = page.endsWith(completeSuffix) ? page.length - completeSuffix.length : -1
+    const chunkPos = chunkEnd >= bodyStart && renderedChunk.length > 0 && page.slice(chunkEnd - renderedChunk.length, chunkEnd) === renderedChunk
+      ? chunkEnd - renderedChunk.length
+      : -1
+    const span = chunkPos >= bodyStart
+      ? `; span=${chunkPos - bodyStart}-${chunkEnd - bodyStart}`
+      : ''
+    return `${page}\n\nCite each passage with its supplied link.\n[chunk ${chunk.index}${span}] [${citation.label}](${citation.href})`
   }
 
   const searchFn = reader && ext.searchAuthorized
@@ -263,6 +288,30 @@ async function executeSearchOrRead(
   signal.throwIfAborted()
   if (!hits.length) return 'No matching passages.'
   const baseNames = new Map(service.listBases().map(base => [base.id, base.name]))
+  const citations = hits.map(hit => service.citationFor?.(hit))
+  if (citations.some(Boolean)) {
+    const guidance = 'Cite each passage with its supplied link.'
+    const headerReserve = displayTokens(`${hits.length}/${hits.length} hits shown\n${guidance}\n\n`)
+    let remaining = SEARCH_RENDER_MAX_TOKENS - headerReserve
+    const lines: string[] = []
+    for (const [index, hit] of hits.entries()) {
+      const citation = citations[index]
+      const label = sourceLabel(hit, baseNames.get(hit.baseId)).text
+      const rankPrefix = `[${index + 1}] ${hit.score.toFixed(3)} `
+      const frame = rankPrefix + portableEvidence(label, '', { start: hit.text.length, end: hit.text.length }, citation)
+      const budget = Math.floor(remaining / (hits.length - index)) - displayTokens(frame + '\n\n')
+      const range = clipRange(hit.text, req.query, Math.min(4000, Math.max(0, budget)))
+      if (range.end <= range.start) continue
+      const line = rankPrefix + portableEvidence(label, hit.text, range, citation)
+      const cost = displayTokens(line + '\n\n')
+      if (cost > remaining) continue
+      lines.push(line)
+      remaining -= cost
+    }
+    return lines.length
+      ? ensureWellFormed(`${lines.length}/${hits.length} hits shown\n${guidance}\n\n${lines.join('\n\n')}`)
+      : 'No matching passages.'
+  }
   return renderKnowledgeSearchResult(
     { ...result, hits },
     baseId => baseNames.get(baseId),
@@ -531,7 +580,7 @@ export function indexHandler(ctx: Context) {
 
     if (req.kind === 'context') {
       const historyId = req.lifetime ? JSON.stringify([req.session, req.lifetime, reader?.id]) : req.session
-      let access: Parameters<typeof buildAutoRetrieveMessage>[5]
+      let access: Parameters<typeof buildAutoRetrieveMessage>[5] = { portable: true }
       if (reader) {
         const visible = await resolveScopeBases(service, ext, undefined, reader, signal)
         check()
@@ -542,6 +591,7 @@ export function indexHandler(ctx: Context) {
           : (searchReq: Parameters<KnowledgeService['search']>[0], opts?: Parameters<KnowledgeService['search']>[1]) =>
               service.search(searchReq, { ...opts, ...readerSearchPolicy(reader) })
         access = {
+          portable: true,
           allowedBaseIds,
           localOnlyRerank: true,
           search: searchFn,

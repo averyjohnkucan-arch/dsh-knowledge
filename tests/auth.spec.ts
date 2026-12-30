@@ -296,16 +296,17 @@ class SamDB:
     def search(self, base='', scope=0, expression=None, attrs=None):
         user_sid = b'S-1-5-21-100-200-300-1001'
         group_sid = b'S-1-5-21-100-200-300-2001'
+        group_sid_no_sam = b'S-1-5-21-100-200-300-2002'
         if base == '' and scope == 0:
             if self.mode in ('windows', 'windows_multi_bytes'):
                 # Windows Server AD DS RootDSE does NOT return tokenGroups.
                 return [_Entry('', {})]
-            return [_Entry('', {'tokenGroups': [user_sid, group_sid]})]
+            return [_Entry('', {'tokenGroups': [user_sid, group_sid, group_sid_no_sam]})]
         if base == '<SID=S-1-5-21-100-200-300-1001>' and scope == 0:
             return [_Entry('CN=Alice,CN=Users,DC=corp,DC=example', {
                 'objectSid': [user_sid],
                 'objectClass': [b'top', b'person', b'user'],
-                'tokenGroups': [user_sid, group_sid],
+                'tokenGroups': [user_sid, group_sid, group_sid_no_sam],
             })]
         if base == 'DC=corp,DC=example' and expression and 'objectClass=user' in expression:
             if self.mode == 'windows_multi_bytes':
@@ -330,13 +331,18 @@ class SamDB:
             return [_Entry(base, {
                 'objectSid': [user_sid],
                 'objectClass': [b'top', b'person', b'user'],
-                'tokenGroups': [group_sid],
+                'tokenGroups': [group_sid, group_sid_no_sam],
             })]
         if base == 'DC=corp,DC=example' and expression and 'objectClass=group' in expression:
-            return [_Entry('CN=KB-Readers,CN=Users,DC=corp,DC=example', {
-                'objectSid': [group_sid],
-                'sAMAccountName': 'KB-Readers',
-            })]
+            return [
+                _Entry('CN=KB-Readers,CN=Users,DC=corp,DC=example', {
+                    'objectSid': [group_sid],
+                    'sAMAccountName': [b'KB-Readers'],
+                }),
+                _Entry('CN=NoSamGroup,CN=Users,DC=corp,DC=example', {
+                    'objectSid': [group_sid_no_sam],
+                }),
+            ]
         return []
 `)
 
@@ -344,7 +350,7 @@ class SamDB:
     const payload = JSON.stringify({
       action: 'groups',
       dc: 'dc01.corp.example',
-      groups: ['KB-Readers', 'KB-Admins'],
+      groups: ['KB-Readers', 'KB-Admins', 'S-1-5-21-100-200-300-2001', 'S-1-5-21-100-200-300-2002'],
       principal: 'alice@CORP.EXAMPLE',
     })
 
@@ -357,8 +363,8 @@ class SamDB:
       const parsed = JSON.parse(stdout) as { userSid: string; groupSids: string[]; groups: string[] }
       expect(parsed).toEqual({
         userSid: 'S-1-5-21-100-200-300-1001',
-        groupSids: ['S-1-5-21-100-200-300-2001'],
-        groups: ['KB-Readers'],
+        groupSids: ['S-1-5-21-100-200-300-2001', 'S-1-5-21-100-200-300-2002'],
+        groups: ['KB-Readers', 'S-1-5-21-100-200-300-2001', 'S-1-5-21-100-200-300-2002'],
       })
     }
   })

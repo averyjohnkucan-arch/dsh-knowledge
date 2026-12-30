@@ -2314,7 +2314,9 @@ export class KnowledgeService extends Service {
       this.jobs.set(record.jobId, job)
       await this.runDirectoryImport(record.jobId, files)
     } else if (record.kind === 'tree') {
-      await this.importDirectoryTree(record.baseId, record.path, record.parentDirectoryId)
+      await this.processingGate.withDirectory(record.baseId, () =>
+        this.withDirectorySyncLock(record.baseId, () => this.importDirectoryTreeUnlocked(record.baseId, record.path, record.parentDirectoryId)),
+      )
     } else if (record.kind === 'reindex') {
       const roots = record.plan?.roots ?? []
       const job: BackgroundJob = {
@@ -3750,9 +3752,13 @@ export class KnowledgeService extends Service {
         baseId,
         path,
         ...(parentDirectoryId !== undefined ? { parentDirectoryId } : {}),
-        ...(actor?.id ? { importedBy: actor.id } : {}),
-        ...(this.authMode === 'ad' ? { requiresAD: true } : {}),
-        ...(actor?.permissions.includes('settings') ? { processingAsAdmin: true } : {}),
+        ...(this.authMode === 'ad'
+          ? {
+              importedBy: actor?.id ?? 'service',
+              requiresAD: true,
+              processingAsAdmin: actor ? actor.permissions.includes('settings') : true,
+            }
+          : actor?.id ? { importedBy: actor.id } : {}),
         startedAt: now,
       })
     }
@@ -4114,7 +4120,7 @@ export class KnowledgeService extends Service {
   }
 
   /** Publish changed URL content through the same generation journal as file rebuilds. */
-  async refreshUrlDocument(id: string): Promise<{ changed: boolean; title: string; chunkCount: number }> {
+  async refreshUrlDocument(id: string, actor?: SessionUser | null): Promise<{ changed: boolean; title: string; chunkCount: number }> {
     this.assertProcessingAdmitted()
     const store = this.requireStore()
     const document = store.getDocument(id)
@@ -4134,12 +4140,51 @@ export class KnowledgeService extends Service {
         if (this.getConfigFor(current.baseId).urlRefreshHours > 0) await store.putDocument({ ...current, urlCheckedAt })
         return { document: current, changed: false }
       }
-      const rawFilePath = await store.raw?.write(current.baseId, crypto.randomUUID(), '.md', encodeUtf8(extracted.text))
-      const refreshed = await this.commitRebuiltDocument(current, {
-        text: extracted.text, title, urlCheckedAt, rawFilePath,
-        candidateRawFilePath: rawFilePath, previousRawFilePath: current.rawFilePath,
-      }, signal)
-      return { document: refreshed, changed: true }
+      const commitRefresh = async () => {
+        const latest = store.getDocument(id)
+        if (!latest) throw new Error(`document not found: ${id}`)
+        const rawFilePath = await store.raw?.write(latest.baseId, crypto.randomUUID(), '.md', encodeUtf8(extracted.text))
+        const refreshed = await this.commitRebuiltDocument(latest, {
+          text: extracted.text, title, urlCheckedAt, rawFilePath,
+          candidateRawFilePath: rawFilePath, previousRawFilePath: latest.rawFilePath,
+        }, signal)
+        return { document: refreshed, changed: true }
+      }
+      const incomingEstimate = estimateFileStorageBytes(
+        Buffer.byteLength(extracted.text, 'utf8'),
+        this.getConfigFor(current.baseId).chunkSize,
+      )
+      if (this.authMode !== 'none' && actor && !actor.permissions.includes('settings')) {
+        return this.withUserQuotaLock(actor, async () => {
+          const latest = store.getDocument(id)
+          if (!latest) throw new Error(`document not found: ${id}`)
+          const attributedOwner = latest.quotaUserId ?? store.getBase(latest.baseId)?.config?.ownerId
+          const existingBytes = attributedOwner === actor.id
+            ? storedDocumentBytes(latest.fileSize, latest.charCount, latest.chunkCount)
+            : 0
+          this.checkUserStorageQuota(actor, Math.max(0, incomingEstimate - existingBytes))
+          return commitRefresh()
+        })
+      }
+      if (this.authMode !== 'none' && !actor) {
+        const attributedOwner = current.quotaUserId ?? store.getBase(current.baseId)?.config?.ownerId
+        if (attributedOwner && store.managedUser(attributedOwner)?.storageLimitBytes !== undefined) {
+          return this.userQuotaLocks.run(attributedOwner, async () => {
+            const latest = store.getDocument(id)
+            if (!latest) throw new Error(`document not found: ${id}`)
+            const limit = store.managedUser(attributedOwner)?.storageLimitBytes
+            if (limit !== undefined) {
+              const existingBytes = storedDocumentBytes(latest.fileSize, latest.charCount, latest.chunkCount)
+              const delta = Math.max(0, incomingEstimate - existingBytes)
+              if (delta > 0 && this.userStorageBytes(attributedOwner) + delta > limit) {
+                throw new AuthError(413, 'storage_quota_exceeded', `Storage limit exceeded (${limit} bytes)`)
+              }
+            }
+            return commitRefresh()
+          })
+        }
+      }
+      return commitRefresh()
     })
     return { changed: result.changed, title: result.document.title, chunkCount: result.document.chunkCount }
   }
@@ -5316,9 +5361,9 @@ export class KnowledgeService extends Service {
         baseId,
         path: store.materialDirectory,
         plan: { mode: damagedOnly ? 'damaged' : 'full', roots: targetIds },
-        ...(actor?.id ? { importedBy: actor.id } : {}),
-        ...(this.authMode === 'ad' ? { requiresAD: true } : {}),
-        ...(actor?.permissions.includes('settings') ? { processingAsAdmin: true } : {}),
+        ...(this.authMode === 'ad'
+          ? { importedBy: actor?.id ?? 'service', requiresAD: true }
+          : actor?.id ? { importedBy: actor.id } : {}),
         startedAt: now,
       })
     }
