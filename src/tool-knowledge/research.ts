@@ -193,7 +193,10 @@ function finding(value: unknown, sources: Map<string, Source>, service: Knowledg
   return {
     claim, source: source.id, baseId: hit.baseId, documentId: hit.docId, chunkId: hit.chunkId,
     ...(heading && { tableHeading: heading }),
-    quote, citation: citationOf({ ...hit, text: quote }, cite),
+    quote,
+    citation: cite !== undefined
+      ? ensureWellFormed(`[${cite.label}](${cite.href})\n${quote.split('\n').map(line => `> ${line}`).join('\n')}`)
+      : citationOf({ ...hit, text: quote }),
   }
 }
 

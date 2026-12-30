@@ -216,7 +216,9 @@ function renderSearch(
     const share = options.fullContext ? remaining : bridge ? (reserve ? Math.floor(remaining / 2) : remaining)
       : parent ? Math.max(fair, Math.floor(remaining * 0.8)) : Math.max(fair, lead)
     const label = searchLabel(hit, index, baseNameOf(hit.baseId), share, parent?.rank)
-    const labelCost = displayTokens(label)
+    const isSourceFrame = label.includes('[source: ') && label.endsWith(']\n')
+    const stampChars = options.citationFor !== undefined && limit >= 384 && isSourceFrame
+    const labelCost = displayTokens(stampChars ? `${label.slice(0, -2)}; chars=99999]\n` : label)
     let budget = share - labelCost
     if (budget < 4) continue
     const sourceKey = JSON.stringify([hit.baseId, hit.docId, hit.processingRevision ?? hit.sourceSpans?.[0]?.revision])
@@ -278,21 +280,29 @@ function renderSearch(
     if (!body) continue
     const matches = (hop: NonNullable<SearchHit['hop']>) =>
       cropAnchor === undefined ? proves(hit, ranges, hop) : visibleLink(cropAnchor, hop)
-    let line = label + body
+    let renderedBody = body
     if (hit.hop && !matches(hit.hop)) {
       // A title-only target must show its bridge, even when the ordinary
       // display title is clipped. Never credit generated IDs as evidence.
       const name = bridgeLabel(hit, hit.hop, safeLabelValue)
       if (!name) continue
-      line = label + '[' + name + '] ' + body
+      renderedBody = '[' + name + '] ' + body
     }
+    const headerLabel = stampChars ? `${label.slice(0, -2)}; chars=${renderedBody.length}]\n` : label
+    let line = headerLabel + renderedBody
     if (options.citationFor !== undefined && limit >= 384) {
       const citation = options.citationFor(hit)
-      const suffix = citation !== undefined
-        ? `\nsource: [${citation.label}](${citation.href})`
-        : '\n[source unavailable]'
-      const maxLineTokens = value.hits.length > 1 ? Math.min(share, remaining) : remaining
-      if (displayTokens(line + suffix) <= maxLineTokens) line += suffix
+      if (citation !== undefined) {
+        if (stampChars) {
+          const suffix = `\nsource: [${citation.label}](${citation.href})`
+          const maxLineTokens = value.hits.length > 1 ? Math.min(share, remaining) : remaining
+          if (displayTokens(line + suffix) <= maxLineTokens) line += suffix
+        }
+      } else {
+        const suffix = '\n[source unavailable]'
+        const maxLineTokens = value.hits.length > 1 ? Math.min(share, remaining) : remaining
+        if (displayTokens(line + suffix) <= maxLineTokens) line += suffix
+      }
     }
     const tokens = displayTokens(line)
     if (tokens > remaining) continue
@@ -791,6 +801,7 @@ export function citationOf(hit: SearchHit, citation?: OriginalSourceCitation | n
     try {
       const url = new URL(resolved.href)
       url.searchParams.delete('chunk')
+      url.searchParams.delete('excerpt')
       originalHref = url.toString()
     } catch {
       // keep the original href when it is not an absolute URL

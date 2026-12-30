@@ -171,13 +171,15 @@ export class CitationCatalog {
         const rankMatch = FRAME_LINE_PREFIX.exec(beforeFrame)
         if (!rankMatch) continue
         const rank = rankMatch[1] ? Number(rankMatch[1]) : undefined
-        // While a frame is still open without having closed at its link, do not
-        // allow an unranked `[source: ...]` inside its body to replace it.
-        // An explicit `; span=A-B]` frame has a verified byte end so an unlinked
-        // text/URL frame never wedges subsequent top-level frames.
+        if (kind === 'context' && rank !== undefined) continue
+        // While an unspanned frame is still open without having closed at its
+        // link, never allow ANY subsequent frame (ranked or unranked) inside
+        // its body to replace it. An explicit `; span=A-B]` or `; chars=N]`
+        // frame has a verified UTF-16 body end so an unlinked text/URL frame
+        // never wedges subsequent top-level frames.
         if (activeFrame) {
+          if (!activeFrame.explicitSpan) continue
           if (headerIndex < activeFrame.endOffset) continue
-          if (rank === undefined && !activeFrame.explicitSpan) continue
           if (rank !== undefined && activeFrame.rank !== undefined && rank <= activeFrame.rank) continue
           if (rank !== undefined && maxRank !== undefined && rank > maxRank) continue
           if (rank !== undefined && maxShown !== undefined && acceptedRankedFrames >= maxShown) continue
@@ -189,11 +191,16 @@ export class CitationCatalog {
         const docId = header[1]!
         const chunkId = header[2]!
         const span = /; span=(\d{1,9})-(\d{1,9})\]$/.exec(header[0])
+        const chars = !span ? /; chars=(\d{1,9})\]$/.exec(header[0]) : null
         const start = headerIndex + header[0].length + 1
-        const stop = span ? start + Number(span[2]) - Number(span[1]) : undefined
+        const stop = span
+          ? start + Number(span[2]) - Number(span[1])
+          : chars
+            ? start + Number(chars[1])
+            : undefined
         let endOffset = headerIndex + header[0].length
         let explicitSpan = false
-        if (stop !== undefined && stop >= start && content[start - 1] === '\n' && (stop === content.length || content[stop] === '\n')) {
+        if (stop !== undefined && stop >= start && stop <= content.length && content[start - 1] === '\n' && (stop === content.length || content[stop] === '\n')) {
           evidenceEnd = stop
           endOffset = stop
           explicitSpan = true
@@ -230,6 +237,7 @@ export class CitationCatalog {
           if (!/(?:^|\n)\[chunk \d+(?:; span=\d+-\d+(?:; offset=\d+)?)?\] $/.test(prefix)) continue
         } else {
           if (!frame || offset < evidenceEnd || frame.index! + frame[0].length > offset) continue
+          if (activeFrame!.explicitSpan && !/^\n(?:source: )?$/.test(content.slice(activeFrame!.endOffset, offset))) continue
           activeFrame = undefined
           evidenceEnd = offset + match[0].length
         }

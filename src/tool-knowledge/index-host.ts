@@ -289,7 +289,7 @@ async function executeSearchOrRead(
   if (!hits.length) return 'No matching passages.'
   const baseNames = new Map(service.listBases().map(base => [base.id, base.name]))
   const citations = hits.map(hit => service.citationFor?.(hit))
-  if (citations.some(Boolean)) {
+  if (citations.some(Boolean) || Boolean(service.citationOrigin?.())) {
     const guidance = 'Cite each passage with its supplied link.'
     const headerReserve = displayTokens(`${hits.length}/${hits.length} hits shown\n${guidance}\n\n`)
     let remaining = SEARCH_RENDER_MAX_TOKENS - headerReserve
@@ -315,7 +315,7 @@ async function executeSearchOrRead(
   return renderKnowledgeSearchResult(
     { ...result, hits },
     baseId => baseNames.get(baseId),
-    { maxTokens: SEARCH_RENDER_MAX_TOKENS, citationFor: hit => service.citationFor?.(hit) },
+    { maxTokens: SEARCH_RENDER_MAX_TOKENS },
   )
 }
 
