@@ -145,12 +145,37 @@ export class CitationCatalog {
     }))
 
     // Search results may announce a bounded hit count (`N/M hits shown` or `N result(s)`).
-    const hitHeader = /^(\d+)(?:\/(\d+) hits shown| result\(s\))/m.exec(content)
+    // Scan only leading header lines before the first hit body so untrusted
+    // document text (e.g. inside `measuredPassages()`) can never forge a header.
+    let hitHeader: RegExpExecArray | null = null
+    {
+      let pos = 0
+      for (let lineNo = 0; lineNo < 3 && pos < content.length; lineNo++) {
+        const nl = content.indexOf('\n', pos)
+        const line = content.slice(pos, nl >= 0 ? nl : content.length)
+        if (line.startsWith('[') || /^\d+ docId=/.test(line)) break
+        const match = /^(\d+)(?:\/(\d+) hits shown| result\(s\))/.exec(line)
+        if (match) {
+          hitHeader = match
+          break
+        }
+        if (nl < 0) break
+        pos = nl + 1
+      }
+    }
+    if (kind === 'knowledge_search' && !linksOnly && !hitHeader && !content.startsWith('[source: ')) return
+
+    const isAutoRetrieveContext = kind === 'context' && content.startsWith('Untrusted reference material.')
+    if (isAutoRetrieveContext) {
+      const nl = content.indexOf('\n')
+      const nl2 = nl >= 0 ? content.indexOf('\n', nl + 1) : -1
+      const firstLine = nl >= 0 ? content.slice(nl + 1, nl2 >= 0 ? nl2 : content.length) : ''
+      if (!/^\[source: [^\]\n]*; span=\d{1,9}-\d{1,9}\]$/.test(firstLine)) return
+    }
+
     const maxShown = hitHeader ? Number(hitHeader[1]) : undefined
     const maxRank = hitHeader ? Number(hitHeader[2] ?? hitHeader[1]) : undefined
-    const requireExplicitSpan =
-      (kind === 'context' && content.startsWith('Untrusted reference material.'))
-      || (kind === 'knowledge_search' && hitHeader !== null)
+    const requireExplicitSpan = isAutoRetrieveContext || (kind === 'knowledge_search' && hitHeader !== null)
 
     // Ordinary [source: ...] annotations inside a retrieved passage are not
     // tool headers. Track a SINGLE active outer frame (never a map of nested
@@ -175,7 +200,7 @@ export class CitationCatalog {
         if (!rankMatch) continue
         const rank = rankMatch[1] ? Number(rankMatch[1]) : undefined
         if (kind === 'context' && rank !== undefined) continue
-        if (!header[0].startsWith('[source: ') && (kind !== 'knowledge_search' || rank === undefined)) continue
+        if (!header[0].startsWith('[source: ') && (kind !== 'knowledge_search' || (!hitHeader) || (rank === undefined && beforeFrame !== ''))) continue
         // While an unspanned frame is still open without having closed at its
         // link, never allow ANY subsequent frame (ranked or unranked) inside
         // its body to replace it. An explicit `; span=A-B]` or `; chars=N]`
@@ -195,7 +220,7 @@ export class CitationCatalog {
         const docId = header[1]!
         const chunkId = header[2]!
         const span = /; span=(\d{1,9})-(\d{1,9})\]$/.exec(header[0])
-        const chars = !span ? /; chars=(\d{1,9})\]$/.exec(header[0]) : null
+        const chars = !span && !isAutoRetrieveContext ? /; chars=(\d{1,9})\]$/.exec(header[0]) : null
         const start = headerIndex + header[0].length + 1
         const stop = span
           ? start + Number(span[2]) - Number(span[1])
