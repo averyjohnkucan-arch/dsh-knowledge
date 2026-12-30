@@ -1,4 +1,5 @@
 import { C } from './theme.js'
+import { checkSession } from './session-events.js'
 import type { KnowledgeKey, Translate } from './locales.js'
 import { stageKeys } from './processing-evidence.js'
 import { useEffect, useRef, useState } from 'react'
@@ -82,6 +83,7 @@ function useSnapshot<T>(endpoint: string | null, clock: { current: number }) {
       const timeout = window.setTimeout(() => request.abort(), 10_000)
       try {
         const response = await fetch(endpoint, { credentials: 'same-origin', signal: request.signal })
+        checkSession(response)
         const envelope = await response.json() as { ok: boolean; value?: T }
         if (cancelled || sequence !== requestSequence.current) return
         if (envelope.ok && envelope.value) {
@@ -249,6 +251,7 @@ export function BasePipelinePanel({ t, baseId, canManage = false, compact = fals
         credentials: 'same-origin',
         headers: { 'x-dsh-knowledge-management': '1' },
       })
+      checkSession(response)
       let envelope: { ok?: boolean; value?: { paused?: boolean }; error?: { message?: string } } = {}
       try { envelope = await response.json() as typeof envelope } catch { /* non-JSON proxy error */ }
       if (mountSignal?.aborted) return
@@ -288,6 +291,7 @@ export function BasePipelinePanel({ t, baseId, canManage = false, compact = fals
         headers: { 'content-type': 'application/json', 'x-dsh-knowledge-management': '1' },
         body: JSON.stringify({ damagedOnly: true }),
       })
+      checkSession(response)
       if (mountSignal?.aborted) return
       if (!response.ok) {
         let result: { error?: { message?: string } } = {}

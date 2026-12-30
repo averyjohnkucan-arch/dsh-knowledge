@@ -3,6 +3,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { SearchResult } from '../knowledge/types.js'
 import { citationOf, renderKnowledgeSearchResult } from './render.js'
 import { configuredCounter } from './token-budget.js'
+import { requireBaseEnabled } from './tool-access.js'
 import { contextWindowSchema, sourceSpansSchema, toolOutput } from './tool-schemas.js'
 
 export function registerSearchTool(ctx: Context): void {
@@ -158,10 +159,12 @@ export function registerSearchTool(ctx: Context): void {
         throw new Error('updatedAfter must be less than or equal to updatedBefore')
       }
       if (args.baseId !== undefined && args.baseIds !== undefined) throw new Error('use either baseId or baseIds')
-      const scope = knowledge.resolveInvocationScope(args.baseIds).baseIds
-      if (args.baseId !== undefined && scope !== undefined && !scope.includes(args.baseId)) {
-        throw new Error(`knowledge base "${args.baseId}" is not enabled`)
-      }
+      if (args.baseId !== undefined) requireBaseEnabled(knowledge, args.baseId)
+      const resolvedScope = knowledge.resolveInvocationScope(args.baseIds)
+      const visibleEnabled = resolvedScope.enabled.filter(base => knowledge.baseVisibleToService?.(base.id) !== false)
+      const scope = resolvedScope.baseIds !== undefined || visibleEnabled.length !== resolvedScope.enabled.length
+        ? visibleEnabled.map(base => base.id)
+        : undefined
       const filter: Record<string, unknown> = {}
       if (args.docIds !== undefined) filter.docIds = args.docIds
       if (args.excludeDocIds !== undefined) filter.excludeDocIds = args.excludeDocIds
@@ -187,14 +190,26 @@ export function registerSearchTool(ctx: Context): void {
         ...(args.exactVector !== undefined ? { exactVector: args.exactVector } : {}),
         ...(args.mode !== undefined ? { mode: args.mode } : {}),
         ...(Object.keys(filter).length > 0 ? { filter } : {}),
-      }, { invocation: true, signal: exec.signal, ...(omitted?.size ? { omitted } : {}),
+      }, {
+        invocation: true,
+        signal: exec.signal,
+        ...(omitted?.size ? { omitted } : {}),
+        ...(typeof knowledge.documentVisibleToService === 'function'
+          ? { accepts: (docId: string) => knowledge.documentVisibleToService(docId) }
+          : {}),
         ...(args.adaptive === true && (args.fullContext === true || ((args.maxTokens ?? 8192) >= 384 && !!configuredCounter()))
-          ? { skipAdaptiveFocus: true } : {}) })
+          ? { skipAdaptiveFocus: true } : {}),
+      })
       // Search can await a remote embedding or rerank. The user may have
       // deselected a base in the meantime. Withhold the entire stale result,
       // including the structured hits, rather than redacting only its labels.
-      const allowed = new Set(knowledge.resolveInvocationScope(args.baseIds).enabled.map(base => base.id))
-      if (!knowledge.isEnabled() || value.hits.some(hit => !allowed.has(hit.baseId))) {
+      const allowed = new Set(
+        knowledge.resolveInvocationScope(args.baseIds).enabled
+          .filter(base => knowledge.baseVisibleToService?.(base.id) !== false)
+          .map(base => base.id),
+      )
+      if (!knowledge.isEnabled()
+        || value.hits.some(hit => !allowed.has(hit.baseId) || knowledge.documentVisibleToService?.(hit.docId) === false)) {
         throw new Error('knowledge invocation scope changed during search; search again')
       }
       // Traceable citations: quote blocks + source line, one per top hit —

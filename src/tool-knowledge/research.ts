@@ -1,5 +1,6 @@
 import type { KnowledgeService } from '../knowledge/index.js'
 import type { SessionUser } from '../knowledge/auth/session.js'
+import { withExcerpt } from '../knowledge/citations.js'
 import { untilAbort } from '../knowledge/shared-work.js'
 import { ensureWellFormed, snapSliceEnd } from '../knowledge/text-safety.js'
 import type { SearchHit } from '../knowledge/types.js'
@@ -187,10 +188,12 @@ function finding(value: unknown, sources: Map<string, Source>, service: Knowledg
   const quote = hit.text.slice(range.start, range.end)
   if (!source.ranges.some(r => r.start <= range.start && range.end <= r.end)) return undefined
   const heading = tableHeading(source, quote, range.start)
+  const raw = service.citationFor?.(hit)
+  const cite = raw ? { ...raw, href: withExcerpt(raw.href, range) } : undefined
   return {
     claim, source: source.id, baseId: hit.baseId, documentId: hit.docId, chunkId: hit.chunkId,
     ...(heading && { tableHeading: heading }),
-    quote, citation: citationOf({ ...hit, text: quote }),
+    quote, citation: citationOf({ ...hit, text: quote }, cite),
   }
 }
 
@@ -262,8 +265,12 @@ export async function runResearch(service: KnowledgeService, input: {
   if (budget <= 0 || (resume && resume.step > limit)) throw new Error('Research deadline expired.')
   const authorizedBases = async (active: AbortSignal): Promise<string[]> => {
     const ids = scope()
-    if (!input.reader || typeof service.canAccessBase !== 'function') return ids
-    const checks = await Promise.all(ids.map(async id => (
+    if (!input.reader) {
+      return ids.filter(id => service.baseVisibleToService?.(id) !== false)
+    }
+    const eligible = ids.filter(id => service.baseEligibleForReaderTools?.(id) !== false)
+    if (typeof service.canAccessBase !== 'function') return eligible
+    const checks = await Promise.all(eligible.map(async id => (
       await service.canAccessBase(input.reader, id, active, true) ? id : undefined
     )))
     return checks.filter((id): id is string => id !== undefined)
@@ -276,7 +283,9 @@ export async function runResearch(service: KnowledgeService, input: {
   const passage = (source: Source, verifiedQuote?: string) => {
     const excerpt = verifiedQuote ?? source.excerpt
     const { hit } = source
-    const href = service.citationFor?.(hit)?.href ?? service.citationPathFor?.(hit)
+    const rawHref = service.citationFor?.(hit)?.href ?? service.citationPathFor?.(hit)
+    const range = verifiedQuote ? quoteRange(service, hit, verifiedQuote) : undefined
+    const href = rawHref ? (range ? withExcerpt(rawHref, range) : rawHref) : undefined
     return { title: shortTitle(hit.documentTitle), text: excerpt, ...(href ? { href } : {}) }
   }
   const log = (kind: ResearchStep['kind'], request: string, response: string, passages: ResearchStep['passages'] = []) => {
@@ -290,8 +299,13 @@ export async function runResearch(service: KnowledgeService, input: {
   const check = () => {
     lifetime.throwIfAborted()
     const omitted = service.omittedFor(input.agentId)
-    if (!service.isEnabled() || (!input.reader && JSON.stringify(scope()) !== JSON.stringify(bases)) ||
-      [...sources.values()].some(s => !s.current() || omitted.has(s.hit.chunkId))) {
+    const serviceScope = !input.reader
+      ? scope().filter(id => service.baseVisibleToService?.(id) !== false)
+      : undefined
+    if (!service.isEnabled()
+      || (serviceScope !== undefined && JSON.stringify(serviceScope) !== JSON.stringify(bases))
+      || [...sources.values()].some(s => !s.current() || omitted.has(s.hit.chunkId)
+        || (!input.reader && service.documentVisibleToService?.(s.hit.docId) === false))) {
       throw new Error('Research stopped because the selected sources or their access changed. Start a new search.')
     }
   }
@@ -667,6 +681,7 @@ export async function runResearch(service: KnowledgeService, input: {
           },
           omitted: service.omittedFor(input.agentId),
           accepts: (id: string) => {
+            if (!input.reader && service.documentVisibleToService?.(id) === false) return false
             if (!guards.has(id)) guards.set(id, service.documentReadGuard(id))
             return guards.get(id)!()
           },
@@ -748,6 +763,9 @@ export async function runResearch(service: KnowledgeService, input: {
         const allowed = await service.filterDocumentIds(input.reader, [source.hit.docId], signal, true)
         readPermitted = allowed.has(source.hit.docId)
         if (!readPermitted) await recheck()
+      } else if (!input.reader && service.documentVisibleToService?.(source.hit.docId) === false) {
+        readPermitted = false
+        await recheck()
       }
       const relative = source.hit.index + offset
       const chunk = !readPermitted ? undefined

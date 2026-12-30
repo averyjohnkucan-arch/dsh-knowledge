@@ -18,6 +18,7 @@ export type KnowledgeKey =
   | 'panelNeedsRead' | 'username' | 'password' | 'confirmPassword' | 'passwordMismatch'
   | 'setAdminPassword' | 'adminPasswordHint' | 'setupToken' | 'setupTokenHint'
   | 'signInHintSetup' | 'signInHintLocal' | 'signInHintAd' | 'adSignInHint' | 'signInFailed'
+  | 'viewerLogin' | 'modelAccessRequired'
   | 'mineruTier' | 'mineruFlash' | 'mineruBasic' | 'mineruStandard' | 'mineruAdvanced'
   | 'processorCheck' | 'processorChecking' | 'processorCheckSaved' | 'processorCheckSuccess'
   | 'processingTimeout' | 'structuredChunking' | 'structuredChunkingHint'
@@ -1159,6 +1160,8 @@ export const zh: Record<KnowledgeKey, string> = {
   signInHintAd: '使用域账号登录；每个文档的读取权限会用你自己的 Kerberos 票据校验。',
   adSignInHint: '需要 Samba/Kerberos 环境；登录会话在服务重启后失效。',
   signInFailed: '登录失败',
+  viewerLogin: '请登录后查看此来源。',
+  modelAccessRequired: '需要模型管理权限或读取和设置权限。',
   error: '出错了',
   citationCount: '无法统计 PDF 页数。请重试加载原文或查看提取的文本。',
   citationUnsupported: '无法在 PDF 查看器中打开原文。请查看提取的文本或下载原文件。',
@@ -1854,6 +1857,8 @@ export const en: Record<KnowledgeKey, string> = {
   signInHintAd: 'Sign in with your domain account. Each document is checked with your own Kerberos ticket.',
   adSignInHint: 'Requires Samba/Kerberos. Sessions are cleared when the server restarts.',
   signInFailed: 'Sign-in failed',
+  viewerLogin: 'Sign in to view this source.',
+  modelAccessRequired: 'This panel requires model management permission or both read and settings permissions.',
   error: 'Error',
   ...citationReasons,
   viewerSource: 'Source',

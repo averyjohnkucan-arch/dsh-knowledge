@@ -6,6 +6,7 @@
 
 import { en, type Translate } from './locales.js'
 import type { ClientMode } from './reader-layout.js'
+import { checkSession, sessionChanged, watchSession } from './session-events.js'
 import { Capacity } from '../../knowledge/shared-work.js'
 import { citationFragmentIndex, citationReasons, parseOriginalSourceUrl } from '../../knowledge/citations.js'
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
@@ -69,6 +70,28 @@ a.kb-original-link:hover{text-decoration:underline}
 .kb-original-bar button{padding:2px 8px;border:1px solid #8884;border-radius:4px;background:#8881;cursor:pointer}
 .kb-original-bar button:disabled{opacity:.5;cursor:default}
 .kb-line-badge{position:absolute;right:100%;white-space:nowrap;top:3px;font:11px/1.4 ui-monospace,monospace;color:#777;background:#fff;padding:1px 5px;border-radius:4px;border:1px solid #ddd;pointer-events:none}
+.kb-research{display:flex;flex-direction:column}
+.kb-research:not([data-expanded]){contain:size layout;height:calc(24px + var(--dsh-content-font-delta,0px))}
+.kb-research[data-expanded] [data-open] [data-disclosure-header]:not(.kb-research-body *){position:sticky;top:0;z-index:1;background:var(--dsw-alias-bg-base)}
+.kb-research-row{overflow:hidden}
+.kb-research-icon{flex-shrink:0}
+.kb-research-title{font-weight:400}
+.kb-research-dot{flex:none;width:2px;height:2px;margin:0 8px;border-radius:1px;background:var(--dsw-alias-label-caption)}
+.kb-research-preview,.kb-research-body{min-width:0;font-size:var(--dsh-content-font-size-secondary,13px);line-height:calc(20px + var(--dsh-content-font-delta-secondary,0px));color:var(--dsw-alias-label-secondary)}
+.kb-research-preview{white-space:nowrap;overflow:hidden;flex:1 1 auto;mask-image:linear-gradient(to right,black calc(100% - 48px),transparent)}
+.kb-research-time{flex:none;font-size:var(--dsh-content-font-size-secondary,13px);line-height:calc(24px + var(--dsh-content-font-delta,0px));font-variant-numeric:tabular-nums;margin-right:10px}
+.kb-research-summary{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--dsh-content-font-size-secondary,13px)}
+.kb-research-io{display:flex;flex-direction:column;margin:4px 0 4px 4px;border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-markdown-code-block);font:var(--dsw-font-markdown-code-block-small);color:var(--dsw-alias-label-primary)}
+.kb-research-io>div{display:grid;grid-template-columns:max-content minmax(0,1fr);column-gap:14px;align-items:baseline;padding:12px 16px;max-height:240px;overflow-y:auto}
+.kb-research-io>div+div{border-top:.5px solid var(--dsw-alias-border-l1)}
+.kb-research-io>div>span{color:var(--dsw-alias-label-caption);position:sticky;top:0}
+.kb-research-passage{margin-top:10px;padding:10px 12px;border:1px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-lg,10px);background:var(--dsw-alias-bg-base);overflow-wrap:anywhere;font:inherit}
+.kb-research-passage>div{margin-top:6px;font:normal var(--dsh-content-font-size-secondary,13px)/1.55 system-ui;color:var(--dsw-alias-label-primary)}
+.kb-research-passage>a,.kb-research-passage>strong{font:600 var(--dsh-content-font-size-secondary,13px)/1.45 system-ui}
+.kb-credit{margin:6px var(--dsh-composer-side-padding,12px) 12px;padding:16px;border:1px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-lg,12px);background:var(--dsw-alias-markdown-code-block);font-size:14px;color:var(--dsw-alias-label-primary)}
+.kb-credit-detail{margin-top:6px;color:var(--dsw-alias-label-secondary);line-height:1.45;overflow-wrap:anywhere;max-height:6em;overflow-y:auto}
+.kb-credit-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:12px}
+.kb-research-body{padding:4px 0 4px calc(22px + var(--dsh-content-font-delta,0px));white-space:pre-wrap;overflow-wrap:anywhere}
 `
 
 const english: Translate = key => en[key]
@@ -179,6 +202,7 @@ async function fetchJson<T>(path: string, signal?: AbortSignal): Promise<T> {
     credentials: 'same-origin',
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   })
+  checkSession(response)
   signal?.throwIfAborted()
   let body: { ok?: boolean; value?: T; error?: { message?: string; reason?: string; code?: string } }
   try {
@@ -285,6 +309,16 @@ const TextSegment = React.memo(function TextSegment({ part, focus }: {
   )
 })
 
+function useViewerSession(): number {
+  const [revision, setRevision] = useState(1)
+  useLayoutEffect(() => (typeof window === 'undefined'
+    ? undefined
+    : watchSession(change => {
+        setRevision(value => change === 'clear' ? 0 : value + 1)
+      })), [])
+  return revision
+}
+
 export function KnowledgeSource(props: SourceProps & { revision?: string; onReload?: () => void; onReturn?: () => void }): React.JSX.Element {
   const t = React.useContext(ViewerLocale)
   const bridge = React.useContext(ViewerBridge)
@@ -293,8 +327,12 @@ export function KnowledgeSource(props: SourceProps & { revision?: string; onRelo
   const [attempt, setAttempt] = useState(0)
   const origin = bridge?.publicOrigin ?? window.location.origin
   const target = useMemo(() => parseTarget(href, origin), [href, origin])
+  const session = useViewerSession()
+  if (!session || (bridge?.chatReaders && bridge.publicOrigin !== window.location.origin)) {
+    return <p><a href={(bridge?.publicOrigin ?? '') + '/knowledge/'} target="_blank" rel="noreferrer">{t('viewerLogin')}</a></p>
+  }
   if (!target) return <p>{t('viewerNotDocument')}</p>
-  return <TextDocument key={JSON.stringify([href, props.revision, attempt])}
+  return <TextDocument key={JSON.stringify([session, href, props.revision, attempt])}
     target={target} title={params?.title} revision={props.revision} onReturn={props.onReturn}
     reload={props.onReload ?? (() => setAttempt(value => value + 1))} />
 }
@@ -527,12 +565,13 @@ interface OriginalPageProps {
   onRatio: (page: number, ratio: number) => void
   onSelect: (page: number) => void
   selected: boolean
+  onPageError?: () => void
 }
 
 const pageRequests = new Capacity(4)
 const NO_BOXES: CitationViewResponse['boxes'] = []
 
-const OriginalPage = React.memo(function OriginalPage({ docId, page, revision, onReload, active, boxes, title, onRatio, onSelect, selected }: OriginalPageProps): React.JSX.Element {
+const OriginalPage = React.memo(function OriginalPage({ docId, page, revision, onReload, active, boxes, title, onRatio, onSelect, selected, onPageError }: OriginalPageProps): React.JSX.Element {
   const t = React.useContext(ViewerLocale)
   const path = useDocumentPath(docId)
   const [status, setStatus] = useState<'waiting' | 'loading' | 'ready' | 'error'>('waiting')
@@ -559,7 +598,7 @@ const OriginalPage = React.memo(function OriginalPage({ docId, page, revision, o
         key={attempt}
         src={`${path}/page-image?page=${String(page)}&revision=${revision}`}
         alt={t('viewerPageTitle').replace('{page}', String(page + 1)).replace('{title}', () => title)}
-        onError={() => { release.current(); setStatus('error') }}
+        onError={() => { release.current(); setStatus('error'); onPageError?.() }}
         onLoad={event => {
           release.current()
           const image = event.currentTarget
@@ -597,9 +636,15 @@ function highlightClip(tilt?: number) {
 }
 
 export function KnowledgeOriginal({ useTabInfo }: SourceProps): React.JSX.Element {
+  const t = React.useContext(ViewerLocale)
+  const bridge = React.useContext(ViewerBridge)
   const info = useTabInfo()
   const params = (info.tab.navigation.params ?? {}) as OriginalParams
-  return <CitationDocument key={JSON.stringify([params.href, params.page, params.chunkId])} params={params} />
+  const session = useViewerSession()
+  if (!session || (bridge?.chatReaders && bridge.publicOrigin !== window.location.origin)) {
+    return <p><a href={(bridge?.publicOrigin ?? '') + '/knowledge/'} target="_blank" rel="noreferrer">{t('viewerLogin')}</a></p>
+  }
+  return <CitationDocument key={JSON.stringify([session, params.href, params.page, params.chunkId])} params={params} />
 }
 
 function webFrame(body: string): string {
@@ -630,6 +675,21 @@ function CitationDocument({ params }: { params: OriginalParams }): React.JSX.Ele
   const [pageWidth, setPageWidth] = useState(0)
   const [error, setError] = useState<Error | undefined>(undefined)
   const scroller = useRef<HTMLDivElement | null>(null)
+  const checkingSession = useRef<AbortController | undefined>(undefined)
+  useEffect(() => () => { checkingSession.current?.abort(); checkingSession.current = undefined }, [])
+  const verifySession = useCallback((): void => {
+    if (checkingSession.current || (bridge && !bridge.chatReaders)) return
+    const owner = new AbortController()
+    checkingSession.current = owner
+    const signal = AbortSignal.any([owner.signal, AbortSignal.timeout(10_000)])
+    void fetch('/knowledge/auth/status', { credentials: 'same-origin', cache: 'no-store', signal })
+      .then(async response => {
+        const expired = response.status === 401 || (response.ok && (await response.json() as { value?: { signedIn?: boolean } }).value?.signedIn === false)
+        if (!signal.aborted && expired) sessionChanged('clear')
+      })
+      .catch(() => { /* A network error leaves the page retry available. */ })
+      .finally(() => { if (checkingSession.current === owner) checkingSession.current = undefined })
+  }, [bridge])
   const displayPageRef = useRef(0)
   const retryPage = useRef<{ href?: string; page: CitationViewResponse } | undefined>(undefined)
   const pendingScroll = useRef<'citation' | 'reading' | undefined>(undefined)
@@ -952,6 +1012,7 @@ function CitationDocument({ params }: { params: OriginalParams }): React.JSX.Ele
                   onRatio={onRatio}
                   onSelect={selectPage}
                   selected={page === displayPage}
+                  onPageError={verifySession}
                 />
               </div>
             )

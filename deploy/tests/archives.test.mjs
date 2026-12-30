@@ -12,7 +12,11 @@ test('native archive ships readable code, hardened Dockerfile/Compose, and align
   assert.ok(entries.some(row => row.endsWith('/deploy/server.mjs')))
   const guide = await readFile('deploy/README.md', 'utf8')
   const examples = Array.from(guide.matchAll(/\]\(([\w./-]+\.example\.json)\)/g), match => match[1])
-  for (const path of [...examples, 'roles.example.json', 'compose.yaml', 'chat.patch.yml']) {
+  for (const path of [
+    ...examples, 'README.md', 'SERVER.md', 'BACKUP.md', 'RESEARCH.md', 'roles.example.json', 'compose.yaml', 'chat.patch.yml',
+    'inference/README.md', 'inference/FOREGROUND.md', 'packaging/README.md', 'packaging/install.mjs',
+    'packaging/inventory.example.json', 'packaging/release.example.json',
+  ]) {
     assert.ok(entries.some(row => row.endsWith('/deploy/' + path)), 'Missing ' + path)
   }
 

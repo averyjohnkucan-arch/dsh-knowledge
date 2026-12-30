@@ -226,12 +226,12 @@ async function prepareBackground(
     // opted-out base must fail closed instead of searching other bases.
     const rawScope = knowledge.resolveInvocationScope()
     const allowedBases = access?.allowedBaseIds
-    const scope = allowedBases !== undefined
-      ? {
-          all: rawScope.all.filter(base => allowedBases.has(base.id)),
-          enabled: rawScope.enabled.filter(base => allowedBases.has(base.id)),
-        }
-      : rawScope
+    const serviceVisible = (id: string): boolean =>
+      allowedBases !== undefined ? allowedBases.has(id) : knowledge.baseVisibleToService?.(id) !== false
+    const scope = {
+      all: rawScope.all.filter(base => serviceVisible(base.id)),
+      enabled: rawScope.enabled.filter(base => serviceVisible(base.id)),
+    }
     const namedBase = findNamedBase(scope.all, text)
     const bases = scope.enabled.filter(base => {
       if (namedBase && base.id !== namedBase.id) return false
@@ -327,7 +327,17 @@ async function prepareBackground(
         }
       }
       const omitted = knowledge.omittedFor?.(agent.id)
-      const options = { rerank: 'skip' as const, signal: executionSignal, deadlineAt, ...(omitted?.size ? { omitted } : {}), ...(warmLocalModel || verify ? { invocation: true } : {}) }
+      const serviceAccepts = !access && typeof knowledge.documentVisibleToService === 'function'
+        ? (docId: string) => knowledge.documentVisibleToService(docId)
+        : undefined
+      const options = {
+        rerank: 'skip' as const,
+        signal: executionSignal,
+        deadlineAt,
+        ...(omitted?.size ? { omitted } : {}),
+        ...(serviceAccepts ? { accepts: serviceAccepts } : {}),
+        ...(warmLocalModel || verify ? { invocation: true } : {}),
+      }
       const runSearch = access?.search ?? knowledge.search.bind(knowledge)
       const lexical = () => awaitWithSignal(runSearch(searchRequest, options), executionSignal)
       if (warmLocalModel) {
@@ -350,6 +360,8 @@ async function prepareBackground(
           executionSignal,
         )
         searchResult = { ...searchResult, hits: searchResult.hits.filter(hit => permitted.has(hit.docId)) }
+      } else if (serviceAccepts && knowledge.authMode !== 'none' && searchResult.hits.length > 0) {
+        searchResult = { ...searchResult, hits: searchResult.hits.filter(hit => serviceAccepts(hit.docId)) }
       }
       clearAutoRetrieveFailure(knowledge, 'search')
       clearAutoRetrieveFailure(knowledge, 'planner')

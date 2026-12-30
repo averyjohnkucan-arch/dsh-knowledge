@@ -288,8 +288,77 @@ export class DocumentCatalog {
     indexing: ListingState['indexing'],
     scanIds: Iterable<string>,
     activeScan: (id: string, title: string) => DirectoryScanProgress | undefined,
+    allowedIds?: ReadonlySet<string>,
   ) {
     const base = this.get(baseId)
+    if (allowedIds !== undefined) {
+      if (!base) {
+        return { page: 0, count: 0, total: 0, scheduled: false, scans: [], active: [], importing: [], documents: [], context: [] }
+      }
+      // Filter authorized rows BEFORE directory grouping, search filtering, and pagination
+      // so authorized documents past page 1 are reachable and counts/totals remain exact.
+      const allowedChildCounts = new Map<string, number>()
+      const directoryRows: KnowledgeDocument[] = []
+      const rootDirs: KnowledgeDocument[] = []
+      let scheduled = false
+      for (const doc of base.rows.values()) {
+        if (!allowedIds.has(doc.id)) continue
+        if (doc.parentDirectoryId !== undefined) {
+          allowedChildCounts.set(doc.parentDirectoryId, (allowedChildCounts.get(doc.parentDirectoryId) ?? 0) + 1)
+        } else if (doc.sourceType === 'directory' && rootDirs.length < 4) {
+          rootDirs.push(doc)
+        }
+        if ((doc.parentDirectoryId ?? undefined) === request.parent) {
+          directoryRows.push(doc)
+          if ((doc.syncIntervalMinutes ?? 0) > 0) scheduled = true
+        }
+      }
+      directoryRows.sort((a, b) => Number(b.sourceType === 'directory') - Number(a.sourceType === 'directory')
+        || b.createdAt - a.createdAt || a.id.localeCompare(b.id))
+      const term = request.query.trim().toLowerCase()
+      const matches = term
+        ? directoryRows.filter(doc =>
+            doc.title.toLowerCase().includes(term)
+            || doc.fileName?.toLowerCase().includes(term)
+            || doc.url?.toLowerCase().includes(term))
+        : directoryRows
+      const page = Math.min(request.page, Math.max(0, Math.ceil(matches.length / request.size) - 1))
+      const visible = matches.slice(page * request.size, (page + 1) * request.size)
+      const ids = new Set(visible.map(doc => doc.id))
+      const context: KnowledgeDocument[] = []
+      const add = (doc?: KnowledgeDocument): void => {
+        if (doc && allowedIds.has(doc.id) && !ids.has(doc.id)) { ids.add(doc.id); context.push(doc) }
+      }
+      if (request.parent !== undefined) add(base.rows.get(request.parent))
+      for (const doc of rootDirs) add(doc)
+      const active: string[] = []
+      const importing = new Set<string>()
+      for (const id of indexing.keys()) {
+        if (!allowedIds.has(id)) continue
+        const doc = base.rows.get(id)
+        if (!doc) continue
+        active.push(id)
+        let parent = doc.parentDirectoryId
+        while (parent !== undefined && !importing.has(parent)) {
+          if (allowedIds.has(parent)) importing.add(parent)
+          parent = base.rows.get(parent)?.parentDirectoryId
+        }
+      }
+      const scans: DirectoryScanProgress[] = []
+      for (const id of scanIds) {
+        if (!allowedIds.has(id)) continue
+        const doc = base.rows.get(id)
+        const scan = doc && activeScan(id, doc.title)
+        if (scan) scans.push(scan)
+      }
+      const state = { ...coverage([...ids]), indexing }
+      const summaries = this.project(base, [...visible, ...context], state, activeScan, allowedChildCounts)
+      return {
+        page, count: matches.length, total: directoryRows.length, scheduled, scans, active,
+        importing: [...ids].filter(id => importing.has(id)),
+        documents: summaries.slice(0, visible.length), context: summaries.slice(visible.length),
+      }
+    }
     const { rows, scheduled } = base?.directory(request.parent) ?? { rows: [], scheduled: false }
     const matches = this.filter(rows, request.query)
     const page = Math.min(request.page, Math.max(0, Math.ceil(matches.length / request.size) - 1))
@@ -343,9 +412,24 @@ export class DocumentCatalog {
     return this.project(base, base.rows.values(), state, activeScan)
   }
 
+  /** Build sourceInfo lines for a filtered subset of authorized documents. */
+  sourceInfoFor(baseId: string, allowedIds: ReadonlySet<string>): BaseSourceInfo[] {
+    const base = this.get(baseId)
+    if (!base) return []
+    const roots: KnowledgeDocument[] = []
+    for (const doc of base.rows.values()) {
+      if (doc.parentDirectoryId === undefined && allowedIds.has(doc.id)) {
+        roots.push(doc)
+        if (roots.length === 4) break
+      }
+    }
+    return baseSourceLines(roots)
+  }
+
   private project(
     base: BaseIndex, rows: Iterable<KnowledgeDocument>, state: ListingState,
     activeScan?: (id: string, title: string) => DirectoryScanProgress | undefined,
+    childCounts: ReadonlyMap<string, number> = base.childCounts,
   ): DocumentSummary[] {
     const summaries: DocumentSummary[] = []
     for (const doc of rows) {
@@ -356,7 +440,7 @@ export class DocumentCatalog {
         fileName: doc.fileName, url: doc.url, charCount: doc.charCount, tokenCount: doc.tokenCount,
         chunkCount: doc.chunkCount, embedded, createdAt: doc.createdAt,
       }
-      if (doc.sourceType === 'directory') summary.childCount = base.childCounts.get(doc.id) ?? 0
+      if (doc.sourceType === 'directory') summary.childCount = childCounts.get(doc.id) ?? 0
       else summary.status = statusOf(doc, embedded, active !== undefined)
       if (doc.parentDirectoryId !== undefined) summary.parentDirectoryId = doc.parentDirectoryId
       if (doc.sourcePath !== undefined) summary.sourcePath = doc.sourcePath

@@ -522,7 +522,7 @@ function KnowledgeWorkspace(props: {
 
   const { documentIndex, stats, listError, progress, resetSnapshot, loadBase, reloadDocuments, setPollKick,
     remote, navigate, changingPage } =
-    useDocumentSnapshot(api, selectedBaseId, selectedBaseRef, refreshSummaries, watchScan)
+    useDocumentSnapshot(api, selectedBaseId, selectedBaseRef, refreshSummaries, watchScan, canSync)
   const busy = pendingActions > 0 || (selectedBaseId !== null && stats === null && listError === null)
 
   const refreshBases = useCallback(async (): Promise<void> => {
@@ -1651,10 +1651,11 @@ function KnowledgeWorkspace(props: {
 
               <div className="kb-library-meta" key={selectedBase.id}>
                 <SourceSummary sources={selectedBase.sourceInfo ?? []} scans={directoryScans}
-                  t={t} busy={busy} onBind={promptForSourcePath} onScan={scanSource} onInterval={setSyncInterval} />
+                  t={t} busy={busy} canSync={canSync} canConfigure={canConfigure}
+                  onBind={promptForSourcePath} onScan={scanSource} onInterval={setSyncInterval} />
                 {selectedDoc === null && stats !== null && stats.documentCount > 0 && (
                   <BaseMetrics stats={stats} updatedAt={selectedBase.updatedAt} lexicalOnly={lexicalOnly}
-                    t={t} openSettings={() => setRagOpen(true)} />
+                    t={t} canConfigure={canConfigure} openSettings={() => setRagOpen(true)} />
                 )}
               </div>
 
@@ -2199,12 +2200,13 @@ function SidePanel(props: {
   )
 }
 
-function BaseMetrics({ stats, updatedAt, lexicalOnly, t, openSettings }: {
+function BaseMetrics({ stats, updatedAt, lexicalOnly, t, openSettings, canConfigure = true }: {
   stats: BaseStats
   updatedAt: number
   lexicalOnly: boolean
   t: Translate
   openSettings: () => void
+  canConfigure?: boolean
 }): JSX.Element {
   const [expanded, setExpanded] = useState(false)
   return (
@@ -2219,10 +2221,12 @@ function BaseMetrics({ stats, updatedAt, lexicalOnly, t, openSettings }: {
             <path d="m3 4.5 3 3 3-3" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
           </svg>
         </button>
-        {!stats.embedded && lexicalOnly && (
+        {!stats.embedded && lexicalOnly && (canConfigure ? (
           <button type="button" className="kb-row kb-lexical-settings" onClick={openSettings}
             aria-label={`${t('lexicalOnly')} · ${t('settings')}`} title={t('embeddingNotConfigured')}>{t('lexicalOnly')}</button>
-        )}
+        ) : (
+          <span className="kb-lexical-settings" title={t('embeddingNotConfigured')}>{t('lexicalOnly')}</span>
+        ))}
       </div>
       {expanded && (
         <div className="kb-metrics-detail" role="group" aria-label={t('baseStatistics')}>

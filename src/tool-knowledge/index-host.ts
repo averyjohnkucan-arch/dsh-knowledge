@@ -145,7 +145,7 @@ class Capacity {
 function buildUsagePrompt(service: KnowledgeService): string {
   if (!service.isEnabled()) return ''
   const bases = service.resolveInvocationScope().enabled.filter(
-    base => service.getConfigFor(base.id).injectUsagePrompt !== false,
+    base => service.baseVisibleToService?.(base.id) !== false && service.getConfigFor(base.id).injectUsagePrompt !== false,
   )
   if (!bases.length) return ''
   const names: string[] = []
@@ -185,8 +185,12 @@ async function resolveScopeBases(
 ) {
   if (!service.isEnabled()) return []
   const enabled = service.resolveInvocationScope(baseIds).enabled
-  if (!reader || !ext.canAccessBase) return enabled
-  const checks = await Promise.all(enabled.map(async base => (
+  if (!reader) {
+    return enabled.filter(base => service.baseVisibleToService?.(base.id) !== false)
+  }
+  const eligible = enabled.filter(base => service.baseEligibleForReaderTools?.(base.id) !== false)
+  if (!ext.canAccessBase) return eligible
+  const checks = await Promise.all(eligible.map(async base => (
     await ext.canAccessBase!(reader, base.id, signal, true) ? base : undefined
   )))
   return checks.filter((base): base is NonNullable<typeof base> => base !== undefined)
@@ -205,6 +209,9 @@ async function executeSearchOrRead(
 
   if (req.kind === 'read') {
     if (reader && ext.canAccessDocument && !await ext.canAccessDocument(reader, req.documentId, signal, true)) {
+      return 'No matching passages.'
+    }
+    if (!reader && service.documentVisibleToService?.(req.documentId) === false) {
       return 'No matching passages.'
     }
     const doc = requireDocumentEnabled(service, req.documentId)
@@ -226,12 +233,20 @@ async function executeSearchOrRead(
     : service.search.bind(service)
   const result = await searchFn(
     { query: req.query, baseIds: bases, topK: req.topK ?? 4 },
-    { ...readerSearchPolicy(reader), signal: AbortSignal.any([signal, AbortSignal.timeout(SEARCH_TIMEOUT_MS)]) },
+    {
+      ...readerSearchPolicy(reader),
+      ...(!reader && typeof service.documentVisibleToService === 'function'
+        ? { accepts: (docId: string) => service.documentVisibleToService(docId) }
+        : {}),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(SEARCH_TIMEOUT_MS)]),
+    },
   )
   let hits = result.hits
   if (reader && ext.filterDocumentIds && hits.length) {
     const allowed = await ext.filterDocumentIds(reader, hits.map(hit => hit.docId), signal, true)
     hits = hits.filter(hit => allowed.has(hit.docId))
+  } else if (!reader && typeof service.documentVisibleToService === 'function' && hits.length) {
+    hits = hits.filter(hit => service.documentVisibleToService(hit.docId))
   }
   signal.throwIfAborted()
   if (!hits.length) return 'No matching passages.'
@@ -239,7 +254,7 @@ async function executeSearchOrRead(
   return renderKnowledgeSearchResult(
     { ...result, hits },
     baseId => baseNames.get(baseId),
-    { maxTokens: SEARCH_RENDER_MAX_TOKENS },
+    { maxTokens: SEARCH_RENDER_MAX_TOKENS, citationFor: hit => service.citationFor?.(hit) },
   )
 }
 
@@ -383,6 +398,8 @@ export function indexHandler(ctx: Context) {
             }
           }
           allNodes = filtered
+        } else if (!reader && typeof service.documentVisibleToService === 'function' && allNodes.length) {
+          allNodes = allNodes.filter(node => service.documentVisibleToService(node.docId))
         }
         const nodes = allNodes.slice(offset, offset + limit)
         return send({ baseId: req.baseId, totalItems: allNodes.length, offset, limit, nodes })
@@ -410,6 +427,8 @@ export function indexHandler(ctx: Context) {
       if (reader && ext.filterDocumentIds && docs.length) {
         const allowed = await ext.filterDocumentIds(reader, docs.map(doc => doc.id), signal, true)
         docs = docs.filter(doc => allowed.has(doc.id))
+      } else if (!reader && typeof service.documentVisibleToService === 'function' && docs.length) {
+        docs = docs.filter(doc => service.documentVisibleToService(doc.id))
       }
       check()
       const offset = req.offset ?? 0

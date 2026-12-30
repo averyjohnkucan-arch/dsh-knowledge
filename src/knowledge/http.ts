@@ -7,9 +7,12 @@
  */
 
 import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
+import { lookup } from 'node:dns/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { isIP } from 'node:net'
+import { isIP, SocketAddress } from 'node:net'
 import { listingRevisions, sendStoredList } from './http-list-response.js'
+import { normalizeHostname, withValidatedHost } from './net.js'
+import { isBlockedUrlHost } from './url-host.js'
 import type { KnowledgeService } from './index.js'
 import { ConflictError, DirectorySourceError, DocumentChangedError, ExportCancelledError, InvalidRequestError, NotFoundError } from './service-errors.js'
 export { InvalidRequestError } from './service-errors.js'
@@ -57,6 +60,8 @@ import type {
 
 /** Headroom for a base64 file upload plus envelope. */
 const MAX_BODY_BYTES = 32 * 1024 * 1024
+/** Default JSON body ceiling for non-upload routes. */
+const JSON_BODY_BYTES = 1024 * 1024
 /** Auth routes are unauthenticated; keep their request body strictly bounded. */
 const AUTH_BODY_BYTES = 16 * 1024
 const SECRET_MASK_SENTINEL = '********'
@@ -160,7 +165,7 @@ async function handleRequest(service: KnowledgeService, req: IncomingMessage, re
       return
     }
 
-    const body = method === 'GET' ? undefined : await readJson(req)
+    const body = method === 'GET' ? undefined : await readJson(req, bodyLimitFor(segments))
     // A completed POST body closes the request stream even on success.
     // Watch the response instead. Never cancel a write on client disconnect.
     if ((method === 'POST' && (segments[0] === 'search' || segments[0] === 'chat-view'))
@@ -483,7 +488,11 @@ async function route(
   }
 
   // /stats
-  if (segments[0] === 'stats' && method === 'GET') return service.stats()
+  if (segments[0] === 'stats' && method === 'GET') {
+    return authMode !== 'none' && service.statsFor
+      ? service.statsFor(user, undefined, searchSignal)
+      : service.stats()
+  }
 
   // /local-model-status?model=...
   if (segments[0] === 'local-model-status' && method === 'GET') {
@@ -493,12 +502,13 @@ async function route(
   // /probe-embedding-dimensions — embed one probe text and return the vector
   // width (Cherry's dimension probe, run before a config save).
   if (segments[0] === 'probe-embedding-dimensions' && method === 'POST') {
-    return service.probeEmbeddingDimensions({
-      ...(typeof body.provider === 'string' ? { provider: body.provider as EmbeddingProvider } : {}),
-      ...(typeof body.baseUrl === 'string' ? { baseUrl: body.baseUrl } : {}),
-      ...(typeof body.model === 'string' ? { model: body.model } : {}),
-      ...(typeof body.apiKey === 'string' ? { apiKey: body.apiKey } : {}),
-    })
+    return withModelEndpoint(body.baseUrl, authMode === 'none' ? undefined : user, authMode, endpoint =>
+      service.probeEmbeddingDimensions({
+        ...(typeof body.provider === 'string' ? { provider: body.provider as EmbeddingProvider } : {}),
+        ...(typeof body.baseUrl === 'string' ? { baseUrl: endpoint } : {}),
+        ...(typeof body.model === 'string' ? { model: body.model } : {}),
+        ...(typeof body.apiKey === 'string' ? { apiKey: body.apiKey } : {}),
+      }))
   }
 
   // /local-models (list) and /local-models/download|remove|cancel?model=...
@@ -556,28 +566,32 @@ async function route(
   // /local-ollama (pull/tags/status) — Ollama model management
   if (segments[0] === 'local-ollama') {
     if (segments[1] === 'tags' && method === 'GET') {
-      return { models: await service.listOllamaModels(typeof query.get('baseUrl') === 'string' ? query.get('baseUrl')! : '') }
+      return withModelEndpoint(query.get('baseUrl') ?? '', authMode === 'none' ? undefined : user, authMode, async endpoint => ({
+        models: await service.listOllamaModels(endpoint),
+      }))
     }
     if (segments[1] === 'pull' && method === 'POST') {
       const model = typeof body.model === 'string' ? body.model.trim() : ''
-      if (model === '') throw new Error('ollama model name is empty')
-      // Fire-and-forget with status polling (same posture as local models).
-      const baseUrl = typeof body.baseUrl === 'string' ? body.baseUrl : ''
-      void service.pullOllamaModel(model, baseUrl).catch(() => {})
-      return { started: true }
+      if (model === '') throw new InvalidRequestError('ollama model name is empty')
+      return withModelEndpoint(body.baseUrl, authMode === 'none' ? undefined : user, authMode, endpoint => {
+        // Fire-and-forget with status polling (same posture as local models).
+        void service.pullOllamaModel(model, endpoint).catch(() => {})
+        return { started: true }
+      })
     }
     if (segments[1] === 'pull' && method === 'DELETE') {
       const model = query.get('model') ?? ''
-      if (model === '') throw new Error('ollama model name is empty')
+      if (model === '') throw new InvalidRequestError('ollama model name is empty')
       service.cancelOllamaPull(model)
       return { cancelled: true }
     }
     if (segments[1] === 'delete' && method === 'DELETE') {
       const model = typeof body.model === 'string' ? body.model.trim() : ''
-      if (model === '') throw new Error('ollama model name is empty')
-      const baseUrl = typeof body.baseUrl === 'string' ? body.baseUrl : ''
-      await service.deleteOllamaModel(model, baseUrl)
-      return { deleted: true }
+      if (model === '') throw new InvalidRequestError('ollama model name is empty')
+      return withModelEndpoint(body.baseUrl, authMode === 'none' ? undefined : user, authMode, async endpoint => {
+        await service.deleteOllamaModel(model, endpoint)
+        return { deleted: true }
+      })
     }
     if (segments[1] === 'status' && method === 'GET') {
       return service.getOllamaPullStatus(query.get('model') ?? '')
@@ -718,6 +732,9 @@ async function route(
         if (typeof body.name !== 'string' || body.name.trim() === '') {
           throw new InvalidRequestError('createBase requires a non-empty "name"')
         }
+        if (body.config !== undefined && (typeof body.config !== 'object' || body.config === null || Array.isArray(body.config))) {
+          throw new InvalidRequestError('base config must be a JSON object')
+        }
         return service.createBase(body as unknown as CreateBaseRequest)
       }
       return undefined
@@ -739,32 +756,12 @@ async function route(
       return undefined
     }
     if (segments.length === 2) {
-      if (authMode !== 'none') {
-        if (service.canAccessBase && !await service.canAccessBase(user, baseId, searchSignal, true)) {
-          throw new NotFoundError(`knowledge base not found: ${baseId}`)
-        }
-        const existing = service.getBase(baseId)
-        if (existing?.config?.sharepoint?.delegated !== undefined && existing.config.ownerId !== user?.id) {
-          throw new AuthError(403, 'forbidden', 'Cannot modify another user\'s delegated OneDrive base')
-        }
-        if (method === 'PATCH' && typeof body.config === 'object' && body.config !== null) {
-          const patchConfig = body.config as Record<string, unknown>
-          if ('ownerId' in patchConfig && patchConfig.ownerId !== existing?.config?.ownerId) {
-            throw new AuthError(403, 'forbidden', 'Cannot change knowledge base owner')
-          }
-          if (typeof patchConfig.sharepoint === 'object' && patchConfig.sharepoint !== null) {
-            const spPatch = patchConfig.sharepoint as Record<string, unknown>
-            if ('delegated' in spPatch && spPatch.delegated !== existing?.config?.sharepoint?.delegated) {
-              throw new AuthError(403, 'forbidden', 'Cannot modify delegated OneDrive binding')
-            }
-          }
-          if (patchConfig.shared === true && existing?.config?.shared !== true) {
-            await service.assertFullBaseAccess(user, baseId, searchSignal)
-          }
-        }
+      if (method === 'PATCH' && body.config !== undefined && (typeof body.config !== 'object' || body.config === null || Array.isArray(body.config))) {
+        throw new InvalidRequestError('base config must be a JSON object')
       }
-      if (method === 'PATCH') return service.renameBase(baseId, body as unknown as UpdateBaseRequest)
-      if (method === 'DELETE') return service.deleteBase(baseId).then(() => ({ deleted: true }))
+      const actor = authMode !== 'none' ? (user ?? null) : undefined
+      if (method === 'PATCH') return service.renameBase(baseId, body as unknown as UpdateBaseRequest, actor, searchSignal)
+      if (method === 'DELETE') return service.deleteBase(baseId, actor, searchSignal).then(() => ({ deleted: true }))
       return undefined
     }
     if (segments.length === 4 && segments[2] === 'export' && method === 'POST') {
@@ -779,7 +776,11 @@ async function route(
       if (authMode !== 'none' && service.canAccessBase && !await service.canAccessBase(user, baseId, searchSignal, true)) {
         throw new NotFoundError(`knowledge base not found: ${baseId}`)
       }
-      if (segments[2] === 'stats' && method === 'GET') return service.stats(baseId)
+      if (segments[2] === 'stats' && method === 'GET') {
+        return authMode !== 'none' && service.statsFor
+          ? service.statsFor(user, baseId, searchSignal)
+          : service.stats(baseId)
+      }
       if (segments[2] === 'export' && method === 'POST') {
         if (typeof body.directory !== 'string') throw new InvalidRequestError('Select an export directory')
         if (body.exportId !== undefined && typeof body.exportId !== 'string') throw new InvalidRequestError('Invalid export ID')
@@ -829,6 +830,9 @@ async function route(
         })
       }
       if (segments[2] === 'restore' && method === 'POST') {
+        if (body.config !== undefined && (typeof body.config !== 'object' || body.config === null || Array.isArray(body.config))) {
+          throw new InvalidRequestError('restore config must be a JSON object')
+        }
         const config = typeof body.config === 'object' && body.config !== null
           ? body.config as BaseConfig
           : undefined
@@ -1186,15 +1190,59 @@ function redactBasesForUser(bases: BaseSummary[], user: SessionUser | undefined)
   const isAdmin = user?.permissions.includes('settings') === true
   if (isAdmin) return bases
   return bases.map(base => {
-    if (!base.config) return base
+    const sourceInfo = base.sourceInfo?.map(({ sourcePath: _sp, ...rest }) => rest)
+    if (!base.config) return sourceInfo ? { ...base, sourceInfo } : base
     const cfg: Record<string, unknown> = { ...base.config }
     for (const secret of BASE_SECRET_KEYS) delete cfg[secret]
     if (base.config.sharepoint) {
       const { deltaToken: _dt, deltaLink: _dl, continuation: _c, reconciliation: _r, ...safeSp } = base.config.sharepoint
       cfg.sharepoint = safeSp
     }
-    return { ...base, config: cfg as BaseConfig }
+    return { ...base, ...(sourceInfo ? { sourceInfo } : {}), config: cfg as BaseConfig }
   })
+}
+
+/** Validate a caller-supplied model endpoint against SSRF before invoking it.
+ *  Private/loopback/reserved targets require `settings` when auth is active;
+ *  public hostnames are resolved and pinned via `withValidatedHost`. */
+async function withModelEndpoint<T>(
+  raw: unknown,
+  user: SessionUser | undefined,
+  authMode: AuthMode,
+  run: (endpoint: string) => T,
+): Promise<Awaited<T>> {
+  const label = 'baseUrl'
+  if (raw === undefined || raw === null || raw === '') return await run('')
+  if (typeof raw !== 'string') throw new InvalidRequestError('baseUrl must be a string')
+  if (!raw.trim()) return await run('')
+  let url: URL
+  try { url = new URL(raw) } catch { throw new InvalidRequestError(`${label} must be an http(s) URL`) }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new InvalidRequestError(`${label} must be an http(s) URL`)
+  if (url.username || url.password || url.hash) throw new InvalidRequestError('baseUrl cannot contain userinfo or a fragment')
+  const privileged = authMode === 'none' || user?.permissions.includes('settings') === true
+  const host = normalizeHostname(url.hostname)
+  if (isBlockedUrlHost(host)) {
+    if (!privileged) throw new AuthError(403, 'forbidden', `${label} requires the settings permission for local or private addresses`)
+    return await run(url.toString())
+  }
+  if (!privileged) {
+    let addresses: Array<{ address: string; family: number }>
+    try {
+      addresses = await lookup(host, { all: true, verbatim: true })
+    } catch {
+      throw new InvalidRequestError(`${label} host could not be resolved`)
+    }
+    if (addresses.length === 0) throw new InvalidRequestError(`${label} host could not be resolved`)
+    if (addresses.some(entry => isBlockedUrlHost(entry.address))) {
+      throw new AuthError(403, 'forbidden', `${label} resolves to a local or private address; the settings permission is required`)
+    }
+    return await withValidatedHost(
+      url.toString(),
+      addresses.map(entry => ({ address: entry.address, family: entry.family === 6 ? 6 as const : 4 as const })),
+      () => run(url.toString()),
+    )
+  }
+  return await run(url.toString())
 }
 
 function requiredPermission(method: string, segments: string[]): Permission | undefined {
@@ -1203,6 +1251,9 @@ function requiredPermission(method: string, segments: string[]): Permission | un
   if (root === 'config' || root === 'processors' || root === 'sharepoint') return 'settings'
   if (root === 'import-directory' || root === 'reindex' || root === 'indexing-status') return 'sync'
   if (root === 'local-model-status') return method === 'GET' ? 'read' : 'models'
+  if (root === 'local-models' && (segments[1] === 'cache-directory' || segments[1] === 'migrate')) {
+    return 'settings'
+  }
   if (root === 'ocr' || root === 'local-models' || root === 'local-ocr' || root === 'local-ollama'
     || root === 'model-suggestions' || root === 'probe-embedding-dimensions') {
     return 'models'
@@ -1224,25 +1275,61 @@ function requiredPermission(method: string, segments: string[]): Permission | un
   return method === 'GET' ? 'read' : 'sync'
 }
 
+function bodyLimitFor(segments: string[]): number {
+  const first = segments[0] ?? ''
+  if (first === 'auth' || first === 'onedrive') return AUTH_BODY_BYTES
+  if (first === 'import') return MAX_BODY_BYTES
+  if (first === 'bases' && (segments[2] === 'files-batch' || segments[2] === 'documents' || segments[2] === 'restore')) {
+    return MAX_BODY_BYTES
+  }
+  return JSON_BODY_BYTES
+}
+
+function normalizeIpAddress(address: string | undefined): string {
+  const trimmed = (address ?? '').trim()
+  if (isIP(trimmed) === 4) return trimmed
+  if (trimmed.includes('%') || isIP(trimmed) !== 6) return ''
+  return new SocketAddress({ address: trimmed, family: 'ipv6' }).address.replace(/^::ffff:(?=\d+\.)/, '')
+}
+
 function isLoopbackAddress(address: string | undefined): boolean {
   if (!address) return false
   const normalized = address.startsWith('::ffff:') ? address.slice('::ffff:'.length) : address
-  return normalized === '127.0.0.1' || normalized === '::1'
+  return normalized === '::1' || normalized === '127.0.0.1' || normalized.startsWith('127.')
+}
+
+function isTrustedLoginProxy(remoteAddress: string | undefined): boolean {
+  const remote = normalizeIpAddress(remoteAddress)
+  if (!remote) return false
+  const configured = process.env.DSH_KNOWLEDGE_TRUSTED_PROXIES?.trim()
+  if (configured) {
+    const allowed = configured.split(',').map(entry => normalizeIpAddress(entry)).filter(Boolean)
+    return allowed.includes(remote)
+  }
+  return Boolean(process.env.DSH_KNOWLEDGE_PUBLIC_ORIGIN?.startsWith('https://')) && isLoopbackAddress(remote)
 }
 
 function requestIsSecure(req: IncomingMessage): boolean {
   if ((req.socket as { encrypted?: boolean } | undefined)?.encrypted === true) return true
+  if (process.env.DSH_KNOWLEDGE_PUBLIC_ORIGIN?.startsWith('https://')) return true
+  const peer = req.socket?.remoteAddress ?? ''
+  if (!isLoopbackAddress(peer) && !isTrustedLoginProxy(peer)) return false
   const proto = req.headers['x-forwarded-proto']
-  const first = (Array.isArray(proto) ? proto[0] : proto)?.split(',')[0]?.trim().toLowerCase()
-  return first === 'https' && isLoopbackAddress(req.socket?.remoteAddress)
+  const raw = Array.isArray(proto) ? proto[0] ?? '' : proto ?? ''
+  return raw.split(',').at(-1)?.trim().toLowerCase() === 'https'
 }
 
 function loginPeerAddress(req: IncomingMessage): string {
-  const remote = req.socket?.remoteAddress ?? ''
-  if (isLoopbackAddress(remote)) {
-    const forwarded = req.headers['x-forwarded-for']
-    const raw = (Array.isArray(forwarded) ? forwarded[0] : forwarded)?.split(',')[0]?.trim()
-    if (raw && isIP(raw) !== 0) return raw
+  const remote = normalizeIpAddress(req.socket?.remoteAddress)
+  if (!isTrustedLoginProxy(remote)) return remote
+  const header = req.headers['x-forwarded-for']
+  const raw = Array.isArray(header) ? header.join(',') : header ?? ''
+  // Walk right-to-left stopping at the first untrusted hop so client-supplied
+  // leftmost X-Forwarded-For values cannot spoof the rate-limit key.
+  for (const part of raw.split(',').reverse()) {
+    const hop = normalizeIpAddress(part)
+    if (!hop) return remote
+    if (!isTrustedLoginProxy(hop)) return hop
   }
   return remote
 }
@@ -1364,17 +1451,24 @@ function optionalStringList(value: unknown, name: string): string[] | null | und
   return value
 }
 
-async function readJson(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Record<string, unknown>> {
+async function readJson(req: IncomingMessage, maxBytes = JSON_BODY_BYTES): Promise<Record<string, unknown>> {
   const mediaType = (req.headers['content-type'] ?? '').split(';', 1)[0]?.trim().toLowerCase()
   if (mediaType === '') return {}
   if (mediaType !== 'application/json') throw new InvalidRequestError('content type must be application/json')
+  const declared = Number(req.headers['content-length'])
+  if (Number.isFinite(declared) && declared > maxBytes) throw new InvalidRequestError('request body too large')
   const text = await readBody(req, maxBytes)
   if (text.trim().length === 0) return {}
+  let body: unknown
   try {
-    return JSON.parse(text) as Record<string, unknown>
+    body = JSON.parse(text)
   } catch {
     throw new InvalidRequestError('body is not valid JSON')
   }
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+    throw new InvalidRequestError('body must be a JSON object')
+  }
+  return body as Record<string, unknown>
 }
 
 async function readBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<string> {

@@ -3,6 +3,7 @@ import type { KnowledgeApi, MineruDeploymentPlan, MineruDeploymentStatus, Mineru
 import { startVisiblePoll } from './visible-poll.js'
 import type { Translate, KnowledgeKey } from './locales.js'
 import { C, accentSoft, style } from './theme.js'
+import { watchSession } from './session-events.js'
 
 const DRAFT_KEY = 'dsh-knowledge:mineru-deployment-draft:v1'
 const DEFAULT_PYTHON_INDEX = 'https://pypi.org/simple'
@@ -21,6 +22,9 @@ function readDraft(): Draft {
 }
 function saveDraft(draft: Draft): void {
   try { window.localStorage.setItem(DRAFT_KEY, JSON.stringify(draft)) } catch { /* Storage may be disabled; the current form remains usable. */ }
+}
+function clearDraft(): void {
+  try { window.localStorage.removeItem(DRAFT_KEY) } catch { /* ignore */ }
 }
 function capacity(bytes: number): string { return `${(bytes / 1024 ** 2).toFixed(1)} MiB` }
 const phases: Record<MineruDeploymentStatus['phase'], KnowledgeKey> = { absent: 'mineruPhaseAbsent', preparing_environment: 'mineruPhaseEnvironment', downloading: 'stageDownloading', probing: 'mineruPhaseProbe', ready: 'mineruPhaseReady', failed: 'stageFailed', canceled: 'stageCanceled', interrupted: 'mineruPhaseInterrupted' }
@@ -53,6 +57,14 @@ export function MineruDeploymentSection({ api, t, pickDirectory }: { api: Knowle
   const statusRevision = useRef(0)
   useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
   useEffect(() => { saveDraft({ root, existing, python, manualPython }) }, [root, existing, python, manualPython])
+  // The draft holds filesystem paths from one signed-in account; on sign-out
+  // (or a 401 clearing the session) it must not be offered to the next
+  // account on this shared browser.
+  useEffect(() => (typeof window === 'undefined' ? undefined : watchSession(change => {
+    if (change !== 'clear') return
+    clearDraft()
+    setRoot(''); setExisting(''); setPython(''); setManualPython('')
+  })), [])
   useEffect(() => startVisiblePoll(async signal => {
     const revision = statusRevision.current
     try {
@@ -76,7 +88,7 @@ export function MineruDeploymentSection({ api, t, pickDirectory }: { api: Knowle
     }).catch(() => { if (!request.signal.aborted) setPythonIndexSaved(false) })
     return () => request.abort()
   }, [api])
-  useEffect(() => { if (confirming) dialog.current?.showModal(); else dialog.current?.close() }, [confirming])
+  useEffect(() => { if (confirming) dialog.current?.showModal?.(); else dialog.current?.close?.() }, [confirming])
   const locked = busy || status?.active === true || status?.service === 'running'
   function invalidatePlan(): void { setPlan(null); setError(null) }
   async function action(operation: 'prepare' | 'start' | 'stop' | 'cancel' | 'use') {

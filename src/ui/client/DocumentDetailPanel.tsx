@@ -6,6 +6,7 @@ import { estimateDocumentTokens } from '../../knowledge/context-protocol.js'
 import { EvidenceInspector, ProcessingSummary, SourceReferences } from './processing-evidence.js'
 import { docIconStyle, fileVisual } from './icons.js'
 import { readPreviewPdf } from './pdf-preview.js'
+import { checkSession } from './session-events.js'
 import { PAGE_SIZE, PageControls, lastPage } from './PageControls.js'
 import {
   chunkPreviewBodyId,
@@ -97,8 +98,10 @@ export function DocumentDetailPanel(props: {
       }
       if (isPdfPreview) {
         const response = await fetch(`/knowledge/documents/${encodeURIComponent(doc.id)}/raw`, {
+          credentials: 'same-origin',
           signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
         })
+        checkSession(response)
         const pdf = await readPreviewPdf(response, t('pdfTooLarge'), t('pdfFormatUnknown'))
         signal.throwIfAborted()
         objectUrl = URL.createObjectURL(pdf)

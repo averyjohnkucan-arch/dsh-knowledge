@@ -17,5 +17,6 @@ export default defineConfig({
     // later test in the file inherited a temp directory the previous test had
     // already deleted. Restore per test instead of per file.
     unstubEnvs: true,
+    setupFiles: ['tests/helpers/provider-dns.ts'],
   },
 })

@@ -144,6 +144,7 @@ function renderer(file: string, props: Record<string, unknown>) {
     './MineruDeploymentSection.js': { MineruDeploymentSection: mineruPlaceholder },
     './ModelRuntimeStatus.js': { ModelRuntimeStatus: () => null },
     './OcrInstallCard.js': { OcrInstallCard: () => null },
+    './session-events.js': { watchSession: () => () => {} },
     './visible-poll.js': { startVisiblePoll: (poll: (signal: AbortSignal) => Promise<number>) => {
       const request = new AbortController()
       void poll(request.signal)
@@ -154,7 +155,10 @@ function renderer(file: string, props: Record<string, unknown>) {
   const render = (): Element => {
     stateCursor = 0
     refCursor = 0
-    const tree = component(props)
+    let tree = component(props)
+    while (typeof tree.type === 'function' && tree.type !== mineruPlaceholder) {
+      tree = (tree.type as Component)(tree.props)
+    }
     if (mounting) {
       mounting = false
       for (const effect of effects) effect()

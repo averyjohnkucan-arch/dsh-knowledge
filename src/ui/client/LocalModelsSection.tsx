@@ -10,7 +10,8 @@ import { startVisiblePoll } from './visible-poll.js'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { JSX, CSSProperties } from 'react'
 import { KnowledgeApi } from './api.js'
-import type { LocalModelSummary } from './api.js'
+import type { AuthStatus, LocalModelSummary } from './api.js'
+import { watchSession } from './session-events.js'
 import { C, progressFill, style } from './theme.js'
 import { IconBot, IconBox, IconDownload, IconFolderInput, IconFolderOpen, IconFolderSearch, IconRefresh, IconScanText, IconTrash, IconX } from './icons.js'
 import type { Translate } from './locales.js'
@@ -28,7 +29,43 @@ export interface LocalModelsSectionProps {
 }
 
 export function LocalModelsSection(props: LocalModelsSectionProps): JSX.Element {
-  const { api, t, directoryActions } = props
+  const { api, t } = props
+  const [access, setAccess] = useState<{ status: AuthStatus; epoch: number } | undefined>(() =>
+    typeof api.authStatus !== 'function'
+      ? { status: { mode: 'none', signedIn: true, canConfigure: true, bootstrap: false }, epoch: 0 }
+      : undefined,
+  )
+  const [failure, setFailure] = useState('')
+  useEffect(() => {
+    if (typeof api.authStatus !== 'function') return
+    let epoch = 0
+    const load = () => {
+      const request = ++epoch
+      setAccess(undefined)
+      setFailure('')
+      void api.authStatus().then(status => {
+        if (request === epoch) setAccess({ status, epoch: request })
+      }).catch(error => {
+        if (request === epoch) setFailure(error instanceof Error ? error.message : String(error))
+      })
+    }
+    const stop = typeof window !== 'undefined' ? watchSession(load) : () => {}
+    load()
+    return () => { epoch++; stop() }
+  }, [api])
+  if (!access) return <p>{failure || t('authLoading')}</p>
+  const { status } = access
+  if (status.mode !== 'none' && !status.signedIn) return <p>{t('signIn')}</p>
+  const allowed = (permission: 'read' | 'settings' | 'models') =>
+    status.mode === 'none' || status.user?.permissions.includes(permission) === true
+  const canConfigure = allowed('read') && allowed('settings')
+  const canModels = allowed('models')
+  if (!canModels && !canConfigure) return <p>{t('modelAccessRequired')}</p>
+  return <LocalModelsControls key={access.epoch} {...props} canModels={canModels} canConfigure={canConfigure} />
+}
+
+function LocalModelsControls(props: LocalModelsSectionProps & { canModels: boolean; canConfigure: boolean }): JSX.Element {
+  const { api, t, directoryActions, canModels, canConfigure } = props
   const [models, setModels] = useState<LocalModelSummary[] | null>(null)
   const [error, setError] = useState<string | null>(null)
   /** Success/info line from the last action. Kept apart from `error` so the two
@@ -62,46 +99,55 @@ export function LocalModelsSection(props: LocalModelsSectionProps): JSX.Element 
   const [pollVersion, setPollVersion] = useState(0)
   const refresh = useCallback((): void => setPollVersion(version => version + 1), [])
   const working = busyId !== null || ocrBusy
-  useEffect(() => startVisiblePoll(async signal => {
-    try {
-      const [inventory, ocrState] = await Promise.allSettled([api.listLocalModels(signal), api.getOcrStatus(signal)])
-      if (signal.aborted) return null
-      if (inventory.status === 'rejected') throw inventory.reason
-      if (ocrState.status === 'rejected') throw ocrState.reason
-      const next = inventory.value
-      const ocr = ocrState.value
-      setModels(current => JSON.stringify(current) === JSON.stringify(next) ? current : next)
-      setOcrStatus(current => JSON.stringify(current) === JSON.stringify(ocr) ? current : ocr)
-      // A successful background poll must never erase an action's error.
-      setPollError(null)
-      const active = working || ocr.status === 'downloading' || next.some(model =>
-        model.status === 'downloading' || model.status === 'validating' || model.health === 'checking' || model.runtimeState === 'loading')
-      return active ? 1000 : 10_000
-    } catch (err) {
-      if (!signal.aborted) setPollError(err instanceof Error ? err.message : String(err))
-      return 3000
-    }
-  }), [api, pollVersion, working])
+  useEffect(() => {
+    if (!canModels) return
+    return startVisiblePoll(async signal => {
+      try {
+        const [inventory, ocrState] = await Promise.allSettled([api.listLocalModels(signal), api.getOcrStatus(signal)])
+        if (signal.aborted) return null
+        if (inventory.status === 'rejected') throw inventory.reason
+        if (ocrState.status === 'rejected') throw ocrState.reason
+        const next = inventory.value
+        const ocr = ocrState.value
+        setModels(current => JSON.stringify(current) === JSON.stringify(next) ? current : next)
+        setOcrStatus(current => JSON.stringify(current) === JSON.stringify(ocr) ? current : ocr)
+        // A successful background poll must never erase an action's error.
+        setPollError(null)
+        const active = working || ocr.status === 'downloading' || next.some(model =>
+          model.status === 'downloading' || model.status === 'validating' || model.health === 'checking' || model.runtimeState === 'loading')
+        return active ? 1000 : 10_000
+      } catch (err) {
+        if (!signal.aborted) setPollError(err instanceof Error ? err.message : String(err))
+        return 3000
+      }
+    })
+  }, [api, pollVersion, working, canModels])
 
   // Load the current mirror + cache-dir settings once.
   useEffect(() => {
     const request = new AbortController()
-    void api.getConfig(request.signal).then(config => {
-      if (request.signal.aborted) return
-      setMirror(config.hfEndpoint)
-      setCacheDir(config.localModelCacheDir)
-      setWorkerIdleTimeoutMs(config.localWorkerIdleTimeoutMs)
+    if (canConfigure) {
+      void api.getConfig(request.signal).then(config => {
+        if (request.signal.aborted) return
+        setMirror(config.hfEndpoint)
+        setCacheDir(config.localModelCacheDir)
+        setWorkerIdleTimeoutMs(config.localWorkerIdleTimeoutMs)
+        setMirrorLoaded(true)
+      }).catch(() => { if (!request.signal.aborted) setMirrorLoaded(true) })
+    } else {
       setMirrorLoaded(true)
-    }).catch(() => { if (!request.signal.aborted) setMirrorLoaded(true) })
-    void api.getModelSuggestions(request.signal).then(suggestions => {
-      if (request.signal.aborted) return
-      setOllamaSuggestions({
-        ollamaEmbedding: suggestions.ollamaEmbedding ?? [],
-        ollamaVision: suggestions.ollamaVision ?? [],
-      })
-    }).catch(() => {})
+    }
+    if (canModels) {
+      void api.getModelSuggestions(request.signal).then(suggestions => {
+        if (request.signal.aborted) return
+        setOllamaSuggestions({
+          ollamaEmbedding: suggestions.ollamaEmbedding ?? [],
+          ollamaVision: suggestions.ollamaVision ?? [],
+        })
+      }).catch(() => {})
+    }
     return () => request.abort()
-  }, [api])
+  }, [api, canConfigure, canModels])
 
   const saveMirror = useCallback(async (): Promise<void> => {
     setError(null)

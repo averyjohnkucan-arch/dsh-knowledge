@@ -58,9 +58,24 @@ beforeAll(async () => {
         import { createKnowledgePanelStore } from './src/ui/client/panel-store'
         import { ResearchRow } from './src/ui/client/ResearchRow'
         import { apply as applyClient } from './src/ui/client/index'
-        import { KnowledgeSource, ViewerBridge, ViewerLocale } from './src/ui/client/source-viewer'
+        import { KnowledgeSource, SOURCE_CSS, ViewerBridge, ViewerLocale } from './src/ui/client/source-viewer'
+        import { LocalModelsSection } from './src/ui/client/LocalModelsSection'
+        import { MineruDeploymentSection } from './src/ui/client/MineruDeploymentSection'
+        import { installWorkingCollapse } from './src/ui/client/working-collapse'
+        import { sessionChanged } from './src/ui/client/session-events'
         const t = key => en[key] ?? key
         let root
+        window.SOURCE_CSS = SOURCE_CSS
+        window.sessionChanged = sessionChanged
+        window.installWorkingCollapse = (ctx) => installWorkingCollapse(ctx, t)
+        window.mountLocalModels = (api) => {
+          root = createRoot(document.getElementById('root'))
+          flushSync(() => root.render(<LocalModelsSection api={api} t={t} close={() => {}} />))
+        }
+        window.mountMineruDeployment = (api) => {
+          root = createRoot(document.getElementById('root'))
+          flushSync(() => root.render(<MineruDeploymentSection api={api} t={t} />))
+        }
         window.mountKnowledgePanel = (api) => {
           const store = createKnowledgePanelStore()
           store.toggle()
@@ -229,6 +244,7 @@ describe('Client UI Audit #2A regressions (#1, #2, #3, #4, #7, #8)', () => {
     const { window } = dom
     const { document } = window
     const getConfig = vi.fn(async () => { throw new Error('HTTP 403 forbidden') })
+    const getIndexingStatus = vi.fn(async () => { throw new Error('HTTP 403 forbidden') })
     const totals = { documentCount: 1, storedDocCount: 1, charCount: 100, tokenCount: 20, chunkCount: 1 }
     try {
       window.mountKnowledgePanel({
@@ -239,14 +255,18 @@ describe('Client UI Audit #2A regressions (#1, #2, #3, #4, #7, #8)', () => {
           bootstrap: false,
           user: { id: 'alice', name: 'Alice', kind: 'ad', groups: ['KB-Readers'], permissions: ['read'] },
         }),
-        listBases: async () => [{ id: 'b-eng', name: 'Engineering', updatedAt: 1, ...totals }],
+        listBases: async () => [{
+          id: 'b-eng', name: 'Engineering', updatedAt: 1, ...totals,
+          config: { embeddingProvider: 'none' },
+          sourceInfo: [{ sourceId: 'dir-1', kind: 'directory', text: 'Docs' }],
+        }],
         getConfig,
         listGroups: async () => [],
         getKnowledgeToggle: async () => ({ enabled: true, enabledBaseIds: null }),
         oneDriveStatus: async () => ({ enabled: true, phase: 'idle' }),
-        stats: async () => totals,
+        stats: async () => ({ ...totals, embedded: false }),
         listDocuments: async () => [{ id: 'd1', baseId: 'b-eng', title: 'Spec.md', sourceType: 'text', status: 'completed', createdAt: 1, updatedAt: 1, ...totals }],
-        getIndexingStatus: async () => [],
+        getIndexingStatus,
         logout: async () => ({ signedOut: true }),
       })
       await flush()
@@ -257,9 +277,14 @@ describe('Client UI Audit #2A regressions (#1, #2, #3, #4, #7, #8)', () => {
       expect(document.body.textContent).toContain('Sign out')
       // Mutation/admin controls must be hidden for read-only users:
       expect([...document.querySelectorAll('button')].some(b => b.textContent?.includes('New base'))).toBe(false)
-      // Selecting the base and toggling Recall test must not crash when globalConfig is null:
+      // Selecting the base and toggling Recall test must not crash when globalConfig is null,
+      // and must NOT poll getIndexingStatus (403) or render interactive lexical settings button (#9):
       document.querySelector('.kb-card').click()
-      await flush()
+      await flush(10)
+      expect(getIndexingStatus).not.toHaveBeenCalled()
+      const lexicalEl = document.querySelector('.kb-lexical-settings')
+      expect(lexicalEl?.tagName).toBe('SPAN')
+      expect([...document.querySelectorAll('button')].some(b => b.textContent?.includes('Bind folder'))).toBe(false)
       const recallBtn = [...document.querySelectorAll('button')].find(b => b.textContent?.includes('Recall Test'))
       expect(recallBtn).toBeDefined()
       recallBtn.click()
@@ -390,6 +415,79 @@ describe('Client UI Audit #2A regressions (#1, #2, #3, #4, #7, #8)', () => {
       })
       expect(fallbackRegs.some(r => r.name === 'shell.overlay')).toBe(true)
       expect(fallbackRegs.some(r => r.name === 'conversation.input.dock' && r.id === 'knowledge-chat-view')).toBe(true)
+    } finally {
+      window.unmountTest()
+      dom.window.close()
+    }
+  })
+
+  it('guards working-collapse getConfig by auth/status, enforces viewer/LocalModels/Mineru session cleanup, and includes .kb-research/.kb-credit CSS (#7, #8, #10)', async () => {
+    const dom = createDom('http://127.0.0.1:4173/')
+    const { window } = dom
+    const { document } = window
+    try {
+      // #10: SOURCE_CSS restores .kb-research* and .kb-credit* rules:
+      expect(window.SOURCE_CSS).toContain('.kb-research{')
+      expect(window.SOURCE_CSS).toContain('.kb-research-io{')
+      expect(window.SOURCE_CSS).toContain('.kb-research-passage{')
+      expect(window.SOURCE_CSS).toContain('.kb-credit{')
+
+      // #7: working-collapse checks /knowledge/auth/status before /knowledge/config and never hits /knowledge/config when signed out:
+      const calledPaths = []
+      window.fetch = vi.fn(async (url) => {
+        calledPaths.push(String(url))
+        if (String(url).includes('/auth/status')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true, value: { mode: 'ad', signedIn: false, canConfigure: false, bootstrap: false } }) }
+        }
+        return { ok: false, status: 401, json: async () => ({ ok: false, error: { message: 'unauthorized' } }) }
+      })
+      const cleanups = []
+      window.installWorkingCollapse({
+        effect: fn => { const stop = fn(); if (typeof stop === 'function') cleanups.push(stop) },
+      })
+      await flush()
+      window.dispatchEvent(new window.Event('focus'))
+      await flush()
+      expect(calledPaths.some(p => p.includes('/auth/status'))).toBe(true)
+      expect(calledPaths.some(p => p.includes('/config'))).toBe(false)
+      for (const stop of cleanups) stop()
+
+      // #8: KnowledgeSource shows login link on cross-origin chatReaders bridge and on session clear:
+      window.mountSourceWithBridge(
+        { publicOrigin: 'https://kb.corp.example', chatReaders: true },
+        'https://kb.corp.example/knowledge/documents/doc-1/raw?chunk=c-1',
+      )
+      await flush()
+      expect(document.querySelector('a[href="https://kb.corp.example/knowledge/"]')?.textContent).toContain('Sign in')
+      window.unmountTest()
+
+      // #8: LocalModelsSection gates on authStatus ('read'-only user sees modelAccessRequired without calling listLocalModels/getConfig):
+      const listLocalModels = vi.fn(async () => [])
+      const getConfig = vi.fn(async () => ({}))
+      window.mountLocalModels({
+        authStatus: async () => ({
+          mode: 'ad', signedIn: true, canConfigure: false, bootstrap: false,
+          user: { id: 'alice', name: 'Alice', kind: 'ad', groups: [], permissions: ['read'] },
+        }),
+        listLocalModels,
+        getConfig,
+      })
+      await flush()
+      expect(listLocalModels).not.toHaveBeenCalled()
+      expect(getConfig).not.toHaveBeenCalled()
+      expect(document.body.textContent).toContain('model management permission')
+      window.unmountTest()
+
+      // #8: MineruDeploymentSection clears localStorage draft on sessionChanged('clear'):
+      window.localStorage.setItem('dsh-knowledge:mineru-deployment-draft:v1', JSON.stringify({ root: '/secret/admin-path' }))
+      window.mountMineruDeployment({
+        mineruDeploymentStatus: async () => ({ active: false, phase: 'absent', service: 'stopped' }),
+        getConfig: async () => ({ mineruPythonIndexUrl: 'https://pypi.org/simple' }),
+      })
+      await flush()
+      window.sessionChanged('clear')
+      await flush()
+      expect(JSON.parse(window.localStorage.getItem('dsh-knowledge:mineru-deployment-draft:v1') ?? '{}').root ?? '').toBe('')
     } finally {
       window.unmountTest()
       dom.window.close()

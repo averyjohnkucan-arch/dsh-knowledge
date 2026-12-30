@@ -79,10 +79,10 @@ export function registerLibraryTools(ctx: Context): void {
       inventoryOffset(args.offset)
       if (args.baseId !== undefined) {
         requireBaseEnabled(knowledge, args.baseId)
-        return knowledge.listBaseOutline(args.baseId)
+        return knowledge.listBaseOutline(args.baseId, true)
       }
       return {
-        bases: knowledge.enabledBases()
+        bases: knowledge.enabledBases(true)
           .map(base => ({
             id: base.id,
             name: base.name,
@@ -202,14 +202,15 @@ export function registerLibraryTools(ctx: Context): void {
       inventoryOffset(args.offset)
       requireBaseEnabled(knowledge, args.baseId)
       return {
-        documents: knowledge.listDocuments(args.baseId).map(doc => ({
-          id: doc.id,
-          title: doc.title,
-          chunkCount: doc.chunkCount,
-          charCount: doc.charCount,
-          sourceType: doc.sourceType,
-          ...(doc.sourcePath !== undefined ? { sourcePath: doc.sourcePath } : {}),
-        })),
+        documents: knowledge.listDocuments(args.baseId, true)
+          .map(doc => ({
+            id: doc.id,
+            title: doc.title,
+            chunkCount: doc.chunkCount,
+            charCount: doc.charCount,
+            sourceType: doc.sourceType,
+            ...(doc.sourcePath !== undefined ? { sourcePath: doc.sourcePath } : {}),
+          })),
       }
     },
   }))
@@ -318,7 +319,11 @@ export function registerLibraryTools(ctx: Context): void {
       if (args.baseId !== undefined) requireBaseEnabled(knowledge, args.baseId)
       const stats = args.baseId !== undefined
         ? knowledge.stats(args.baseId)
-        : aggregateStats(knowledge.resolveInvocationScope().enabled.map(base => knowledge.stats(base.id)))
+        : aggregateStats(
+            knowledge.resolveInvocationScope().enabled
+              .filter(base => knowledge.baseVisibleToService?.(base.id) !== false)
+              .map(base => knowledge.stats(base.id)),
+          )
       return {
         documentCount: stats.documentCount,
         chunkCount: stats.chunkCount,

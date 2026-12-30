@@ -7,7 +7,7 @@ import type { Translate } from './locales.js'
 const glyphs = { directory: IconFolderOpen, file: IconDoc, url: IconLink, text: IconPencil, sharepoint: IconLink }
 
 /** The host supplies a sample of root sources, not a complete inventory. */
-export function SourceSummary({ sources, scans, busy, t, onBind, onScan, onInterval }: {
+export function SourceSummary({ sources, scans, busy, t, onBind, onScan, onInterval, canSync = true, canConfigure = true }: {
   sources: BaseSourceInfo[]
   scans: DirectoryScanProgress[]
   busy: boolean
@@ -15,6 +15,8 @@ export function SourceSummary({ sources, scans, busy, t, onBind, onScan, onInter
   onBind: (source: BaseSourceInfo) => void
   onScan: (id: string) => void
   onInterval: (id: string, minutes: number) => void
+  canSync?: boolean
+  canConfigure?: boolean
 }): JSX.Element | null {
   const [expanded, setExpanded] = useState(false)
   if (!sources.length) return null
@@ -45,9 +47,10 @@ export function SourceSummary({ sources, scans, busy, t, onBind, onScan, onInter
             {source.kind === 'directory' ? (
               <DirectorySyncControls source={source} busy={busy} expanded={expanded} t={t}
                 scanning={scans.some(scan => scan.sourceId === source.sourceId)}
+                canSync={canSync} canConfigure={canConfigure}
                 onScan={() => onScan(source.sourceId)} onBind={() => onBind(source)}
                 onInterval={minutes => onInterval(source.sourceId, minutes)} />
-            ) : source.sourcePath !== undefined && (
+            ) : canConfigure && source.sourcePath !== undefined && (
               <button type="button" className="kb-row kb-source-action" disabled={busy}
                 aria-label={`${t('sourcePathEdit')}: ${text}`} onClick={() => onBind(source)}>{t('sourcePathEdit')}</button>
             )}

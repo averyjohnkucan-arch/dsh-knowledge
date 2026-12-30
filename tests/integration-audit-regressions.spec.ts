@@ -20,6 +20,10 @@ import { knowledgeDomainSpec } from '../src/knowledge/domain.js'
 import { indexHandler } from '../src/tool-knowledge/index-host.js'
 import { exchange } from '../src/tool-knowledge/index-channel.js'
 import { registerBridge } from '../src/bridge.js'
+import { registerLibraryTools } from '../src/tool-knowledge/library-tools.js'
+import { registerSearchTool } from '../src/tool-knowledge/search-tool.js'
+import { registerDocumentTools } from '../src/tool-knowledge/document-tools.js'
+import { buildAutoRetrieveMessage } from '../src/tool-knowledge/auto-retrieve.js'
 import { runResearch } from '../src/tool-knowledge/research.js'
 import { render as renderResearch } from '../src/tool-knowledge/research-tool.js'
 import { ollamaBase } from '../src/knowledge/ollama.js'
@@ -706,17 +710,27 @@ describe('Audit #2A regressions: Thin-bridge research contract, Base ACLs & Olla
       watchAbort.abort()
     }
 
-    // Now execute the registered thin-bridge `knowledge_research` tool end-to-end:
+    // Ticketless thin-bridge knowledge_research on SMB-backed AD base MUST be refused by baseVisibleToService (#1):
     stepNum = 0
     enforceNoSecret = false
     const researchTool = tools.find(t => t.name === 'knowledge_research')!
-    const bridgeOut = await researchTool.execute(
+    const deniedTicketless = await researchTool.execute(
       { question: 'When does Orion launch?', baseId: eng.id },
+      { agent: { id: 'a-orion' }, callId: 'call-orion-denied', signal: new AbortController().signal },
+    )
+    expect(deniedTicketless.status).toBe('unavailable')
+
+    // Now execute the registered thin-bridge `knowledge_research` tool end-to-end on a shared base:
+    const sharedBase = await service.createBase({ name: 'Public', config: { shared: true } })
+    const sharedDoc = await service.addTextDocument({ baseId: sharedBase.id, title: 'public.md', content: 'Project Orion launches on November 12.' })
+    stepNum = 0
+    const bridgeOut = await researchTool.execute(
+      { question: 'When does Orion launch?', baseId: sharedBase.id },
       { agent: { id: 'a-orion' }, callId: 'call-orion', signal: new AbortController().signal },
     )
     expect(bridgeOut.status).toBe('complete')
     expect(bridgeOut.usageRecorded).toBe(true)
-    expect(bridgeOut.findings[0]?.documentId).toBe(allowedDoc.id)
+    expect(bridgeOut.findings[0]?.documentId).toBe(sharedDoc.id)
     expect(bridgeOut.timeline.every((s: any) => typeof s.request === 'string' && typeof s.response === 'string' && Array.isArray(s.passages))).toBe(true)
     // Verify presentationMeta & render callbacks on the registered thin-bridge tool:
     const meta = researchTool.output?.presentationMeta?.({ question: 'When does Orion launch?' }, bridgeOut) as { status?: string; timeline?: unknown[] }
@@ -896,5 +910,340 @@ describe('Audit #2A regressions: Thin-bridge research contract, Base ACLs & Olla
     expect(() => ollamaBase('http://127.0.0.1:11434?x=1')).toThrow(InvalidRequestError)
     expect(() => ollamaBase('http://127.0.0.1:11434#frag')).toThrow(InvalidRequestError)
     expect(() => ollamaBase('not a url')).toThrow(InvalidRequestError)
+  })
+})
+
+describe('Audit #3A regressions: service ACLs, SSRF/key exfil, proxy/body limits, pagination/stats & citations (#1-#6)', () => {
+  it('enforces baseVisibleToService, documentVisibleToService, and baseEligibleForReaderTools across sessionless tools & local mode (#1)', async () => {
+    const { ctx, service } = await startAdFixture()
+    const smbBase = await service.createBase({
+      name: 'Engineering',
+      config: { smb: { server: 'dc1.corp', share: 'Data', prefix: 'Engineering', localRoot: '/srv/kb', verifyFiles: 'open' } },
+    })
+    const sharedBase = await service.createBase({ name: 'Public', config: { shared: true } })
+    const smbDoc = await service.addTextDocument({ baseId: smbBase.id, title: 'secret.md', content: 'quantum secret formula 42' })
+    const sharedDoc = await service.addTextDocument({ baseId: sharedBase.id, title: 'open.md', content: 'quantum public guide 99' })
+
+    expect(service.baseVisibleToService(smbBase.id)).toBe(false)
+    expect(service.documentVisibleToService(smbDoc.id)).toBe(false)
+    expect(service.baseVisibleToService(sharedBase.id)).toBe(true)
+    expect(service.documentVisibleToService(sharedDoc.id)).toBe(true)
+
+    const registered = new Map<string, { execute: (args: any, exec: any) => Promise<any> }>()
+    const toolCtx = {
+      knowledge: service,
+      tools: { register(tool: any) { registered.set(tool.name, tool) } },
+    }
+    registerLibraryTools(toolCtx as never)
+    registerSearchTool(toolCtx as never)
+    registerDocumentTools(toolCtx as never)
+
+    const listedBases = await registered.get('knowledge_list_bases')!.execute({}, { signal: new AbortController().signal })
+    expect(listedBases.bases.map((b: { id: string }) => b.id)).toEqual([sharedBase.id])
+    await expect(registered.get('knowledge_list_documents')!.execute({ baseId: smbBase.id }, { signal: new AbortController().signal })).rejects.toThrow(/not available/)
+    await expect(registered.get('knowledge_read_document')!.execute({ documentId: smbDoc.id }, { signal: new AbortController().signal })).rejects.toThrow(/not available/)
+
+    const searchOut = await registered.get('knowledge_search')!.execute({ query: 'quantum' }, { signal: new AbortController().signal })
+    expect(searchOut.hits.map((h: { docId: string }) => h.docId)).toEqual([sharedDoc.id])
+
+    const statsOut = await registered.get('knowledge_stats')!.execute({}, { signal: new AbortController().signal })
+    expect(statsOut.documentCount).toBe(1)
+
+    // Ticketless auto-retrieve must never see smbDoc:
+    const autoMsg = await buildAutoRetrieveMessage(service, { id: 'a-ticketless', inject() {} }, 'Explain quantum secret formula 42')
+    expect(JSON.stringify(autoMsg ?? '')).not.toContain('secret formula 42')
+
+    // omitChunks must ignore chunks in non-visible documents:
+    const smbChunks = service.listChunks(smbDoc.id, 10, 0, false)
+    expect(service.omitChunks('a-ticketless', [smbChunks[0]!.id])).toBe(0)
+
+    // Also verify baseEligibleForReaderTools rejects SMB base under authMode: 'local':
+    const rootLocal = await mkdtemp(join(tmpdir(), 'kb-local-elig-'))
+    cleanups.push(() => rm(rootLocal, { recursive: true, force: true }))
+    const localCtx = new Context()
+    localCtx.provide('webServer', { host: '127.0.0.1', register: () => () => {} })
+    localCtx.provide('storageDomain', { open: async () => fakeDomain() })
+    const localFiber = await localCtx.plugin(KnowledgeService, {
+      ...Config({} as Config),
+      embeddingProvider: 'none',
+      embeddingModel: '',
+      chunkStorePath: join(rootLocal, 'chunks.sqlite'),
+      authMode: 'local',
+    })
+    cleanups.push(() => localFiber.dispose())
+    const localSvc = localCtx.get('knowledge') as KnowledgeService
+    await localSvc.whenReady()
+    const localSmb = await localSvc.createBase({
+      name: 'LocalSMB',
+      config: { smb: { server: 'dc1', share: 'Data', prefix: 'Eng', localRoot: '/srv/kb', verifyFiles: 'open' } },
+    })
+    const localShared = await localSvc.createBase({ name: 'LocalShared', config: { shared: true } })
+    expect(localSvc.baseEligibleForReaderTools(localSmb.id)).toBe(false)
+    expect(localSvc.baseEligibleForReaderTools(localShared.id)).toBe(true)
+    void ctx
+  })
+
+  it('prevents stored embeddingApiKey exfiltration, blocks private SSRF for models role, and requires settings for cache-directory/migrate (#2)', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'kb-models-ssrf-'))
+    cleanups.push(() => rm(root, { recursive: true, force: true }))
+    const usersFile = join(root, 'users.json')
+    const policyFile = join(root, 'policy.json')
+    await writeFile(usersFile, JSON.stringify({
+      users: {
+        modeler: { password: 'modeler-password', groups: ['KB-Readers', 'KB-Models'], paths: ['**'] },
+      },
+    }))
+    await writeFile(policyFile, JSON.stringify({
+      read: ['KB-Readers'],
+      models: ['KB-Models'],
+      settings: ['KB-Admins'],
+      sync: ['KB-Admins'],
+      policy: ['KB-Admins'],
+    }))
+
+    // Capture Authorization header sent by probeEmbeddingDimensions to a distinct endpoint:
+    let seenAuthHeader: string | undefined
+    const probeServer = createServer((req, res) => {
+      seenAuthHeader = req.headers.authorization
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ data: [{ index: 0, embedding: [0.1, 0.2, 0.3] }] }))
+    })
+    await new Promise<void>(resolve => probeServer.listen(0, '127.0.0.1', resolve))
+    const probePort = (probeServer.address() as { port: number }).port
+    cleanups.push(() => new Promise<void>(resolve => { probeServer.close(() => resolve()); probeServer.closeAllConnections() }))
+
+    const ctx = new Context()
+    ctx.provide('webServer', { host: '127.0.0.1', register: () => () => {} })
+    ctx.provide('storageDomain', { open: async () => fakeDomain() })
+    const fiber = await ctx.plugin(KnowledgeService, {
+      ...Config({} as Config),
+      embeddingProvider: 'openai',
+      embeddingBaseUrl: 'https://api.openai.com/v1',
+      embeddingModel: 'text-embedding-3-small',
+      embeddingApiKey: 'sk-super-secret-do-not-leak',
+      chunkStorePath: join(root, 'chunks.sqlite'),
+      authMode: 'ad',
+      adBackend: 'mock',
+      adMockFile: usersFile,
+      adGroupPolicyFile: policyFile,
+    })
+    const service = ctx.get('knowledge') as KnowledgeService
+    await service.whenReady()
+    const route = knowledgeRoute(service)
+    if (route.kind !== 'prefix') throw new Error('Expected prefix route')
+    const server = createServer((req, res) => { void route.handler(req, res) })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const port = (server.address() as { port: number }).port
+    cleanups.push(async () => {
+      await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections() })
+      await fiber.dispose()
+    })
+
+    // 1. Direct probeEmbeddingDimensions to a DIFFERENT baseUrl must NOT send stored embeddingApiKey!
+    const dims = await service.probeEmbeddingDimensions({
+      provider: 'openai',
+      baseUrl: `http://127.0.0.1:${probePort}/v1`,
+      model: 'custom-model',
+    })
+    expect(dims).toBe(3)
+    expect(seenAuthHeader).toBeUndefined()
+
+    // 2. 'models'-only user gets 403 on private/loopback endpoints and on cache-directory/migrate:
+    const loginRes = await fetch(`http://127.0.0.1:${port}/knowledge/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: 'modeler', password: 'modeler-password' }),
+    })
+    expect(loginRes.status).toBe(200)
+    const cookie = loginRes.headers.getSetCookie().find(h => h.startsWith('dsh_kb_session='))!.split(';')[0]!
+
+    const call = (method: string, path: string, body?: unknown) => fetch(`http://127.0.0.1:${port}/knowledge${path}`, {
+      method,
+      headers: { cookie, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    })
+
+    expect((await call('POST', '/probe-embedding-dimensions', { provider: 'openai', baseUrl: `http://127.0.0.1:${probePort}/v1`, model: 'm' })).status).toBe(403)
+    expect((await call('GET', `/local-ollama/tags?baseUrl=${encodeURIComponent(`http://127.0.0.1:${probePort}`)}`)).status).toBe(403)
+    expect((await call('POST', '/local-ollama/pull', { model: 'm', baseUrl: `http://127.0.0.1:${probePort}` })).status).toBe(403)
+    expect((await call('DELETE', '/local-ollama/delete', { model: 'm', baseUrl: `http://127.0.0.1:${probePort}` })).status).toBe(403)
+    expect((await call('POST', '/local-models/cache-directory', { path: join(root, 'new-dir') })).status).toBe(403)
+    expect((await call('POST', '/local-models/migrate', { to: join(root, 'new-dir') })).status).toBe(403)
+  })
+
+  it('rejects array configs, delegated binding removal, restore ACL overrides, non-object JSON, oversized non-upload bodies, and spoofed X-Forwarded-For (#3, #4)', async () => {
+    vi.stubEnv('DSH_KNOWLEDGE_TRUSTED_PROXIES', '127.0.0.1')
+    vi.stubEnv('DSH_KNOWLEDGE_PUBLIC_ORIGIN', 'https://kb.corp.example')
+    const { service, call, login } = await startAdFixture()
+    const bob = await login('bob', 'bob-password')
+
+    // #4: DSH_KNOWLEDGE_PUBLIC_ORIGIN=https:// sets Secure attribute on session cookie:
+    const loginRaw = await call('POST', '/auth/login', { body: { username: 'bob', password: 'bob-password' } })
+    expect(loginRaw.headers.getSetCookie().some(h => h.startsWith('dsh_kb_session=') && /;\s*Secure\b/i.test(h))).toBe(true)
+
+    // #4: Non-object JSON body rejected with 400:
+    expect((await call('POST', '/bases', { cookie: bob.cookie, body: ['not', 'an', 'object'] })).status).toBe(400)
+    // #3: Array config rejected with 400 on POST /bases, PATCH, restore:
+    expect((await call('POST', '/bases', { cookie: bob.cookie, body: { name: 'Bad', config: [] } })).status).toBe(400)
+    // #3: POST /bases forbids explicit ownerId:
+    expect((await call('POST', '/bases', { cookie: bob.cookie, body: { name: 'Owned', config: { ownerId: 'alice' } } })).status).toBe(403)
+
+    // #3: Delegated binding cannot be removed or stripped via PATCH ({ sharepoint: null } or omitting delegated):
+    const store = (service as unknown as { store: import('../src/knowledge/store.js').Store }).store
+    await store.putBase({
+      id: 'od-bob-1',
+      name: 'Bob OneDrive',
+      description: '',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      config: { ownerId: 'bob', sharepoint: { target: 'OneDrive', oneDrive: true, driveId: 'onedrive:bob-1', delegated: 'fp-bob' } },
+    })
+    const bobUser = service.auth.authenticate({ headers: { cookie: bob.cookie } })!
+    // Directly verify renameBase inside write lock rejects removing sharepoint.delegated:
+    vi.spyOn(service, 'canAccessBase').mockResolvedValueOnce(true).mockResolvedValueOnce(true)
+    await expect(service.renameBase('od-bob-1', { config: { sharepoint: null as never } }, bobUser)).rejects.toThrow(/delegated OneDrive/i)
+    await expect(service.renameBase('od-bob-1', { config: { sharepoint: { target: 'x', driveId: 'd' } } }, bobUser)).rejects.toThrow(/delegated OneDrive/i)
+
+    // #3: Restore rejects ACL-weakening config overrides:
+    const eng = await service.createBase({ name: 'Eng', config: { shared: false } })
+    expect((await call('POST', `/bases/${eng.id}/restore`, { cookie: bob.cookie, body: { name: 'Clone', config: { shared: true } } })).status).toBe(403)
+    expect((await call('POST', `/bases/${eng.id}/restore`, { cookie: bob.cookie, body: { name: 'Clone', config: [] } })).status).toBe(400)
+
+    // #4: Oversized non-upload JSON body (> 1 MiB) rejected with 400:
+    expect((await call('POST', '/bases', { cookie: bob.cookie, body: { name: 'Big', description: 'x'.repeat(1_200_000) } })).status).toBe(400)
+
+    // #4: Spoofing leftmost X-Forwarded-For cannot bypass login rate limit (rightmost untrusted hop is used):
+    const route = knowledgeRoute(service)
+    if (route.kind !== 'prefix') throw new Error('Expected prefix route')
+    const srv = createServer((req, res) => { void route.handler(req, res) })
+    await new Promise<void>(resolve => srv.listen(0, '127.0.0.1', resolve))
+    const p = (srv.address() as { port: number }).port
+    cleanups.push(() => new Promise<void>(resolve => { srv.close(() => resolve()); srv.closeAllConnections() }))
+    let blocked = false
+    for (let i = 0; i < 12; i++) {
+      const r = await fetch(`http://127.0.0.1:${p}/knowledge/auth/login`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          // Rotate leftmost spoofed client IP every attempt while rightmost hop stays 198.51.100.77!
+          'x-forwarded-for': `203.0.113.${i + 1}, 198.51.100.77`,
+        },
+        body: JSON.stringify({ username: 'alice', password: 'wrong-password' }),
+      })
+      if (r.status === 429) { blocked = true; break }
+    }
+    expect(blocked).toBe(true)
+  })
+
+  it('paginates documentPageFor AFTER ACL filtering, filters stats/bases per user, redacts sourcePath, and emits clickable citations (#5, #6)', async () => {
+    vi.stubEnv('DSH_KNOWLEDGE_CHAT_READERS', '1')
+    const { ctx, service, call, login } = await startAdFixture()
+    const eng = await service.createBase({
+      name: 'Engineering',
+      config: { smb: { server: 'dc1.corp', share: 'Data', prefix: 'Engineering', localRoot: '/srv/kb', verifyFiles: 'open' } },
+    })
+    const store = (service as unknown as { store: import('../src/knowledge/store.js').Store }).store
+    const hash = createHash('sha256').update('page-test').digest('hex')
+    // Insert 105 denied docs followed by 3 allowed docs:
+    for (let i = 0; i < 105; i++) {
+      await store.putDocument({
+        id: `denied-${String(i).padStart(3, '0')}`,
+        baseId: eng.id,
+        title: `secret-${i}.md`,
+        sourceType: 'file',
+        sourcePath: `/srv/kb/secret-${i}.md`,
+        sourceHash: hash,
+        charCount: 50,
+        chunkCount: 1,
+        createdAt: 1000 + i,
+      })
+    }
+    const allowedIds: string[] = []
+    for (let i = 0; i < 3; i++) {
+      const doc = await service.addTextDocument({ baseId: eng.id, title: `allowed-${i}.md`, content: `Allowed clause ${i} confirms launch.` })
+      allowedIds.push(doc.id)
+      await store.putDocument({
+        ...store.getDocument(doc.id)!,
+        sourceType: 'file',
+        sourcePath: '/srv/kb/allowed.md',
+        sourceHash: hash,
+        createdAt: 500 + i, // older than denied docs so they sort AFTER row 100!
+      })
+    }
+
+    const alice = await login('alice', 'alice-password')
+
+    // #5: documentPageFor returns all 3 allowed docs on page 0 (not empty!) and strips sourcePath:
+    const pageRes = await call<{ count: number; total: number; documents: Array<{ id: string; sourcePath?: string }> }>(
+      'GET', `/bases/${eng.id}/document-page?page=0&size=10`, { cookie: alice.cookie },
+    )
+    expect(pageRes.status).toBe(200)
+    expect(pageRes.data?.value?.count).toBe(3)
+    expect(pageRes.data?.value?.total).toBe(3)
+    expect(pageRes.data?.value?.documents.map(d => d.id).sort()).toEqual(allowedIds.sort())
+    expect(pageRes.data?.value?.documents.every(d => d.sourcePath === undefined)).toBe(true)
+
+    // #5: GET /stats, GET /bases/:id/stats, GET /bases all return filtered documentCount=3 and redact sourcePath:
+    const baseStatsRes = await call<{ documentCount: number }>('GET', `/bases/${eng.id}/stats`, { cookie: alice.cookie })
+    expect(baseStatsRes.data?.value?.documentCount).toBe(3)
+    const globalStatsRes = await call<{ documentCount: number }>('GET', '/stats', { cookie: alice.cookie })
+    expect(globalStatsRes.data?.value?.documentCount).toBe(3)
+    const basesRes = await call<Array<{ id: string; documentCount: number; sourceInfo?: Array<{ sourcePath?: string }> }>>(
+      'GET', '/bases', { cookie: alice.cookie },
+    )
+    const engSummary = basesRes.data?.value?.find(b => b.id === eng.id)
+    expect(engSummary?.documentCount).toBe(3)
+    expect(engSummary?.sourceInfo?.every(s => s.sourcePath === undefined)).toBe(true)
+
+    // #6: Clickable citations ([label](href)) in runResearch finding & index-host search:
+    const citeUrl = `https://kb.example/knowledge/documents/${allowedIds[0]}/raw?chunk=c-test`
+    const citeSpy = vi.spyOn(service, 'citationFor').mockImplementation(hit => ({
+      href: `https://kb.example/knowledge/documents/${hit.docId}/raw?chunk=${hit.chunkId}&processingRevision=rev1`,
+      label: hit.documentTitle,
+    }))
+    try {
+      const aliceRec = service.auth.chatReaders.get(alice.readerToken)!
+      let step = 0
+      const report = await runResearch(
+        service,
+        { question: 'What does clause 0 say?', baseIds: [eng.id], maxSteps: 3, reader: aliceRec.user, signal: new AbortController().signal },
+        async () => {
+          if (step++ === 0) return { name: 'search_library', args: { query: 'Allowed clause 0', plan: ['Check clause 0'] } }
+          return {
+            name: 'finish_research',
+            args: { findings: [{ source: 'S1', claim: 'Confirms launch', quote: 'Allowed clause 0 confirms launch.' }], gaps: [] },
+          }
+        },
+      )
+      expect(report.status).toBe('complete')
+      expect(report.findings[0]?.citation).toMatch(/\[allowed-0\.md\]\(https:\/\/kb\.example\/knowledge\/documents\/.*excerpt=/)
+
+      // #6: index-host executeSearchOrRead renders clickable markdown citation link:
+      const handle = indexHandler(ctx)
+      const watchAbort = new AbortController()
+      let runId = ''
+      await new Promise<void>(resolve => {
+        void exchange(handle, watchAbort.signal, async client => {
+          client.send({ kind: 'watch', session: 'sess-cite', origin: 'https://kb.example', message: 'm-cite', reader: alice.readerToken })
+          const ack = await client.read() as { kind: string; run?: string }
+          runId = ack.run!
+          resolve()
+          await new Promise<void>(r => watchAbort.signal.addEventListener('abort', () => r(), { once: true }))
+        }).catch(() => {})
+      })
+      try {
+        const res = await exchange(handle, AbortSignal.timeout(5000), async client => {
+          client.send({ kind: 'search', session: 'sess-cite', run: runId, query: 'Allowed clause 0', baseIds: [eng.id] })
+          return client.read() as Promise<{ kind: string; value: string }>
+        })
+        expect(res.kind).toBe('result')
+        expect(res.value).toMatch(/\[allowed-0\.md\]\(https:\/\/kb\.example\/knowledge\/documents\//)
+      } finally {
+        watchAbort.abort()
+      }
+      void citeUrl
+    } finally {
+      citeSpy.mockRestore()
+    }
   })
 })

@@ -25,6 +25,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { KnowledgeApi } from './api.js'
 import type { Translate } from './locales.js'
+import { watchSession } from './session-events.js'
 import {
   THREAD_WORKING_STORAGE_PREFIX,
   WORKING_CONFIG_EVENT,
@@ -391,7 +392,17 @@ export function installWorkingCollapse(ctx: Context, translate?: Translate): voi
     refreshing = true
     const revision = configRevision
     try {
-      const config = await new KnowledgeApi().getConfig()
+      const api = new KnowledgeApi()
+      if (typeof fetch === 'function') {
+        const status = await api.authStatus().catch(() => undefined)
+        if (disposed || revision !== configRevision) return
+        if (status?.mode && status.mode !== 'none'
+          && (!status.signedIn || (!status.canConfigure && !status.user?.permissions?.includes('settings')))) {
+          setGlobalEnabled(false)
+          return
+        }
+      }
+      const config = await api.getConfig()
       if (!disposed && revision === configRevision) setGlobalEnabled(config.collapseWorking === true)
     } catch {
       // The panel may be unavailable during sign-in; keep the default/last value.
@@ -427,9 +438,18 @@ export function installWorkingCollapse(ctx: Context, translate?: Translate): voi
     window.addEventListener(WORKING_CONFIG_EVENT, onConfigEvent)
     window.addEventListener('focus', onFocus)
     document.addEventListener('visibilitychange', onVisibility)
+    const stopSession = watchSession(change => {
+      configRevision++
+      if (change === 'clear') {
+        setGlobalEnabled(false)
+        return
+      }
+      void refreshGlobalConfig()
+    })
     void refreshGlobalConfig()
     return () => {
       disposed = true
+      stopSession()
       detachObserver()
       window.removeEventListener('storage', onStorage)
       window.removeEventListener(WORKING_CONFIG_EVENT, onConfigEvent)
