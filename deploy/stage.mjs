@@ -1,6 +1,8 @@
 // Generate a minimal build context. Never send a checkout, DSH_HOME,
 // credentials, a vendor engine or a host's native modules to the daemon.
 import { normalizeReleaseTree } from '../scripts/release-modes.mjs'
+import { execFileSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { access, cp, readFile, writeFile, mkdir, mkdtemp } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
@@ -14,6 +16,9 @@ for (const name of ['storage', 'storage-json', 'storage-domain', 'tools', 'llm']
   dependencies['@deepseek-ai/dsh-' + name] = dshRange
 }
 await mkdir('deploy/dist', { recursive: true })
+if (!existsSync('deploy/dist/portal.js') && existsSync('deploy/build.mjs')) {
+  execFileSync(process.execPath, ['deploy/build.mjs'], { stdio: 'inherit' })
+}
 const target = await mkdtemp('deploy/dist/stage-')
 await mkdir(join(target, 'deploy/dist'), { recursive: true })
 try {

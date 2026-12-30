@@ -9,7 +9,7 @@ import { Context } from '@deepseek-ai/cordis'
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
 import { createHash } from 'node:crypto'
 import { readFile, readdir, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { createServer } from 'node:http'
+import { createServer, request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import vm from 'node:vm'
@@ -4327,5 +4327,134 @@ describe('Audit #14A regressions: CitationCatalog frame boundary isolation & rea
     expect(origHref).not.toContain('excerpt=')
     const parsedOrig = parseOriginalSourceUrl(origHref!, origin)
     expect(parsedOrig).toEqual({ documentId: doc.id, processingRevision: 'rev-1', pageIndex: 1 })
+  })
+})
+
+describe('Audit #16A regressions: HTTP Host/forwarding/Origin/Sec-Fetch-Site trust fences (#1)', () => {
+  const sendRaw = (port: number, method: string, path: string, headers: Record<string, string> = {}, body?: string) =>
+    new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = httpRequest({ hostname: '127.0.0.1', port, method, path, headers }, res => {
+        const chunks: Buffer[] = []
+        res.on('data', chunk => chunks.push(chunk as Buffer))
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }))
+      })
+      req.on('error', reject)
+      if (body !== undefined) req.write(body)
+      req.end()
+    })
+
+  it('rejects DNS rebinding Host, proxy forwarding headers, and cross-site/same-site/null Origin/Sec-Fetch-Site in authMode none while allowing loopback and programmatic calls', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'kb-trust-none-16a-'))
+    cleanups.push(() => rm(root, { recursive: true, force: true }))
+    const ctx = new Context()
+    ctx.provide('webServer', { host: '127.0.0.1', register: () => () => {} })
+    ctx.provide('storageDomain', { open: async () => fakeDomain() })
+    const fiber = await ctx.plugin(KnowledgeService, {
+      ...Config({} as Config),
+      embeddingProvider: 'none',
+      embeddingModel: '',
+      chunkStorePath: join(root, 'chunks.sqlite'),
+      authMode: 'none',
+    })
+    const service = ctx.get('knowledge') as KnowledgeService
+    await service.whenReady()
+    const route = knowledgeRoute(service)
+    if (route.kind !== 'prefix') throw new Error('Expected prefix route')
+    const server = createServer((req, res) => { void route.handler(req, res) })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('Missing server address')
+    cleanups.push(async () => {
+      await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections() })
+      await fiber.dispose()
+    })
+    const port = address.port
+
+    // DNS rebinding Host rejected (403):
+    expect((await sendRaw(port, 'GET', '/knowledge/bases', { host: 'evil.rebind.example:8780' })).status).toBe(403)
+    expect((await sendRaw(port, 'GET', '/knowledge/bases', { host: 'localhost.evil.com:8780' })).status).toBe(403)
+    // Proxy forwarding headers rejected in authMode: none (403):
+    expect((await sendRaw(port, 'GET', '/knowledge/bases', { host: `127.0.0.1:${port}`, 'x-forwarded-for': '203.0.113.9' })).status).toBe(403)
+    expect((await sendRaw(port, 'GET', '/knowledge/bases', { host: `127.0.0.1:${port}`, forwarded: 'for=203.0.113.9' })).status).toBe(403)
+    // Cross-site, same-site, mismatched Origin, and Origin: null rejected on GET and bodyless POST (403):
+    expect((await sendRaw(port, 'GET', '/knowledge/bases', { host: `127.0.0.1:${port}`, origin: 'https://attacker.example' })).status).toBe(403)
+    expect((await sendRaw(port, 'POST', '/knowledge/processing/pause', { host: `127.0.0.1:${port}`, origin: 'https://attacker.example' })).status).toBe(403)
+    expect((await sendRaw(port, 'POST', '/knowledge/processing/pause', { host: `127.0.0.1:${port}`, origin: 'http://127.0.0.1:3000' })).status).toBe(403)
+    expect((await sendRaw(port, 'POST', '/knowledge/processing/pause', { host: `127.0.0.1:${port}`, origin: 'null' })).status).toBe(403)
+    expect((await sendRaw(port, 'POST', '/knowledge/processing/pause', { host: `127.0.0.1:${port}`, 'sec-fetch-site': 'cross-site' })).status).toBe(403)
+    expect((await sendRaw(port, 'POST', '/knowledge/processing/pause', { host: `127.0.0.1:${port}`, 'sec-fetch-site': 'same-site' })).status).toBe(403)
+
+    // Legitimate same-origin loopback GET and bodyless POST succeed (200):
+    expect((await sendRaw(port, 'GET', '/knowledge/bases', {
+      host: `127.0.0.1:${port}`,
+      origin: `http://127.0.0.1:${port}`,
+      'sec-fetch-site': 'same-origin',
+    })).status).toBe(200)
+    // Programmatic non-browser bodyless POST (omitting Origin and Sec-Fetch-Site) still succeeds (200):
+    expect((await sendRaw(port, 'POST', '/knowledge/processing/pause', { host: `127.0.0.1:${port}` })).status).toBe(200)
+    expect((await sendRaw(port, 'POST', '/knowledge/processing/resume', { host: `127.0.0.1:${port}` })).status).toBe(200)
+  })
+
+  it('rejects cross-site, same-site, and null Origin/Sec-Fetch-Site CSRF on bodyless POST in authMode local while allowing same-origin and programmatic POST', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'kb-trust-local-16a-'))
+    cleanups.push(() => rm(root, { recursive: true, force: true }))
+    const ctx = new Context()
+    ctx.provide('webServer', { host: '127.0.0.1', register: () => () => {} })
+    ctx.provide('storageDomain', { open: async () => fakeDomain() })
+    const fiber = await ctx.plugin(KnowledgeService, {
+      ...Config({} as Config),
+      embeddingProvider: 'none',
+      embeddingModel: '',
+      chunkStorePath: join(root, 'chunks.sqlite'),
+      authMode: 'local',
+    })
+    const service = ctx.get('knowledge') as KnowledgeService
+    await service.whenReady()
+    const route = knowledgeRoute(service)
+    if (route.kind !== 'prefix') throw new Error('Expected prefix route')
+    const server = createServer((req, res) => { void route.handler(req, res) })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('Missing server address')
+    cleanups.push(async () => {
+      await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections() })
+      await fiber.dispose()
+    })
+    const port = address.port
+
+    // Bootstrap admin password & get cookie:
+    const setupToken = service.bootstrapSetupToken()!
+    const setPw = await sendRaw(
+      port,
+      'POST',
+      '/knowledge/auth/password',
+      { host: `127.0.0.1:${port}`, 'content-type': 'application/json' },
+      JSON.stringify({ password: 'AdminPassword123!', setupToken }),
+    )
+    expect(setPw.status).toBe(200)
+    const loginRes = await fetch(`http://127.0.0.1:${port}/knowledge/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ password: 'AdminPassword123!' }),
+    })
+    expect(loginRes.status).toBe(200)
+    const cookie = loginRes.headers.getSetCookie().find(c => c.startsWith('dsh_kb_session='))!.split(';')[0]!
+
+    // Cross-site, same-site, mismatched Origin, and Origin: null CSRF on bodyless POST rejected with 403:
+    expect((await sendRaw(port, 'POST', '/knowledge/processing/pause', { host: `127.0.0.1:${port}`, cookie, origin: 'https://attacker.example' })).status).toBe(403)
+    expect((await sendRaw(port, 'POST', '/knowledge/processing/pause', { host: `127.0.0.1:${port}`, cookie, origin: 'http://127.0.0.1:3000' })).status).toBe(403)
+    expect((await sendRaw(port, 'POST', '/knowledge/processing/pause', { host: `127.0.0.1:${port}`, cookie, origin: 'null' })).status).toBe(403)
+    expect((await sendRaw(port, 'POST', '/knowledge/processing/pause', { host: `127.0.0.1:${port}`, cookie, 'sec-fetch-site': 'cross-site' })).status).toBe(403)
+    expect((await sendRaw(port, 'POST', '/knowledge/processing/pause', { host: `127.0.0.1:${port}`, cookie, 'sec-fetch-site': 'same-site' })).status).toBe(403)
+
+    // Same-origin POST succeeds (200):
+    expect((await sendRaw(port, 'POST', '/knowledge/processing/pause', {
+      host: `127.0.0.1:${port}`,
+      cookie,
+      origin: `http://127.0.0.1:${port}`,
+      'sec-fetch-site': 'same-origin',
+    })).status).toBe(200)
+    // Programmatic POST without Origin/Sec-Fetch-Site succeeds (200):
+    expect((await sendRaw(port, 'POST', '/knowledge/processing/resume', { host: `127.0.0.1:${port}`, cookie })).status).toBe(200)
   })
 })

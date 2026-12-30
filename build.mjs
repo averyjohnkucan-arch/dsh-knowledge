@@ -13,7 +13,7 @@
  * packages) stay external; everything else is inlined.
  */
 import { build } from 'esbuild'
-import { copyFileSync, mkdirSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync } from 'node:fs'
 import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
 import { dirname, resolve } from 'node:path'
@@ -238,3 +238,8 @@ execFileSync(
   [fileURLToPath(import.meta.resolve('typescript/bin/tsc')), '-p', 'tsconfig.build.json'],
   { stdio: 'inherit' },
 )
+
+// Build the standalone portal bundle so clean checkouts have a fresh deploy/dist/portal.js.
+if (existsSync('deploy/build.mjs')) {
+  execFileSync(process.execPath, ['deploy/build.mjs'], { stdio: 'inherit' })
+}

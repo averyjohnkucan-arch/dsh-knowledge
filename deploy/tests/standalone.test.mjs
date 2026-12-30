@@ -5,7 +5,7 @@ import { certificate } from './certificate.mjs'
 import { writeFile } from 'node:fs/promises'
 import { testHome } from './test-home.mjs'
 import { join } from 'node:path'
-import { createServer } from 'node:http'
+import { createServer, request as httpRequest } from 'node:http'
 import { randomBytes } from 'node:crypto'
 import { configure, select, profile } from '../infrastructure.mjs'
 import { start, firstRunNotice, warmRetrieval } from '../server.mjs'
@@ -247,4 +247,52 @@ test('startup warms only enabled local encoders through the unmetered path', asy
   await warmRetrieval(service)
   await warmRetrieval({ ...service, isEnabled: () => false })
   assert.deepEqual(calls, [['local', false]])
+})
+
+test('standalone server enforces Host, forwarding-header, Origin and Sec-Fetch-Site trust fences across all routes', async (t) => {
+  const send = (port, method, path, headers = {}) =>
+    new Promise((resolve, reject) => {
+      const req = httpRequest({ hostname: '127.0.0.1', port, method, path, headers }, (res) => {
+        res.resume()
+        res.on('end', () => resolve(res.statusCode))
+      })
+      req.on('error', reject)
+      req.end()
+    })
+
+  // authMode: none (loopback only)
+  const { home: noneHome } = await testHome(t, 'kb-trust-none-')
+  const noneInstance = await start({ home: noneHome, port: 0, knowledge: { authMode: 'none' } })
+  try {
+    const port = noneInstance.port
+    assert.equal(await send(port, 'GET', '/', { host: 'evil.rebind.example:8780' }), 403)
+    assert.equal(await send(port, 'GET', '/knowledge/portal.js', { host: 'evil.rebind.example:8780' }), 403)
+    assert.equal(await send(port, 'GET', '/knowledge/bases', { host: `127.0.0.1:${port}`, 'x-forwarded-for': '203.0.113.9' }), 403)
+    assert.equal(await send(port, 'POST', '/knowledge/processing/pause', { host: `127.0.0.1:${port}`, origin: 'https://attacker.example' }), 403)
+    assert.equal(await send(port, 'POST', '/knowledge/processing/pause', { host: `127.0.0.1:${port}`, 'sec-fetch-site': 'same-site' }), 403)
+    assert.equal(await send(port, 'GET', '/', { host: `127.0.0.1:${port}` }), 200)
+    assert.equal(await send(port, 'GET', '/knowledge/portal.js', { host: `127.0.0.1:${port}` }), 200)
+    assert.equal(await send(port, 'POST', '/knowledge/processing/pause', { host: `127.0.0.1:${port}` }), 200)
+  } finally {
+    await noneInstance.close()
+  }
+
+  // authMode: local (loopback Host check + CSRF check on POST)
+  const { home: localHome } = await testHome(t, 'kb-trust-local-')
+  const localInstance = await start({ home: localHome, port: 0, knowledge: { authMode: 'local' } })
+  try {
+    const port = localInstance.port
+    assert.equal(await send(port, 'GET', '/', { host: 'evil.rebind.example:8780' }), 403)
+    assert.equal(await send(port, 'POST', '/knowledge/auth/logout', { host: `127.0.0.1:${port}`, origin: 'https://attacker.example' }), 403)
+    assert.equal(await send(port, 'POST', '/knowledge/auth/logout', { host: `127.0.0.1:${port}`, origin: 'null' }), 403)
+    assert.equal(await send(port, 'POST', '/knowledge/auth/logout', { host: `127.0.0.1:${port}`, 'sec-fetch-site': 'cross-site' }), 403)
+    assert.equal(await send(port, 'GET', '/', { host: `127.0.0.1:${port}` }), 200)
+    assert.equal(await send(port, 'POST', '/knowledge/auth/logout', {
+      host: `127.0.0.1:${port}`,
+      origin: `http://127.0.0.1:${port}`,
+      'sec-fetch-site': 'same-origin',
+    }), 200)
+  } finally {
+    await localInstance.close()
+  }
 })

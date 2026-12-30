@@ -22,6 +22,101 @@ import { claimForOcr } from './inference/gpu-handoff.mjs'
 import { planner, serviceOrigin } from './planner.mjs'
 
 const local = (host) => host === '127.0.0.1' || host === '::1'
+const LOOPBACK_HOST_RE = /^(?:localhost|127\.0\.0\.1|\[::1\]|::1)(?::\d+)?$/i
+
+function isLoopbackPeer(address) {
+  if (!address) return false
+  const normalized = address.startsWith('::ffff:') ? address.slice('::ffff:'.length) : address
+  return normalized === '::1' || normalized === '127.0.0.1' || normalized.startsWith('127.')
+}
+
+function configuredTrustedHosts() {
+  return new Set(
+    (process.env.DSH_KNOWLEDGE_TRUSTED_HOSTS ?? '')
+      .split(',')
+      .map((entry) => entry.trim().toLowerCase())
+      .filter(Boolean),
+  )
+}
+
+function hasForwardingHeaders(req) {
+  return Object.keys(req.headers).some(
+    (name) => name === 'forwarded' || name === 'x-real-ip' || name.startsWith('x-forwarded-'),
+  )
+}
+
+function isAllowedServerHost(rawHost, bindHost, publicOrigin) {
+  if (typeof rawHost !== 'string') return false
+  const normalized = rawHost.trim().toLowerCase()
+  if (!normalized) return false
+  if (configuredTrustedHosts().has(normalized)) return true
+  if (publicOrigin) {
+    try {
+      if (normalized === serviceOrigin(publicOrigin).host.toLowerCase()) return true
+    } catch { /* fall through */ }
+    if (local(bindHost) && LOOPBACK_HOST_RE.test(normalized)) return true
+    return false
+  }
+  if (local(bindHost)) return LOOPBACK_HOST_RE.test(normalized)
+  const bindLiteral = bindHost.includes(':') ? `[${bindHost}]` : bindHost
+  return (
+    LOOPBACK_HOST_RE.test(normalized) ||
+    normalized === bindLiteral.toLowerCase() ||
+    normalized.startsWith(`${bindLiteral.toLowerCase()}:`)
+  )
+}
+
+function isAllowedOriginHeader(rawOrigin, rawHost, publicOrigin) {
+  const trimmed = rawOrigin.trim()
+  if (!trimmed || trimmed.toLowerCase() === 'null') return false
+  let parsed
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return false
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.origin !== trimmed) return false
+  const candidate = parsed.origin.toLowerCase()
+  if (typeof rawHost === 'string' && rawHost.trim()) {
+    const normalizedHost = rawHost.trim().toLowerCase()
+    for (const proto of ['http', 'https']) {
+      try {
+        if (new URL(`${proto}://${normalizedHost}`).origin.toLowerCase() === candidate) return true
+      } catch { /* ignore */ }
+    }
+  }
+  if (publicOrigin) {
+    try {
+      if (serviceOrigin(publicOrigin).origin.toLowerCase() === candidate) return true
+    } catch { /* ignore */ }
+  }
+  return false
+}
+
+function checkServerTrust(req, bindHost, mode, publicOrigin) {
+  if (req.headers.host !== undefined && !isAllowedServerHost(req.headers.host, bindHost, publicOrigin)) {
+    return false
+  }
+  if (mode === 'none') {
+    if (hasForwardingHeaders(req)) return false
+    if (req.socket?.remoteAddress !== undefined && !isLoopbackPeer(req.socket.remoteAddress)) return false
+  }
+  const method = (req.method ?? 'GET').toUpperCase()
+  if (mode === 'none' || (method !== 'GET' && method !== 'HEAD')) {
+    const rawFetchSite = req.headers['sec-fetch-site']
+    const fetchSite = Array.isArray(rawFetchSite) ? rawFetchSite[0] : rawFetchSite
+    if (typeof fetchSite === 'string') {
+      const normalized = fetchSite.trim().toLowerCase()
+      if (normalized !== 'same-origin' && normalized !== 'none') return false
+    }
+    const rawOrigin = req.headers.origin
+    const reqOrigin = Array.isArray(rawOrigin) ? rawOrigin[0] : rawOrigin
+    if (typeof reqOrigin === 'string' && !isAllowedOriginHeader(reqOrigin, req.headers.host, publicOrigin)) {
+      return false
+    }
+  }
+  return true
+}
 const asset = (name) => readFile(new URL(name, import.meta.url))
 const DEFAULT_SOURCE_URL = 'https://github.com/Soren-ABT/dsh-knowledge'
 
@@ -229,6 +324,10 @@ export async function start(input) {
       if (req.socket.encrypted) res.setHeader('Strict-Transport-Security', 'max-age=31536000')
       res.setHeader('Cache-Control', 'no-store')
       res.setHeader('Referrer-Policy', 'no-referrer')
+      if (!checkServerTrust(req, host, mode, config.publicOrigin)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' })
+        return res.end(JSON.stringify({ ok: false, error: { code: 'forbidden', message: 'Untrusted request host or origin' } }))
+      }
       const rawUrl = req.url ?? '/'
       let parsedUrl
       try {
