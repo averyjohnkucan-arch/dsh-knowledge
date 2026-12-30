@@ -298,7 +298,7 @@ async function prepareBackground(
       }
     }
 
-    const verify = knowledge.evidenceVerifierFor?.(baseIds)
+    const verify = access ? undefined : knowledge.evidenceVerifierFor?.(baseIds)
     // Share one budget across model readiness, retrieval and any rerank.
     // No pre-step may activate a cold model or use a remote embedding.
     const deadlineAt = Date.now() + AUTO_RETRIEVE_RERANK_TIMEOUT_MS
@@ -314,9 +314,37 @@ async function prepareBackground(
     }
     const searchStartedAt = Date.now()
     let searchResult: SearchResult
-    const plan = localSearchPlan(knowledge, baseIds)
+    const plan = localSearchPlan(knowledge, baseIds, serviceVisible)
     const currentPlan = () => !executionSignal.aborted && retrievalHistories.get(knowledge)?.get(agent.id) === history
       && plan?.current()
+    const serviceAccepts = !access && typeof knowledge.documentVisibleToService === 'function'
+      ? (docId: string) => knowledge.documentVisibleToService(docId)
+      : undefined
+    const isServiceVisibleHit = (docId: string): boolean => {
+      if (!serviceAccepts) return true
+      if (serviceAccepts(docId)) return true
+      if (knowledge.authMode !== 'none') return false
+      try {
+        knowledge.getDocumentHeader?.(docId)
+        return false
+      } catch {
+        return true
+      }
+    }
+    const stillEnabledBases = (ids: readonly string[]): boolean => {
+      if (signal?.aborted || retrievalHistories.get(knowledge)?.get(agent.id) !== history
+        || !knowledge.isEnabled() || !knowledge.getConfig().autoRetrieve) return false
+      const current = new Set(
+        knowledge.resolveInvocationScope().enabled
+          .filter(base => serviceVisible(base.id))
+          .map(base => base.id),
+      )
+      return ids.every(id => {
+        if (!current.has(id)) return false
+        const config = knowledge.getConfigFor(id)
+        return config.autoRetrieve && config.autoRetrieveWeight > 0
+      })
+    }
     let warmLocalModel: string | undefined
     try {
       if (plan) {
@@ -327,9 +355,6 @@ async function prepareBackground(
         }
       }
       const omitted = knowledge.omittedFor?.(agent.id)
-      const serviceAccepts = !access && typeof knowledge.documentVisibleToService === 'function'
-        ? (docId: string) => knowledge.documentVisibleToService(docId)
-        : undefined
       const options = {
         rerank: 'skip' as const,
         signal: executionSignal,
@@ -360,8 +385,8 @@ async function prepareBackground(
           executionSignal,
         )
         searchResult = { ...searchResult, hits: searchResult.hits.filter(hit => permitted.has(hit.docId)) }
-      } else if (serviceAccepts && knowledge.authMode !== 'none' && searchResult.hits.length > 0) {
-        searchResult = { ...searchResult, hits: searchResult.hits.filter(hit => serviceAccepts(hit.docId)) }
+      } else if (serviceAccepts && searchResult.hits.length > 0) {
+        searchResult = { ...searchResult, hits: searchResult.hits.filter(hit => isServiceVisibleHit(hit.docId)) }
       }
       clearAutoRetrieveFailure(knowledge, 'search')
       clearAutoRetrieveFailure(knowledge, 'planner')
@@ -392,12 +417,13 @@ async function prepareBackground(
     const injected = new VisibleEvidence(history.chunks)
     if (verify) {
       const current = () => !signal?.aborted && retrievalHistories.get(knowledge)?.get(agent.id) === history
-        && (!plan || plan.current())
+        && (!plan || plan.current()) && stillEnabledBases(baseIds)
       const passages = await verify(text, searchResult.hits, current, signal)
       if (!passages?.length || !current() || passages.length > (throttled && sameTopic ? 1 : AUTO_RETRIEVE_TOP_K)) return
       const counts = new Map<string, number>()
       let fresh = false
       for (const { hit, ranges } of passages) {
+        if (!stillEnabledBases([hit.baseId]) || (serviceAccepts && !serviceAccepts(hit.docId))) return
         if (ranges.some(([start, end]) => !injected.contains(hit.chunkId, start, end))) fresh = true
         const count = (counts.get(hit.baseId) ?? 0) + 1
         if (count > knowledge.getConfigFor(hit.baseId).autoRetrieveWeight) return
@@ -444,22 +470,12 @@ async function prepareBackground(
     // Do not send an incomplete comparison to a remote provider.
     if (coverage?.required && !coverage.checks.every(check => scored.some(candidate => check(candidate.matchText)))) return undefined
     const participating = [...new Set(scored.map(candidate => candidate.hit.baseId))].map(id => ({ id }))
+    const participatingIds = participating.map(({ id }) => id)
     // The user can disable invocation, change scope or opt out while retrieval
     // is in flight. Check before sending evidence off-device and again before
     // delivery. Disposing the agent also invalidates its pending request.
     function stillEnabled(): boolean {
-      if (signal?.aborted || retrievalHistories.get(knowledge)?.get(agent.id) !== history
-        || !knowledge.isEnabled() || !knowledge.getConfig().autoRetrieve) return false
-      const current = new Set(
-        knowledge.resolveInvocationScope().enabled
-          .filter(base => allowedBases === undefined || allowedBases.has(base.id))
-          .map(base => base.id),
-      )
-      return participating.every(({ id }) => {
-        if (!current.has(id)) return false
-        const config = knowledge.getConfigFor(id)
-        return config.autoRetrieve && config.autoRetrieveWeight > 0
-      })
+      return stillEnabledBases(participatingIds)
     }
     const commonReranker = () => namedBase !== undefined
       ? rerankSettingsForBase(knowledge, namedBase.id)
@@ -559,11 +575,21 @@ async function prepareBackground(
     )
     if (chosen.length === 0 || signal?.aborted) return undefined
 
-    // A remote round trip can outlive a document. A bounded page lookup is
-    // needed only for the up-to-three winners, never for every candidate.
-    const current = remote && typeof knowledge.listChunks === 'function'
+    // A remote round trip can outlive a document or its ACL. A bounded lookup
+    // is needed only for the up-to-three winners, never for every candidate.
+    let current = remote && typeof knowledge.listChunks === 'function'
       ? chosen.filter(({ hit }) => knowledge.listChunks(hit.docId, 1, hit.index, false)[0]?.id === hit.chunkId)
       : chosen
+    if (access?.filterHitIds && current.length > 0) {
+      const permitted = await awaitWithSignal(
+        access.filterHitIds(current.map(({ hit }) => hit.docId), executionSignal),
+        executionSignal,
+      )
+      current = current.filter(({ hit }) => permitted.has(hit.docId))
+    } else if (serviceAccepts && current.length > 0) {
+      current = current.filter(({ hit }) => isServiceVisibleHit(hit.docId))
+    }
+    if (current.length === 0 || !stillEnabled()) return undefined
     const compact = compactAutoWindows(current, preview,
       candidate => relevant(candidate) && (!localGate || localGate(candidate)), coverage)
     // A referenced target need not repeat the original subject. Only fill

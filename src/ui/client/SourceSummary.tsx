@@ -28,8 +28,9 @@ export function SourceSummary({ sources, scans, busy, t, onBind, onScan, onInter
       {[primary, ...other].map(source => {
         const Icon = glyphs[source.kind]
         const text = source.kind === 'text' && source.text === 'node' ? t('tabText') : source.text
+        const bound = Boolean(source.bound ?? source.sourcePath !== undefined)
         const name = !expanded && source.sourcePath ? text.split(/[\\/]/).filter(Boolean).pop() || text : text
-        const details = sources.length > 1 || source.kind === 'directory' || source.sourcePath !== undefined || text.length > 32
+        const details = sources.length > 1 || source.kind === 'directory' || bound || text.length > 32
         return (
           <div className="kb-source" key={source.sourceId}>
             {source === primary && details ? (

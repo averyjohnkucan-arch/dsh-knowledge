@@ -131,6 +131,8 @@ export interface BaseSourceInfo {
   text: string
   /** Absolute tracked path when this source can be repointed. */
   sourcePath?: string
+  /** True when backed by a bound host filesystem path (preserved when `sourcePath` is redacted). */
+  bound?: boolean
 }
 
 export interface BaseSummary {
@@ -274,6 +276,8 @@ export interface DocumentSummary {
   parentDirectoryId?: string
   /** Absolute tracked path for a local-path source (administrative view only). */
   sourcePath?: string
+  /** True when backed by a bound host filesystem path (preserved when `sourcePath` is redacted). */
+  bound?: boolean
   charCount: number
   tokenCount?: number
   chunkCount: number

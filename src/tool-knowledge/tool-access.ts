@@ -3,6 +3,23 @@ import type { KnowledgeService } from '../knowledge/index.js'
 import { estimateContextTokens } from '../knowledge/context-protocol.js'
 import { ensureWellFormed } from '../knowledge/text-safety.js'
 
+export const MUTATING_KNOWLEDGE_TOOLS: ReadonlySet<string> = new Set([
+  'knowledge_create_base',
+  'knowledge_delete_base',
+  'knowledge_add_document',
+  'knowledge_delete_document',
+  'knowledge_import_url',
+  'knowledge_refresh_url',
+  'knowledge_reindex_document',
+  'knowledge_reindex_base',
+])
+
+export function requireServiceMutationAllowed(knowledge: KnowledgeService): void {
+  if (knowledge.authMode !== undefined && knowledge.authMode !== 'none') {
+    throw new Error('mutating knowledge tools are disabled when authentication is enabled; use the knowledge panel or authenticated API')
+  }
+}
+
 export function knowledgeDestructiveApprovalReason(name: string): string | undefined {
   if (name === 'knowledge_delete_base') return 'Delete this knowledge base and all of its documents permanently?'
   if (name === 'knowledge_delete_document') return 'Delete this knowledge-base document permanently?'
@@ -62,6 +79,9 @@ export function registerToolAccess(ctx: Context): void {
   ctx.tools.guard((exec) => {
     if (!exec.name.startsWith('knowledge_')) return undefined
     if (!knowledge.isEnabled()) return 'knowledge base invocation is turned off; enable it in the knowledge panel first'
+    if (MUTATING_KNOWLEDGE_TOOLS.has(exec.name) && knowledge.authMode !== undefined && knowledge.authMode !== 'none') {
+      return 'mutating knowledge tools are disabled when authentication is enabled; use the knowledge panel or authenticated API'
+    }
     return undefined
   })
 

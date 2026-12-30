@@ -134,6 +134,7 @@ import type {
   AuthMode,
   BaseConfig,
   BaseExportResult,
+  BaseSourceInfo,
   BaseStats,
   BaseSummary,
   CreateBaseRequest,
@@ -975,12 +976,12 @@ export class KnowledgeService extends Service {
           tokenCount += doc.tokenCount ?? 0
         }
         const rawSourceInfo = store.catalog.sourceInfoFor(summary.id, allowed)
-        const sourceInfo = !privileged
-          ? rawSourceInfo.map(({ sourcePath: _sp, ...rest }) => rest)
+        const sourceInfo = this.authMode !== 'none' && !privileged
+          ? redactBaseSourceInfo(rawSourceInfo)
           : rawSourceInfo
         entry = { ...summary, documentCount, storedDocCount, chunkCount, charCount, tokenCount, sourceInfo }
       } else if (this.authMode !== 'none' && !privileged && summary.sourceInfo) {
-        entry = { ...summary, sourceInfo: summary.sourceInfo.map(({ sourcePath: _sp, ...rest }) => rest) }
+        entry = { ...summary, sourceInfo: redactBaseSourceInfo(summary.sourceInfo) }
       }
       visible.push(entry)
     }
@@ -991,17 +992,20 @@ export class KnowledgeService extends Service {
     if (!await this.canAccessBase(user, baseId, signal)) throw new NotFoundError(`knowledge base not found: ${baseId}`)
     const store = this.requireStore()
     const base = store.getBase(baseId)
-    const docs = this.listDocuments(baseId)
     const headers = documentHeaders(store, baseId).filter(row => !graphPublicationPending(base, row))
     const allowed = this.authMode === 'ad' || base?.config?.sharepoint?.delegated !== undefined
       ? await this.access.allowedRows(user, headers, signal)
       : new Set(headers.map(row => row.id))
+    const docs = store.catalog.summaries(
+      baseId,
+      { ...store.docChunkStatus(baseId), indexing: this.indexing },
+      this.directoryScans.size ? (id, title) => this.activeDirectoryScan(id, title) : undefined,
+      allowed,
+    )
     const privileged = user?.permissions.includes('settings') === true
-    return docs
-      .filter(doc => allowed.has(doc.id))
-      .map(doc => (this.authMode !== 'none' && !privileged && doc.sourcePath !== undefined
-        ? (({ sourcePath: _sp, ...rest }) => rest)(doc)
-        : doc))
+    return docs.map(doc => (this.authMode !== 'none' && !privileged && doc.sourcePath !== undefined
+      ? (({ sourcePath: _sp, ...rest }) => rest)(doc)
+      : doc))
   }
 
   async documentPageFor(
@@ -1982,18 +1986,20 @@ export class KnowledgeService extends Service {
 
   evidenceVerifierFor(baseIds: readonly string[]): EvidenceReview | undefined {
     const verifier = this.verifier
-    if (!verifier || !baseIds.length || !baseIds.every(verifier.includes)) return
+    if (!verifier || !baseIds.length || !baseIds.every(id => verifier.includes(id) && this.baseVisibleToService(id))) return
     const bases = new Set(baseIds)
     const generation = this.reviewScope.signal
     const weights = new Map(baseIds.map(id => [id, this.getConfigFor(id).autoRetrieveWeight]))
     return async (query, candidates, active, signal) => {
-      if (candidates.some(hit => !bases.has(hit.baseId))) return
+      if (candidates.some(hit => !bases.has(hit.baseId) || !this.baseVisibleToService(hit.baseId))) return
       let budget = 24000
       const hits = candidates.filter(hit => {
+        if (!this.documentVisibleToService(hit.docId)) return false
         if (!hit.text.trim() || hit.text.length > budget) return false
         budget -= hit.text.length
         return true
       }).map(hit => ({ ...hit, contextWindow: undefined }))
+      if (hits.length === 0) return
       const inputs = hits.map(hit => ({ hit, text: hit.text }))
       const seen = new Set(hits.map(hit => hit.chunkId))
       const stop = this.shutdown.signal
@@ -2001,10 +2007,10 @@ export class KnowledgeService extends Service {
         if (generation.aborted || !active() || this.verifier !== verifier || !this.isEnabled() || !this.getConfig().autoRetrieve) return false
         const selected = new Set(this.resolveInvocationScope().enabled.map(b => b.id))
         return [...bases].every(id => {
-          if (!selected.has(id)) return false
+          if (!selected.has(id) || !this.baseVisibleToService(id)) return false
           const config = this.getConfigFor(id)
           return config.autoRetrieve && config.autoRetrieveWeight > 0 && config.autoRetrieveWeight === weights.get(id)
-        }) && currentEvidence(this.requireStore(), inputs)
+        }) && inputs.every(({ hit }) => this.documentVisibleToService(hit.docId)) && currentEvidence(this.requireStore(), inputs)
       }
       try {
         const caller = AbortSignal.any(signal ? [stop, generation, signal] : [stop, generation])
@@ -2025,11 +2031,11 @@ export class KnowledgeService extends Service {
             for (const { anchor, ...probe } of probes) {
               if (hits.length >= 24 || !budget || !current()) return
               const result = await this.search({ ...probe, mode: 'lexical', topK: anchor ? 12 : 5 },
-                { invocation: true, rerank: 'skip', signal: reviewSignal, deadlineAt })
+                { invocation: true, rerank: 'skip', accepts: docId => this.documentVisibleToService(docId), signal: reviewSignal, deadlineAt })
               const candidates = anchor ? bridgeCandidates(result.hits, anchors, query, seen) : result.hits
               for (const candidate of candidates) {
-                if (seen.has(candidate.chunkId) || !bases.has(candidate.baseId) || !candidate.text.trim()
-                  || candidate.text.length > budget) continue
+                if (seen.has(candidate.chunkId) || !bases.has(candidate.baseId) || !this.documentVisibleToService(candidate.docId)
+                  || !candidate.text.trim() || candidate.text.length > budget) continue
                 const hit = { ...candidate, contextWindow: undefined }
                 seen.add(hit.chunkId)
                 hits.push(hit)
@@ -2557,9 +2563,37 @@ export class KnowledgeService extends Service {
     )
     if (bases.length === 0) return []
     return bases.map(base => {
-      const summary = store.catalog.summary(base.id)
+      let summary = store.catalog.summary(base.id)
+      if (forTools) {
+        let hasWithheld = false
+        const visibleIds = new Set<string>()
+        let documentCount = 0, storedDocCount = 0, chunkCount = 0, charCount = 0, tokenCount = 0
+        for (const doc of store.catalog.iterate(base.id)) {
+          if (!this.documentVisibleToService(doc.id)) {
+            hasWithheld = true
+            continue
+          }
+          visibleIds.add(doc.id)
+          documentCount += 1
+          if (doc.rawFilePath !== undefined) storedDocCount += 1
+          chunkCount += doc.chunkCount
+          charCount += doc.charCount
+          tokenCount += doc.tokenCount ?? 0
+        }
+        if (hasWithheld) {
+          const filteredSourceInfo = store.catalog.sourceInfoFor(base.id, visibleIds)
+          summary = {
+            documentCount,
+            storedDocCount,
+            chunkCount,
+            charCount,
+            tokenCount,
+            ...(filteredSourceInfo.length ? { sourceInfo: filteredSourceInfo } : {}),
+          }
+        }
+      }
       const sharepoint = base.config?.sharepoint
-      const sourceInfo = sharepoint
+      const rawSourceInfo = sharepoint
         ? [
           {
             sourceId: sharepoint.driveId,
@@ -2569,6 +2603,9 @@ export class KnowledgeService extends Service {
           ...(summary.sourceInfo ?? []),
         ]
         : summary.sourceInfo
+      const sourceInfo = forTools && this.authMode !== 'none' && rawSourceInfo !== undefined
+        ? redactBaseSourceInfo(rawSourceInfo)
+        : rawSourceInfo
       return {
         id: base.id,
         name: base.name,
@@ -4748,12 +4785,25 @@ export class KnowledgeService extends Service {
   listDocuments(baseId: string, forTools = false): DocumentSummary[] {
     if (forTools && !this.baseVisibleToService(baseId)) return []
     const store = this.requireStore()
+    let allowedIds: Set<string> | undefined
+    if (forTools) {
+      let hasWithheld = false
+      const ids = new Set<string>()
+      for (const doc of store.catalog.iterate(baseId)) {
+        if (this.documentVisibleToService(doc.id)) ids.add(doc.id)
+        else hasWithheld = true
+      }
+      if (hasWithheld) allowedIds = ids
+    }
     const summaries = store.catalog.summaries(
       baseId,
       { ...store.docChunkStatus(baseId), indexing: this.indexing },
       this.directoryScans.size ? (id, title) => this.activeDirectoryScan(id, title) : undefined,
+      allowedIds,
     )
-    return forTools ? summaries.filter(doc => this.documentVisibleToService(doc.id)) : summaries
+    if (!forTools) return summaries
+    if (this.authMode === 'none') return summaries
+    return summaries.map(doc => (doc.sourcePath !== undefined ? (({ sourcePath: _sp, ...rest }) => rest)(doc) : doc))
   }
 
   /** Only an idle, durable inventory can reuse a previous revision. Live
@@ -5234,44 +5284,92 @@ export class KnowledgeService extends Service {
 
   // ── statistics ────────────────────────────────────────────────────────────
 
-  stats(baseId?: string): BaseStats {
+  stats(baseId?: string, forTools = false): BaseStats {
     const store = this.requireStore()
     // An unknown base must be an explicit error: filtering would answer with a
     // plausible-looking zero summary that hides the caller's mistake.
     const selected = baseId !== undefined ? store.getBase(baseId) : undefined
-    if (baseId !== undefined && selected === undefined) {
+    if (baseId !== undefined && (selected === undefined || (forTools && !this.baseVisibleToService(baseId)))) {
       throw new NotFoundError(`knowledge base not found: ${baseId}`)
     }
-    const bases = selected ? [selected] : store.listBases()
-    let documentCount = 0, storedDocCount = 0, charCount = 0, tokenCount = 0
+    const bases = selected
+      ? [selected]
+      : store.listBases().filter(base => !forTools || this.baseVisibleToService(base.id))
+    let documentCount = 0, storedDocCount = 0, chunkCount = 0, charCount = 0, tokenCount = 0
+    let embedded = false
+    let embeddingDimensions: number | undefined
+    let staleChunkCount = 0
+    const fastBases: KnowledgeBase[] = []
     for (const base of bases) {
+      if (forTools) {
+        let hasWithheld = false
+        const allowedIds: string[] = []
+        let baseDocs = 0, baseStored = 0, baseChunks = 0, baseChars = 0, baseTokens = 0
+        for (const doc of store.catalog.iterate(base.id)) {
+          if (!this.documentVisibleToService(doc.id)) {
+            hasWithheld = true
+            continue
+          }
+          allowedIds.push(doc.id)
+          baseDocs += 1
+          if (doc.rawFilePath !== undefined) baseStored += 1
+          baseChunks += doc.chunkCount
+          baseChars += doc.charCount
+          baseTokens += doc.tokenCount ?? 0
+        }
+        if (hasWithheld) {
+          documentCount += baseDocs
+          storedDocCount += baseStored
+          chunkCount += baseChunks
+          charCount += baseChars
+          tokenCount += baseTokens
+          if (allowedIds.length > 0) {
+            const coverage = store.docChunkStatus(base.id, allowedIds)
+            const baseEmbedded = allowedIds.some(id => coverage.withChunks.has(id) && !coverage.missingEmbedding.has(id))
+            if (baseEmbedded) {
+              embedded = true
+              if (embeddingDimensions === undefined) {
+                embeddingDimensions = store.chunkStats([base.id]).dimensions
+              }
+            }
+          }
+          continue
+        }
+      }
+      fastBases.push(base)
       const totals = store.catalog.summary(base.id)
       documentCount += totals.documentCount
       storedDocCount += totals.storedDocCount
       charCount += totals.charCount
       tokenCount += totals.tokenCount
     }
-    const chunkStats = store.chunkStats(bases.map(base => base.id))
-    // Staleness: an embedded chunk is stale when it was produced by a different
-    // embedding source than the base's currently resolved configuration.
-    let staleChunkCount = 0
-    if (chunkStats.embeddingModelCounts.length) {
-      const configured = new Map<string, string | undefined>()
-      for (const entry of chunkStats.embeddingModelCounts) {
-        if (!configured.has(entry.baseId)) configured.set(entry.baseId, embeddingKey(this.getConfigFor(entry.baseId)))
-        const key = configured.get(entry.baseId)
-        if (key !== undefined && entry.model !== key) staleChunkCount += entry.count
+    if (fastBases.length > 0) {
+      const chunkStats = store.chunkStats(fastBases.map(base => base.id))
+      chunkCount += chunkStats.count
+      embedded ||= chunkStats.embedded
+      if (embeddingDimensions === undefined && chunkStats.dimensions !== undefined) {
+        embeddingDimensions = chunkStats.dimensions
+      }
+      // Staleness: an embedded chunk is stale when it was produced by a different
+      // embedding source than the base's currently resolved configuration.
+      if (chunkStats.embeddingModelCounts.length) {
+        const configured = new Map<string, string | undefined>()
+        for (const entry of chunkStats.embeddingModelCounts) {
+          if (!configured.has(entry.baseId)) configured.set(entry.baseId, embeddingKey(this.getConfigFor(entry.baseId)))
+          const key = configured.get(entry.baseId)
+          if (key !== undefined && entry.model !== key) staleChunkCount += entry.count
+        }
       }
     }
     return {
       ...(baseId !== undefined ? { baseId } : {}),
       documentCount,
       storedDocCount,
-      chunkCount: chunkStats.count,
+      chunkCount,
       charCount,
       tokenCount,
-      embedded: chunkStats.embedded,
-      ...(chunkStats.dimensions !== undefined ? { embeddingDimensions: chunkStats.dimensions } : {}),
+      embedded,
+      ...(embeddingDimensions !== undefined ? { embeddingDimensions } : {}),
       ...(staleChunkCount > 0 ? { staleEmbeddings: true, staleChunkCount } : {}),
     }
   }
@@ -5925,6 +6023,18 @@ export class KnowledgeService extends Service {
 
 function sha256(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex')
+}
+
+function redactBaseSourceInfo(items: readonly BaseSourceInfo[]): BaseSourceInfo[] {
+  return items.map(item => {
+    if (item.sourcePath === undefined) return item
+    const { sourcePath, ...rest } = item
+    const baseName = sourcePath.split(/[\\/]/).filter(Boolean).pop()
+    const safeText = item.text === sourcePath || item.text.includes('/') || item.text.includes('\\')
+      ? (baseName || item.kind)
+      : item.text
+    return { ...rest, text: safeText, bound: true }
+  })
 }
 
 /** Drop empty-string config fields so a base only stores real overrides. */

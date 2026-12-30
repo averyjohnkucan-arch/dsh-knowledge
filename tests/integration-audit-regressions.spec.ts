@@ -23,6 +23,7 @@ import { registerBridge } from '../src/bridge.js'
 import { registerLibraryTools } from '../src/tool-knowledge/library-tools.js'
 import { registerSearchTool } from '../src/tool-knowledge/search-tool.js'
 import { registerDocumentTools } from '../src/tool-knowledge/document-tools.js'
+import { MUTATING_KNOWLEDGE_TOOLS, registerToolAccess } from '../src/tool-knowledge/tool-access.js'
 import { buildAutoRetrieveMessage } from '../src/tool-knowledge/auto-retrieve.js'
 import { runResearch } from '../src/tool-knowledge/research.js'
 import { render as renderResearch } from '../src/tool-knowledge/research-tool.js'
@@ -1244,6 +1245,276 @@ describe('Audit #3A regressions: service ACLs, SSRF/key exfil, proxy/body limits
       void citeUrl
     } finally {
       citeSpy.mockRestore()
+    }
+  })
+})
+
+describe('Audit #4A regressions: server-path perms, sourcePath/job redaction, mutating tools, auto-retrieve & ACL counts (#1-#5)', () => {
+  it('requires settings for host-path endpoints, preserves bound flag, and redacts BaseSourceInfo.text, jobs & listDocuments(forTools) (#1, #2)', async () => {
+    const { service, call, login } = await startAdFixture()
+    const base = await service.createBase({ name: 'Docs', config: { shared: true } })
+    const dir = await service.createDirectory(base.id, 'Contracts')
+    const store = (service as unknown as { store: import('../src/knowledge/store.js').Store }).store
+    await store.putDocument({ ...store.getDocument(dir.id)!, sourcePath: '/srv/secret-host/contracts' })
+    const doc = await service.addTextDocument({ baseId: base.id, title: 'guide.md', content: 'Guide text', parentDirectoryId: dir.id })
+    await store.putDocument({ ...store.getDocument(doc.id)!, sourceType: 'file', sourcePath: '/srv/secret-host/contracts/guide.md' })
+
+    // Seed a directory import job with host filesystem paths in `current` and `errors`:
+    const jobsMap = (service as unknown as { jobs: Map<string, any> }).jobs
+    jobsMap.set('job-sync-1', {
+      jobId: 'job-sync-1',
+      baseId: base.id,
+      kind: 'directory',
+      cancelled: false,
+      imported: 1,
+      skipped: 0,
+      total: 2,
+      current: '/srv/secret-host/contracts/guide.md',
+      errors: [{ file: '/srv/secret-host/private/denied.pdf', error: 'ENOENT: /srv/secret-host/private/denied.pdf' }],
+      warnings: ['Warning on /srv/secret-host/contracts'],
+      done: false,
+      startedAt: Date.now(),
+      attemptStartedAt: Date.now(),
+    })
+
+    const bob = await login('syncer', 'syncer-password') // permissions: read, sync (NOT settings)
+    const admin = await login('bob', 'bob-password') // permissions: read, settings, sync, models, policy
+
+    // #1: Non-admin 'sync' user gets 403 on all 4 host-path import/bind endpoints:
+    expect((await call('POST', `/bases/${base.id}/import-directory`, { cookie: bob.cookie, body: { path: '/etc' } })).status).toBe(403)
+    expect((await call('POST', `/bases/${base.id}/import-directory-tree`, { cookie: bob.cookie, body: { path: '/etc' } })).status).toBe(403)
+    expect((await call('POST', `/bases/${base.id}/import-path`, { cookie: bob.cookie, body: { path: '/etc/hosts' } })).status).toBe(403)
+    expect((await call('POST', `/bases/${base.id}/source-path`, { cookie: bob.cookie, body: { sourceId: dir.id, path: '/etc' } })).status).toBe(403)
+    // #1: 'sync' user CAN still call /documents/:id/reindex (non-403):
+    expect((await call('POST', `/documents/${doc.id}/reindex`, { cookie: bob.cookie, body: {} })).status).toBe(200)
+
+    // #1 & #2: GET /bases redacts sourcePath AND BaseSourceInfo.text while preserving bound: true:
+    const bobBases = await call<Array<{ id: string; sourceInfo?: Array<{ text: string; sourcePath?: string; bound?: boolean }> }>>(
+      'GET', '/bases', { cookie: bob.cookie },
+    )
+    const bobSource = bobBases.data?.value?.find(b => b.id === base.id)?.sourceInfo?.[0]
+    expect(bobSource?.sourcePath).toBeUndefined()
+    expect(bobSource?.text).toBe('contracts')
+    expect(bobSource?.text).not.toContain('/srv/secret-host')
+    expect(bobSource?.bound).toBe(true)
+
+    // #1: GET /bases/:id/documents and /document-page preserve bound: true while stripping sourcePath:
+    const bobDocs = await call<Array<{ id: string; sourcePath?: string; bound?: boolean }>>(
+      'GET', `/bases/${base.id}/documents`, { cookie: bob.cookie },
+    )
+    const bobDir = bobDocs.data?.value?.find(d => d.id === dir.id)
+    expect(bobDir?.sourcePath).toBeUndefined()
+    expect(bobDir?.bound).toBe(true)
+    const bobPage = await call<{ documents: Array<{ id: string; sourcePath?: string; bound?: boolean }> }>(
+      'GET', `/bases/${base.id}/document-page?page=0&size=20`, { cookie: bob.cookie },
+    )
+    const bobPageDir = bobPage.data?.value?.documents.find(d => d.id === dir.id)
+    expect(bobPageDir?.sourcePath).toBeUndefined()
+    expect(bobPageDir?.bound).toBe(true)
+
+    // #2: GET /pipeline & GET /import-directory/:jobId redact host paths for non-settings 'sync' user:
+    const bobPipeline = await call<{ import: { current: string; errors: unknown[]; warnings?: unknown } | null }>(
+      'GET', `/pipeline?baseId=${base.id}`, { cookie: bob.cookie },
+    )
+    expect(bobPipeline.status).toBe(200)
+    expect(bobPipeline.data?.value?.import?.current).toBe('guide.md')
+    expect(bobPipeline.data?.value?.import?.errors).toEqual([])
+    expect(bobPipeline.data?.value?.import?.warnings).toBeUndefined()
+
+    const bobJob = await call<{ current: string; errors: unknown[]; warnings?: unknown }>(
+      'GET', '/import-directory/job-sync-1', { cookie: bob.cookie },
+    )
+    expect(bobJob.status).toBe(200)
+    expect(bobJob.data?.value?.current).toBe('guide.md')
+    expect(bobJob.data?.value?.errors).toEqual([])
+    expect(bobJob.data?.value?.warnings).toBeUndefined()
+
+    // Admin with 'settings' still sees full sourcePath and job details:
+    const adminJob = await call<{ current: string; errors: Array<{ file: string }> }>(
+      'GET', '/import-directory/job-sync-1', { cookie: admin.cookie },
+    )
+    expect(adminJob.data?.value?.current).toBe('/srv/secret-host/contracts/guide.md')
+    expect(adminJob.data?.value?.errors).toHaveLength(1)
+
+    // #2: listDocuments(baseId, true) strips sourcePath when authMode !== 'none':
+    const toolDocs = service.listDocuments(base.id, true)
+    expect(toolDocs.every(d => d.sourcePath === undefined)).toBe(true)
+    expect(toolDocs.find(d => d.id === dir.id)?.bound).toBe(true)
+  })
+
+  it('blocks all 8 mutating knowledge_* tools in guard and execute when authMode !== none (#3)', async () => {
+    const { service } = await startAdFixture()
+    const base = await service.createBase({ name: 'Shared', config: { shared: true } })
+    const doc = await service.addTextDocument({ baseId: base.id, title: 'doc.md', content: 'content' })
+
+    const registered = new Map<string, { execute: (args: any, exec: any) => Promise<any> }>()
+    const guards: Array<(exec: { name: string }) => string | undefined> = []
+    const toolCtx = {
+      knowledge: service,
+      systemPrompt: { section() {} },
+      on() {},
+      tools: {
+        register(tool: any) { registered.set(tool.name, tool) },
+        guard(fn: (exec: { name: string }) => string | undefined) { guards.push(fn) },
+      },
+    }
+    registerToolAccess(toolCtx as never)
+    registerLibraryTools(toolCtx as never)
+    registerDocumentTools(toolCtx as never)
+
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ['knowledge_create_base', { name: 'Unauthorized' }],
+      ['knowledge_delete_base', { baseId: base.id }],
+      ['knowledge_add_document', { baseId: base.id, title: 'x', content: 'y' }],
+      ['knowledge_delete_document', { baseId: base.id, documentId: doc.id }],
+      ['knowledge_import_url', { baseId: base.id, url: 'https://example.com/a' }],
+      ['knowledge_refresh_url', { documentId: doc.id }],
+      ['knowledge_reindex_document', { baseId: base.id, documentId: doc.id }],
+      ['knowledge_reindex_base', { baseId: base.id }],
+    ]
+    expect(MUTATING_KNOWLEDGE_TOOLS.size).toBe(8)
+    for (const [name, args] of cases) {
+      expect(guards.some(g => typeof g({ name }) === 'string')).toBe(true)
+      await expect(registered.get(name)!.execute(args, { signal: new AbortController().signal })).rejects.toThrow(/authentication is enabled/)
+    }
+  })
+
+  it('enforces localOnlyRerank, evidenceVerifierFor service visibility, and post-rerank ACL checks in auto-retrieve (#4)', async () => {
+    const { service } = await startAdFixture()
+    const shared = await service.createBase({ name: 'Public', config: { shared: true, autoRetrieve: true, autoRetrieveWeight: 3 } })
+    const smb = await service.createBase({
+      name: 'Engineering',
+      config: { smb: { server: 'dc1.corp', share: 'Data', prefix: 'Engineering', localRoot: '/srv/kb', verifyFiles: 'open' }, autoRetrieve: true, autoRetrieveWeight: 3 },
+    })
+    const doc = await service.addTextDocument({
+      baseId: shared.id,
+      title: 'zephyr-protocol.md',
+      content: 'zephyr telemetry alpha protocol guide for failover operations',
+    })
+    const withheld = await service.addTextDocument({
+      baseId: shared.id,
+      title: 'withheld.md',
+      content: 'zephyr telemetry secret override code DELTA-99',
+    })
+    const store = (service as unknown as { store: import('../src/knowledge/store.js').Store }).store
+    await store.putDocument({ ...store.getDocument(withheld.id)!, sharePointWithheld: true })
+
+    // 1. evidenceVerifierFor returns undefined for non-service-visible SMB base, and filters withheld docs:
+    const verifierSpy = vi.fn(async (_q: string, hits: Array<{ docId: string; text: string }>, current: () => boolean) => {
+      if (!current()) return undefined
+      return hits.map(hit => ({ hit, ranges: [[0, hit.text.length]] as Array<[number, number]> }))
+    })
+    ;(service as unknown as { verifier: unknown }).verifier = {
+      includes: () => true,
+      review: verifierSpy,
+    }
+    expect(service.evidenceVerifierFor([smb.id])).toBeUndefined()
+    const review = service.evidenceVerifierFor([shared.id])
+    expect(review).toBeDefined()
+    const withheldHit = {
+      chunkId: 'c-w', docId: withheld.id, baseId: shared.id, index: 0,
+      documentTitle: 'withheld.md', text: 'zephyr telemetry secret override code DELTA-99', score: 1,
+    }
+    const deniedReview = await review!('zephyr telemetry', [withheldHit], () => true)
+    expect(deniedReview).toBeUndefined()
+    expect(verifierSpy).not.toHaveBeenCalled()
+
+    // 2. buildAutoRetrieveMessage with access.localOnlyRerank skips evidenceVerifierFor completely
+    //    AND re-checks access.filterHitIds on the final selection:
+    const positiveBg = await buildAutoRetrieveMessage(
+      service,
+      { id: 'agent-reader-pos', inject() {} },
+      'Tell me about zephyr telemetry alpha protocol',
+      new AbortController().signal,
+      undefined,
+      {
+        allowedBaseIds: new Set([shared.id]),
+        localOnlyRerank: true,
+        filterHitIds: async (ids) => new Set(ids),
+      },
+    )
+    expect(verifierSpy).not.toHaveBeenCalled()
+    expect(positiveBg?.message.content[0]?.text).toContain('alpha protocol')
+
+    let filterCalls = 0
+    const bg = await buildAutoRetrieveMessage(
+      service,
+      { id: 'agent-reader-1', inject() {} },
+      'Tell me about zephyr telemetry alpha protocol',
+      new AbortController().signal,
+      undefined,
+      {
+        allowedBaseIds: new Set([shared.id]),
+        localOnlyRerank: true,
+        filterHitIds: async (ids) => {
+          filterCalls += 1
+          // Allow during initial search, revoke before final delivery (mid-flight revocation):
+          return filterCalls === 1 ? new Set(ids) : new Set<string>()
+        },
+      },
+    )
+    expect(verifierSpy).not.toHaveBeenCalled()
+    expect(filterCalls).toBe(2)
+    expect(bg).toBeUndefined()
+    void doc
+  })
+
+  it('filters index-host bases, forTools listBases/stats, and listDocumentsFor childCount against ACLs & withheld docs (#5)', async () => {
+    vi.stubEnv('DSH_KNOWLEDGE_CHAT_READERS', '1')
+    const { ctx, service, login } = await startAdFixture()
+    const eng = await service.createBase({
+      name: 'Engineering',
+      config: { smb: { server: 'dc1.corp', share: 'Data', prefix: 'Engineering', localRoot: '/srv/kb', verifyFiles: 'open' } },
+    })
+    const folder = await service.createDirectory(eng.id, 'Specs')
+    const allowedDoc = await service.addTextDocument({ baseId: eng.id, title: 'allowed.md', content: 'Allowed specification content.', parentDirectoryId: folder.id })
+    const deniedDoc = await service.addTextDocument({ baseId: eng.id, title: 'secret.md', content: 'Denied secret specification content.', parentDirectoryId: folder.id })
+    const store = (service as unknown as { store: import('../src/knowledge/store.js').Store }).store
+    const hash = createHash('sha256').update('z').digest('hex')
+    await store.putDocument({ ...store.getDocument(folder.id)!, sourcePath: '/srv/kb' })
+    await store.putDocument({ ...store.getDocument(allowedDoc.id)!, sourceType: 'file', sourcePath: '/srv/kb/allowed.md', sourceHash: hash })
+    await store.putDocument({ ...store.getDocument(deniedDoc.id)!, sourceType: 'file', sourcePath: '/srv/kb/secret.md', sourceHash: hash })
+
+    const shared = await service.createBase({ name: 'SharedWithheld', config: { shared: true } })
+    await service.addTextDocument({ baseId: shared.id, title: 'visible.md', content: 'Visible shared doc.' })
+    const withheldDoc = await service.addTextDocument({ baseId: shared.id, title: 'pending.md', content: 'Pending withheld doc.' })
+    await store.putDocument({ ...store.getDocument(withheldDoc.id)!, sharePointWithheld: true })
+
+    // 1. forTools listBases and stats exclude withheld graphPublicationPending doc:
+    const toolBases = service.listBases([shared.id], true)
+    expect(toolBases[0]?.documentCount).toBe(1)
+    expect(service.stats(shared.id, true).documentCount).toBe(1)
+
+    // 2. listDocumentsFor reports ACL-filtered childCount on directory:
+    const alice = await login('alice', 'alice-password')
+    const aliceUser = service.auth.chatReaders.get(alice.readerToken)!.user
+    const aliceDocs = await service.listDocumentsFor(aliceUser, eng.id)
+    const aliceFolder = aliceDocs.find(d => d.id === folder.id)
+    expect(aliceFolder?.childCount).toBe(1)
+
+    // 3. index-host { kind: 'bases' } returns ACL-filtered documentCount (2: folder + allowed.md, NOT 3):
+    const handle = indexHandler(ctx)
+    const watchAbort = new AbortController()
+    let runId = ''
+    await new Promise<void>(resolve => {
+      void exchange(handle, watchAbort.signal, async client => {
+        client.send({ kind: 'watch', session: 'sess-bases', origin: 'https://kb.example', message: 'm-bases', reader: alice.readerToken })
+        const ack = await client.read() as { kind: string; run?: string }
+        runId = ack.run!
+        resolve()
+        await new Promise<void>(r => watchAbort.signal.addEventListener('abort', () => r(), { once: true }))
+      }).catch(() => {})
+    })
+    try {
+      const res = await exchange(handle, AbortSignal.timeout(5000), async client => {
+        client.send({ kind: 'bases', session: 'sess-bases', run: runId })
+        return client.read() as Promise<{ kind: string; value: { bases: Array<{ id: string; documentCount: number }> } }>
+      })
+      expect(res.kind).toBe('result')
+      expect(res.value.bases.find(b => b.id === eng.id)?.documentCount).toBe(2)
+      expect(res.value.bases.find(b => b.id === shared.id)?.documentCount).toBe(1)
+    } finally {
+      watchAbort.abort()
     }
   })
 })

@@ -61,6 +61,7 @@ beforeAll(async () => {
         import { KnowledgeSource, SOURCE_CSS, ViewerBridge, ViewerLocale } from './src/ui/client/source-viewer'
         import { LocalModelsSection } from './src/ui/client/LocalModelsSection'
         import { MineruDeploymentSection } from './src/ui/client/MineruDeploymentSection'
+        import { DirectorySyncControls } from './src/ui/client/DirectorySyncControls'
         import { installWorkingCollapse } from './src/ui/client/working-collapse'
         import { sessionChanged } from './src/ui/client/session-events'
         const t = key => en[key] ?? key
@@ -68,6 +69,10 @@ beforeAll(async () => {
         window.SOURCE_CSS = SOURCE_CSS
         window.sessionChanged = sessionChanged
         window.installWorkingCollapse = (ctx) => installWorkingCollapse(ctx, t)
+        window.mountDirectorySyncControls = (props) => {
+          root = createRoot(document.getElementById('root'))
+          flushSync(() => root.render(<DirectorySyncControls t={t} busy={false} scanning={false} onScan={() => {}} onBind={() => {}} onInterval={() => {}} {...props} />))
+        }
         window.mountLocalModels = (api) => {
           root = createRoot(document.getElementById('root'))
           flushSync(() => root.render(<LocalModelsSection api={api} t={t} close={() => {}} />))
@@ -488,6 +493,100 @@ describe('Client UI Audit #2A regressions (#1, #2, #3, #4, #7, #8)', () => {
       window.sessionChanged('clear')
       await flush()
       expect(JSON.parse(window.localStorage.getItem('dsh-knowledge:mineru-deployment-draft:v1') ?? '{}').root ?? '').toBe('')
+    } finally {
+      window.unmountTest()
+      dom.window.close()
+    }
+  })
+
+  it('keeps bound-directory Rescan for sync users with redacted sourcePath and isolates LocalModelsSection permissions (#1, #6)', async () => {
+    const dom = createDom('http://127.0.0.1:4173/')
+    const { window } = dom
+    const { document } = window
+    try {
+      // Audit #4A #1: DirectorySyncControls shows Rescan for 'sync' user when bound=true & sourcePath is redacted,
+      // while hiding Bind & Interval controls when canConfigure=false:
+      const onScan = vi.fn()
+      window.mountDirectorySyncControls({
+        source: { sourceId: 'dir-1', kind: 'directory', text: 'contracts', bound: true },
+        canSync: true,
+        canConfigure: false,
+        onScan,
+      })
+      const buttons = [...document.querySelectorAll('button')]
+      expect(buttons).toHaveLength(1)
+      expect(buttons[0].textContent).toContain('Rescan')
+      buttons[0].click()
+      expect(onScan).toHaveBeenCalledTimes(1)
+      expect(document.querySelector('select')).toBeNull()
+      window.unmountTest()
+
+      // Audit #4A #6a: 'models'-only user (canModels=true, canConfigure=false) never calls getConfig or MinerU,
+      // hides config cards, disables custom Ollama URL input, and calls listOllamaModels('') with empty baseUrl:
+      const getConfigModels = vi.fn(async () => ({}))
+      const mineruStatusModels = vi.fn(async () => ({ active: false, phase: 'absent', service: 'stopped' }))
+      const listOllamaModels = vi.fn(async () => ({ models: [] }))
+      window.mountLocalModels({
+        authStatus: async () => ({
+          mode: 'ad', signedIn: true, canConfigure: false, bootstrap: false,
+          user: { id: 'modeler', name: 'Modeler', kind: 'ad', groups: [], permissions: ['read', 'models'] },
+        }),
+        getConfig: getConfigModels,
+        mineruDeploymentStatus: mineruStatusModels,
+        listLocalModels: async () => [],
+        getOcrStatus: async () => ({ status: 'idle', progress: 0, message: '' }),
+        getOcrInstallStatus: async () => ({ state: 'not_installed', installDir: '', detail: '' }),
+        getModelSuggestions: async () => ({ ollamaEmbedding: [], ollamaVision: [] }),
+        listActiveOllamaPulls: async () => ({ pulls: [] }),
+        listOllamaModels,
+      })
+      await flush()
+      await new Promise(r => setTimeout(r, 320))
+      await flush()
+      expect(getConfigModels).not.toHaveBeenCalled()
+      expect(mineruStatusModels).not.toHaveBeenCalled()
+      expect(document.querySelector('input[placeholder="https://hf-mirror.com"]')).toBeNull()
+      const ollamaInput = document.querySelector('input[placeholder="http://127.0.0.1:11434"]')
+      expect(ollamaInput).not.toBeNull()
+      expect(ollamaInput.disabled).toBe(true)
+      expect(listOllamaModels).toHaveBeenCalled()
+      expect(listOllamaModels.mock.calls.every(([baseUrl]) => baseUrl === '')).toBe(true)
+      window.unmountTest()
+
+      // Audit #4A #6b: 'settings'-only user (canConfigure=true, canModels=false) loads config cards & MinerU
+      // and NEVER calls model/OCR/Ollama endpoints:
+      const listLocalModelsSettings = vi.fn(async () => [])
+      const getOcrStatusSettings = vi.fn(async () => ({ status: 'idle', progress: 0, message: '' }))
+      const getModelSuggestionsSettings = vi.fn(async () => ({ ollamaEmbedding: [], ollamaVision: [] }))
+      const listActiveOllamaPullsSettings = vi.fn(async () => ({ pulls: [] }))
+      const listOllamaModelsSettings = vi.fn(async () => ({ models: [] }))
+      const getConfigSettings = vi.fn(async () => ({
+        hfEndpoint: '', localModelCacheDir: '', localWorkerIdleTimeoutMs: 60_000, mineruPythonIndexUrl: '',
+      }))
+      window.mountLocalModels({
+        authStatus: async () => ({
+          mode: 'ad', signedIn: true, canConfigure: true, bootstrap: false,
+          user: { id: 'setter', name: 'Setter', kind: 'ad', groups: [], permissions: ['read', 'settings'] },
+        }),
+        getConfig: getConfigSettings,
+        mineruDeploymentStatus: async () => ({ active: false, phase: 'absent', service: 'stopped' }),
+        listLocalModels: listLocalModelsSettings,
+        getOcrStatus: getOcrStatusSettings,
+        getModelSuggestions: getModelSuggestionsSettings,
+        listActiveOllamaPulls: listActiveOllamaPullsSettings,
+        listOllamaModels: listOllamaModelsSettings,
+      })
+      await flush()
+      await new Promise(r => setTimeout(r, 320))
+      await flush()
+      expect(getConfigSettings).toHaveBeenCalled()
+      expect(document.querySelector('input[placeholder="https://hf-mirror.com"]')).not.toBeNull()
+      expect(document.querySelector('input[placeholder="http://127.0.0.1:11434"]')).toBeNull()
+      expect(listLocalModelsSettings).not.toHaveBeenCalled()
+      expect(getOcrStatusSettings).not.toHaveBeenCalled()
+      expect(getModelSuggestionsSettings).not.toHaveBeenCalled()
+      expect(listActiveOllamaPullsSettings).not.toHaveBeenCalled()
+      expect(listOllamaModelsSettings).not.toHaveBeenCalled()
     } finally {
       window.unmountTest()
       dom.window.close()

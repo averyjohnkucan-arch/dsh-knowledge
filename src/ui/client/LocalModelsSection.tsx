@@ -83,8 +83,10 @@ function LocalModelsControls(props: LocalModelsSectionProps & { canModels: boole
   const [workerIdleTimeoutMs, setWorkerIdleTimeoutMs] = useState(60_000)
   const [ocrStatus, setOcrStatus] = useState<{ status: string; progress: number; message: string }>({ status: 'idle', progress: 0, message: '' })
   const [ocrBusy, setOcrBusy] = useState(false)
-  // Ollama: base URL + model picker + pull progress.
+  // Ollama: base URL + model picker + pull progress. Non-settings users always
+  // use the server's default Ollama endpoint (`''`) to avoid private-IP SSRF 403s.
   const [ollamaBase, setOllamaBase] = useState('http://127.0.0.1:11434')
+  const effectiveOllamaBase = canConfigure ? ollamaBase : ''
   const [ollamaModel, setOllamaModel] = useState('')
   const [ollamaInstalled, setOllamaInstalled] = useState<Array<{ name: string; size?: number }>>([])
   // In-flight pulls keyed by model — independent of the input field, so
@@ -134,8 +136,6 @@ function LocalModelsControls(props: LocalModelsSectionProps & { canModels: boole
         setWorkerIdleTimeoutMs(config.localWorkerIdleTimeoutMs)
         setMirrorLoaded(true)
       }).catch(() => { if (!request.signal.aborted) setMirrorLoaded(true) })
-    } else {
-      setMirrorLoaded(true)
     }
     if (canModels) {
       void api.getModelSuggestions(request.signal).then(suggestions => {
@@ -246,12 +246,13 @@ function LocalModelsControls(props: LocalModelsSectionProps & { canModels: boole
   const [tagsBusy, setTagsBusy] = useState(false)
   const [tagsError, setTagsError] = useState<string | null>(null)
   const refreshOllamaTags = useCallback(async (): Promise<void> => {
+    if (!canModels) return
     tagRequest.current?.abort()
     const request = new AbortController()
     tagRequest.current = request
     setTagsBusy(true)
     try {
-      const { models } = await api.listOllamaModels(ollamaBase, request.signal)
+      const { models } = await api.listOllamaModels(effectiveOllamaBase, request.signal)
       if (!request.signal.aborted) {
         setOllamaInstalled(models)
         setTagsError(null)
@@ -261,12 +262,12 @@ function LocalModelsControls(props: LocalModelsSectionProps & { canModels: boole
     } finally {
       if (!request.signal.aborted) setTagsBusy(false)
     }
-  }, [api, ollamaBase, t])
+  }, [api, canModels, effectiveOllamaBase, t])
 
   // Keep failed cards until dismissed, but never keep polling them. A
   // transient transport error leaves the last progress and retry intact.
   useEffect(() => {
-    if (!pullingModels.some(pull => pull.status === 'pulling')) return
+    if (!canModels || !pullingModels.some(pull => pull.status === 'pulling')) return
     return startVisiblePoll(async signal => {
       const next: typeof pullingModels = []
       let finishedReady = false
@@ -283,9 +284,10 @@ function LocalModelsControls(props: LocalModelsSectionProps & { canModels: boole
       if (finishedReady) void refreshOllamaTags()
       return null
     }, 1000)
-  }, [api, pullingModels, refreshOllamaTags])
+  }, [api, canModels, pullingModels, refreshOllamaTags])
 
   useEffect(() => {
+    if (!canModels) return
     const request = new AbortController()
     void api.listActiveOllamaPulls(request.signal).then(({ pulls }) => {
       if (!request.signal.aborted && pulls.length) {
@@ -293,7 +295,7 @@ function LocalModelsControls(props: LocalModelsSectionProps & { canModels: boole
       }
     }).catch(() => {})
     return () => request.abort()
-  }, [api])
+  }, [api, canModels])
 
   // Two-step delete: the first click arms the chip, the second executes.
   const [pendingDelete, setPendingDelete] = useState<string | null>(null)
@@ -306,6 +308,7 @@ function LocalModelsControls(props: LocalModelsSectionProps & { canModels: boole
   // Debounce edits and retire the previous server's model list and delete
   // confirmation immediately when the endpoint changes.
   useEffect(() => {
+    if (!canModels) return
     setOllamaInstalled([])
     setTagsError(null)
     setPendingDelete(null)
@@ -315,7 +318,7 @@ function LocalModelsControls(props: LocalModelsSectionProps & { canModels: boole
       window.clearTimeout(timer)
       tagRequest.current?.abort()
     }
-  }, [refreshOllamaTags])
+  }, [canModels, refreshOllamaTags])
 
   const deleteOllama = useCallback(async (model: string): Promise<void> => {
     if (pendingDelete !== model) {
@@ -326,14 +329,14 @@ function LocalModelsControls(props: LocalModelsSectionProps & { canModels: boole
     setOllamaBusy(true)
     setError(null)
     try {
-      await api.deleteOllamaModel(model, ollamaBase)
+      await api.deleteOllamaModel(model, effectiveOllamaBase)
       await refreshOllamaTags()
     } catch (err) {
       setError(`${err instanceof Error ? err.message : String(err)} ${t('ollamaNeedInstall')}`)
     } finally {
       setOllamaBusy(false)
     }
-  }, [api, ollamaBase, pendingDelete, refreshOllamaTags, t])
+  }, [api, effectiveOllamaBase, pendingDelete, refreshOllamaTags, t])
 
   const pullOllama = useCallback(async (): Promise<void> => {
     const model = ollamaModel.trim()
@@ -341,7 +344,7 @@ function LocalModelsControls(props: LocalModelsSectionProps & { canModels: boole
     setOllamaBusy(true)
     setError(null)
     try {
-      await api.pullOllamaModel(model, ollamaBase)
+      await api.pullOllamaModel(model, effectiveOllamaBase)
       setPullingModels(prev => prev.some(p => p.model === model)
         ? prev
         : [...prev, { model, status: 'pulling', progress: 0, message: '' }])
@@ -354,7 +357,7 @@ function LocalModelsControls(props: LocalModelsSectionProps & { canModels: boole
       setError(`${err instanceof Error ? err.message : String(err)} ${t('ollamaNeedInstall')}`)
       setOllamaBusy(false)
     }
-  }, [api, ollamaModel, ollamaBase, t])
+  }, [api, ollamaModel, effectiveOllamaBase, t])
 
   const cancelOllama = useCallback(async (model: string): Promise<void> => {
     try {
@@ -465,9 +468,11 @@ function LocalModelsControls(props: LocalModelsSectionProps & { canModels: boole
     <div style={{ minWidth: 0 }}>
       <h2 style={{ fontSize: 17, fontWeight: 650, color: C.text, margin: '0 0 6px' }}>{t('localModelsTitle')}</h2>
       <p style={{ marginTop: 0, marginBottom: 16, fontSize: 13, color: C.muted, lineHeight: 1.65, maxWidth: 760 }}>{t('localModelsDesc')}</p>
-      <MineruDeploymentSection api={api} t={t} pickDirectory={typeof directoryActions?.pickDirectory === 'function' ? directoryActions.pickDirectory.bind(directoryActions) : undefined} />
+      {canConfigure && (
+        <MineruDeploymentSection api={api} t={t} pickDirectory={typeof directoryActions?.pickDirectory === 'function' ? directoryActions.pickDirectory.bind(directoryActions) : undefined} />
+      )}
 
-      {mirrorLoaded && (
+      {canConfigure && mirrorLoaded && (
         <div style={{ marginBottom: 14, padding: 16, border: `1px solid ${C.border}`, borderRadius: 12, background: C.surface }}>
           <label style={{ display: 'block', fontSize: 14, fontWeight: 600, marginBottom: 8 }}>{t('hfMirror')}</label>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -483,7 +488,7 @@ function LocalModelsControls(props: LocalModelsSectionProps & { canModels: boole
         </div>
       )}
 
-      {mirrorLoaded && (
+      {canConfigure && mirrorLoaded && (
         <div style={{ marginBottom: 14, padding: 16, border: `1px solid ${C.border}`, borderRadius: 12, background: C.surface }}>
           <label style={{ display: 'block', fontSize: 14, fontWeight: 600, marginBottom: 8 }}>{t('cacheDirTitle')}</label>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -506,7 +511,7 @@ function LocalModelsControls(props: LocalModelsSectionProps & { canModels: boole
         </div>
       )}
 
-      {mirrorLoaded && (
+      {canConfigure && mirrorLoaded && (
         <div style={{ marginBottom: 14, padding: 16, border: `1px solid ${C.border}`, borderRadius: 12, background: C.surface }}>
           <label style={{ display: 'block', fontSize: 14, fontWeight: 600, marginBottom: 8 }}>{t('localWorkerIdleTimeoutMs')}</label>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -545,6 +550,8 @@ function LocalModelsControls(props: LocalModelsSectionProps & { canModels: boole
         <div style={{ ...style.error, marginBottom: 12 }}>{t('statusPollFailed')}: {pollError}</div>
       )}
 
+      {canModels && (
+        <>
       <div style={{ marginBottom: 16, padding: 16, border: `1px solid ${C.border}`, borderRadius: 12, background: C.surface }}>
         <label style={{ display: 'block', fontSize: 14, fontWeight: 600, marginBottom: 8 }}>{t('customRerankTitle')}</label>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -651,6 +658,7 @@ function LocalModelsControls(props: LocalModelsSectionProps & { canModels: boole
       <OcrInstallCard
         api={api}
         t={t}
+        canConfigure={canConfigure}
         pickDirectory={typeof directoryActions?.pickDirectory === 'function' ? directoryActions.pickDirectory.bind(directoryActions) : undefined}
       />
 
@@ -669,8 +677,10 @@ function LocalModelsControls(props: LocalModelsSectionProps & { canModels: boole
           <input
             style={{ ...style.input, flex: 1 }}
             placeholder="http://127.0.0.1:11434"
-            value={ollamaBase} disabled={ollamaBusy}
-            onChange={(e) => setOllamaBase(e.target.value)}
+            value={canConfigure ? ollamaBase : 'http://127.0.0.1:11434'}
+            disabled={ollamaBusy || !canConfigure}
+            readOnly={!canConfigure}
+            onChange={(e) => { if (canConfigure) setOllamaBase(e.target.value) }}
           />
           <button className="kb-btn" style={style.button} disabled={ollamaBusy || tagsBusy} onClick={() => void refreshOllamaTags()}>
             <IconRefresh size={13} />{t('ollamaRefresh')}
@@ -786,6 +796,8 @@ function LocalModelsControls(props: LocalModelsSectionProps & { canModels: boole
           </div>
         ))}
       </div>
+        </>
+      )}
     </div>
   )
 }

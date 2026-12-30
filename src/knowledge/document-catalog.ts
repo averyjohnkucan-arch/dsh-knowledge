@@ -406,10 +406,21 @@ export class DocumentCatalog {
     baseId: string,
     state: ListingState,
     activeScan?: (id: string, title: string) => DirectoryScanProgress | undefined,
+    allowedIds?: ReadonlySet<string>,
   ): DocumentSummary[] {
     const base = this.get(baseId)
     if (!base) return []
-    return this.project(base, base.rows.values(), state, activeScan)
+    if (!allowedIds) return this.project(base, base.rows.values(), state, activeScan)
+    const rows: KnowledgeDocument[] = []
+    const allowedChildCounts = new Map<string, number>()
+    for (const doc of base.rows.values()) {
+      if (!allowedIds.has(doc.id)) continue
+      rows.push(doc)
+      if (doc.parentDirectoryId !== undefined && allowedIds.has(doc.parentDirectoryId)) {
+        allowedChildCounts.set(doc.parentDirectoryId, (allowedChildCounts.get(doc.parentDirectoryId) ?? 0) + 1)
+      }
+    }
+    return this.project(base, rows, state, activeScan, allowedChildCounts)
   }
 
   /** Build sourceInfo lines for a filtered subset of authorized documents. */
@@ -443,7 +454,10 @@ export class DocumentCatalog {
       if (doc.sourceType === 'directory') summary.childCount = childCounts.get(doc.id) ?? 0
       else summary.status = statusOf(doc, embedded, active !== undefined)
       if (doc.parentDirectoryId !== undefined) summary.parentDirectoryId = doc.parentDirectoryId
-      if (doc.sourcePath !== undefined) summary.sourcePath = doc.sourcePath
+      if (doc.sourcePath !== undefined) {
+        summary.sourcePath = doc.sourcePath
+        summary.bound = true
+      }
       if (doc.syncIntervalMinutes !== undefined) summary.syncIntervalMinutes = doc.syncIntervalMinutes
       if (doc.lastDirectorySync !== undefined) summary.lastDirectorySync = doc.lastDirectorySync
       const scan = activeScan?.(doc.id, doc.title)
@@ -542,7 +556,7 @@ function baseSourceLines(documents: readonly KnowledgeDocument[]): BaseSourceInf
       sourceId: doc.id,
       kind,
       text,
-      ...(doc.sourcePath !== undefined ? { sourcePath: doc.sourcePath } : {}),
+      ...(doc.sourcePath !== undefined ? { sourcePath: doc.sourcePath, bound: true } : {}),
       ...(doc.syncIntervalMinutes !== undefined ? { syncIntervalMinutes: doc.syncIntervalMinutes } : {}),
       ...(doc.lastDirectorySync !== undefined ? { lastDirectorySync: doc.lastDirectorySync } : {}),
     })

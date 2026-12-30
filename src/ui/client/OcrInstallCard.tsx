@@ -27,6 +27,8 @@ export interface OcrInstallCardProps {
   compact?: boolean
   /** Native directory picker (optional). */
   pickDirectory?: () => Promise<string | null>
+  /** Whether the signed-in user has `settings` permission to read/edit OCR config. */
+  canConfigure?: boolean
 }
 
 const ACTIVE = new Set<OcrInstallStatus['state']>(['downloading', 'verifying', 'installing', 'finalizing'])
@@ -58,7 +60,7 @@ function formatBytes(bytes: number): string {
 }
 
 export function OcrInstallCard(props: OcrInstallCardProps): JSX.Element {
-  const { api, t, compact = false, pickDirectory } = props
+  const { api, t, compact = false, pickDirectory, canConfigure = true } = props
   const [status, setStatus] = useState<OcrInstallStatus | null>(null)
   const [busy, setBusy] = useState(false)
   const [operationError, setError] = useState<string | null>(null)
@@ -134,10 +136,11 @@ export function OcrInstallCard(props: OcrInstallCardProps): JSX.Element {
   }
 
   useEffect(() => {
+    if (!canConfigure) return
     let cancelled = false
     void loadDirectory(() => !cancelled)
     return () => { cancelled = true }
-  }, [api, compact])
+  }, [api, canConfigure, compact])
 
   const install = async (): Promise<void> => {
     setBusy(true)
@@ -313,6 +316,7 @@ export function OcrInstallCard(props: OcrInstallCardProps): JSX.Element {
         )}
       </div>
 
+      {canConfigure && (
       <div style={{ marginTop: 12, borderTop: `1px solid ${C.border}`, paddingTop: 10 }}>
         {directoryError !== null && (
           <div style={{ ...style.error, marginBottom: 8 }}>
@@ -370,6 +374,7 @@ export function OcrInstallCard(props: OcrInstallCardProps): JSX.Element {
           </>
         )}
       </div>
+      )}
     </div>
   )
 }

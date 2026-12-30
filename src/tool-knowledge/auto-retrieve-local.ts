@@ -7,7 +7,11 @@ import { lexicalFloor, LEXICAL_MIN_SCORE, quotedSubjects, type AutoRetrieveCandi
 /** A request may borrow a resident model only when the global configuration
  * and every participating library explicitly selected that hybrid target.
  * Recheck the snapshot after each await, including a failed model probe. */
-export function localSearchPlan(knowledge: KnowledgeService, ids: readonly string[]) {
+export function localSearchPlan(
+  knowledge: KnowledgeService,
+  ids: readonly string[],
+  baseVisible: (id: string) => boolean = id => knowledge.baseVisibleToService?.(id) !== false,
+) {
   const global = knowledge.getConfig()
   if (global.searchMode !== 'hybrid' || global.embeddingProvider !== 'local'
     || typeof knowledge.getLocalModelStatus !== 'function') return
@@ -19,6 +23,7 @@ export function localSearchPlan(knowledge: KnowledgeService, ids: readonly strin
     && config.embeddingProvider === 'local' && config.embeddingModel === target
     && config.embeddingBaseUrl === url && config.embeddingApiKey === key
   const eligible = (id: string) => {
+    if (!baseVisible(id)) return false
     const config = knowledge.getConfigFor(id)
     return config.autoRetrieveWeight > 0 && matches(config)
   }
@@ -27,7 +32,11 @@ export function localSearchPlan(knowledge: KnowledgeService, ids: readonly strin
     model,
     current: () => {
       if (!knowledge.isEnabled() || !matches(knowledge.getConfig())) return false
-      const active = new Set(knowledge.resolveInvocationScope().enabled.map(base => base.id))
+      const active = new Set(
+        knowledge.resolveInvocationScope().enabled
+          .filter(base => baseVisible(base.id))
+          .map(base => base.id),
+      )
       return ids.every(id => active.has(id) && eligible(id))
     },
   }

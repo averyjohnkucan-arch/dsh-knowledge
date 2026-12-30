@@ -631,13 +631,27 @@ async function route(
     }
     const snapshot = service.pipelineSnapshot(baseId)
     if (authMode === 'none') return snapshot
-    const canSync = user?.permissions.includes('sync') === true || user?.permissions.includes('settings') === true
+    const isAdmin = user?.permissions.includes('settings') === true
+    const canSync = isAdmin || user?.permissions.includes('sync') === true
     let active = snapshot.active
     if (active.length > 0 && service.filterDocumentIds) {
       const allowed = await service.filterDocumentIds(user, active.map(item => item.documentId), searchSignal)
       active = active.filter(item => allowed.has(item.documentId))
     }
-    if (canSync) return { ...snapshot, active }
+    if (isAdmin) return { ...snapshot, active }
+    const redactSyncJob = <T extends { current: string; errors: unknown[]; warnings?: unknown }>(job: T | null) => {
+      if (job === null) return null
+      const { warnings: _w, ...rest } = job
+      return { ...rest, current: safePathBasename(job.current), errors: [] }
+    }
+    if (canSync) {
+      return {
+        ...snapshot,
+        import: redactSyncJob(snapshot.import),
+        reindex: redactSyncJob(snapshot.reindex),
+        active,
+      }
+    }
     const redactJob = <T extends { current: string; errors: unknown[]; warnings?: unknown; jobId?: string }>(job: T | null) => {
       if (job === null) return null
       const { warnings: _w, jobId: _id, ...rest } = job
@@ -691,7 +705,12 @@ async function route(
         throw new NotFoundError(`import job not found: ${jobId}`)
       }
     }
-    if (method === 'GET') return job
+    if (method === 'GET') {
+      if (job && authMode !== 'none' && user?.permissions.includes('settings') !== true) {
+        return redactJobForNonAdmin(job)
+      }
+      return job
+    }
     if (segments[2] === 'cancel' && method === 'POST') {
       service.cancelDirectoryImport(jobId)
       return { cancelled: true }
@@ -708,7 +727,12 @@ async function route(
         throw new NotFoundError(`reindex job not found: ${jobId}`)
       }
     }
-    if (method === 'GET') return job
+    if (method === 'GET') {
+      if (job && authMode !== 'none' && user?.permissions.includes('settings') !== true) {
+        return redactJobForNonAdmin(job)
+      }
+      return job
+    }
     if (segments[2] === 'cancel' && method === 'POST') {
       service.cancelReindexJob(jobId)
       return { cancelled: true }
@@ -1186,11 +1210,31 @@ function sanitizeConfigWrite(body: Record<string, unknown>): Record<string, unkn
   return next
 }
 
+function safePathBasename(raw: string): string {
+  if (!raw) return ''
+  return raw.split(/[\\/]/).filter(Boolean).pop() ?? ''
+}
+
+function redactJobForNonAdmin<T extends { current: string; errors: unknown[] }>(job: T): Omit<T, 'warnings'> & { current: string; errors: [] } {
+  const { warnings: _w, ...rest } = job as T & { warnings?: unknown }
+  return { ...rest, current: safePathBasename(job.current), errors: [] }
+}
+
+function redactSourceInfoItem(item: NonNullable<BaseSummary['sourceInfo']>[number]): NonNullable<BaseSummary['sourceInfo']>[number] {
+  if (item.sourcePath === undefined) return item
+  const { sourcePath, ...rest } = item
+  const baseName = safePathBasename(sourcePath)
+  const safeText = item.text === sourcePath || item.text.includes('/') || item.text.includes('\\')
+    ? (baseName || item.kind)
+    : item.text
+  return { ...rest, text: safeText, bound: true }
+}
+
 function redactBasesForUser(bases: BaseSummary[], user: SessionUser | undefined): BaseSummary[] {
   const isAdmin = user?.permissions.includes('settings') === true
   if (isAdmin) return bases
   return bases.map(base => {
-    const sourceInfo = base.sourceInfo?.map(({ sourcePath: _sp, ...rest }) => rest)
+    const sourceInfo = base.sourceInfo?.map(redactSourceInfoItem)
     if (!base.config) return sourceInfo ? { ...base, sourceInfo } : base
     const cfg: Record<string, unknown> = { ...base.config }
     for (const secret of BASE_SECRET_KEYS) delete cfg[secret]
@@ -1264,7 +1308,9 @@ function requiredPermission(method: string, segments: string[]): Permission | un
     if (segments.length === 1) return method === 'GET' ? 'read' : 'settings'
     if (segments.length === 2) return 'settings'
     if (segments[2] === 'sharepoint') return segments[3] === 'sync' ? 'sync' : 'read'
-    if (segments[2] === 'restore' || segments[2] === 'export') return 'settings'
+    if (segments[2] === 'restore' || segments[2] === 'export'
+      || segments[2] === 'import-directory' || segments[2] === 'import-directory-tree'
+      || segments[2] === 'import-path' || segments[2] === 'source-path') return 'settings'
     if (method === 'GET') return 'read'
     return 'sync'
   }
