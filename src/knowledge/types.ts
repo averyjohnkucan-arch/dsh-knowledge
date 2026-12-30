@@ -590,6 +590,20 @@ export interface ProcessingStatus extends ProcessingState {
   readonly pausedAt?: number
   readonly exporting?: { readonly done: number; readonly total: number; readonly cancellable: boolean }
   readonly active: { readonly imports: number; readonly reindexes: number; readonly documents: number }
+  readonly embedding?: {
+    readonly configured: string
+    readonly workers: boolean
+    readonly lanes?: ReadonlyArray<{
+      readonly device: string
+      readonly backend: 'cuda' | 'openvino'
+      readonly enabled: boolean
+      readonly completed: number
+      readonly pending: number
+      readonly paused: boolean
+      readonly qualified: boolean
+      readonly reason?: string
+    }>
+  }
 }
 
 export interface KnowledgeNotification {

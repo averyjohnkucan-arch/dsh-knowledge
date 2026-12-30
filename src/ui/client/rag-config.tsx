@@ -10,9 +10,11 @@ import { type JSX, useEffect, useMemo, useState } from 'react'
 import { KnowledgeApi } from './api.js'
 import { useLocalModelStatus } from './use-local-model-status.js'
 import type { BaseConfig, BaseSummary, EmbeddingProvider, KnowledgeConfig, ModelSuggestions, SearchMode } from './api.js'
+import type { ResearchTotals } from '../../knowledge/research-work.js'
 import { accentSoft, C, progressFill, style } from './theme.js'
 import { IconRefresh } from './icons.js'
 import { ModelRuntimeStatus } from './ModelRuntimeStatus.js'
+import { ResearchUsage } from './ResearchUsage.js'
 import { WORKING_CONFIG_EVENT } from './working-collapse-model.js'
 import type { KnowledgeKey, Translate } from './locales.js'
 
@@ -72,6 +74,16 @@ export function RagConfigPanel(props: PanelProps): JSX.Element {
   const [processorChecking, setProcessorChecking] = useState(false)
   const [processorCheckResult, setProcessorCheckResult] = useState<string | null>(null)
   const [processorCheckError, setProcessorCheckError] = useState(false)
+  const [researchTotals, setResearchTotals] = useState<ResearchTotals[]>([])
+
+  useEffect(() => {
+    if (scope !== 'global' || typeof api.researchTotals !== 'function') return
+    const controller = new AbortController()
+    void api.researchTotals(controller.signal).then(rows => {
+      if (!controller.signal.aborted && Array.isArray(rows)) setResearchTotals(rows)
+    }).catch(() => {})
+    return () => controller.abort()
+  }, [api, scope])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -902,6 +914,11 @@ export function RagConfigPanel(props: PanelProps): JSX.Element {
                       onChange={(e) => patch({ collapseWorking: e.target.checked })}
                     />
                   </FieldRow>
+                  {researchTotals.length > 0 && (
+                    <div style={{ marginTop: 12, overflowX: 'auto' }}>
+                      <ResearchUsage rows={researchTotals} api={api} t={t} />
+                    </div>
+                  )}
                 </>
               )}
               <FieldRow label={t('chunkSeparator')} hint={t('chunkSeparatorHint')}>

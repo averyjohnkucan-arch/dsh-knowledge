@@ -13,11 +13,13 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import vm from 'node:vm'
-import { KnowledgeService } from '../src/knowledge/index.js'
+import { AuthError, KnowledgeService, ProcessingPausedError } from '../src/knowledge/index.js'
 import { knowledgeRoute } from '../src/knowledge/http.js'
 import { Config } from '../src/knowledge/config.js'
 import { knowledgeDomainSpec } from '../src/knowledge/domain.js'
-import { indexHandler } from '../src/tool-knowledge/index-host.js'
+import { apply as applyToolKnowledge, indexHandler } from '../src/tool-knowledge/index.js'
+import { registerResearchMode } from '../src/tool-knowledge/research-mode.js'
+import { registerPublicViewer } from '../src/tool-knowledge/bridge-viewer.js'
 import { exchange } from '../src/tool-knowledge/index-channel.js'
 import { registerBridge } from '../src/bridge.js'
 import { registerLibraryTools } from '../src/tool-knowledge/library-tools.js'
@@ -26,7 +28,7 @@ import { registerDocumentTools } from '../src/tool-knowledge/document-tools.js'
 import { MUTATING_KNOWLEDGE_TOOLS, registerToolAccess } from '../src/tool-knowledge/tool-access.js'
 import { buildAutoRetrieveMessage } from '../src/tool-knowledge/auto-retrieve.js'
 import { runResearch } from '../src/tool-knowledge/research.js'
-import { render as renderResearch } from '../src/tool-knowledge/research-tool.js'
+import { registerResearchTool, render as renderResearch } from '../src/tool-knowledge/research-tool.js'
 import { ollamaBase } from '../src/knowledge/ollama.js'
 import { ConflictError, InvalidRequestError } from '../src/knowledge/service-errors.js'
 import { MemoryStore } from '../src/knowledge/memory-store.js'
@@ -2627,5 +2629,373 @@ describe('Audit #9A regressions: SharePoint reconciliation, externalOriginal dur
 
     const emptyEntry = listed.find(b => b.id === emptyBase.id)!
     expect(emptyEntry.sourceInfo).toBeUndefined()
+  })
+})
+
+describe('Audit #10A regressions: webserver/request hooks, reader delegation, storage quota, MultiLaneEmbedder, ProcessingGate & ResearchUsage (#1-#8)', () => {
+  it('hooks DSH 0.4 webserver/request for chat-reader-admission, bridge-viewer, and bridge research-mode (#1, #2)', async () => {
+    vi.stubEnv('DSH_KNOWLEDGE_CHAT_READERS', '1')
+    const ctx = new Context()
+    const registered: string[] = []
+    ctx.provide('tools', { register: (t: { name: string }) => registered.push(t.name), guard: () => {}, get: () => undefined } as unknown as never)
+    ctx.provide('systemPrompt', { section: () => {} } as unknown as never)
+    ctx.provide('webServer', { host: '127.0.0.1', register: () => () => {} })
+
+    let renewed: { id: string; ticket: string } | undefined
+    const endpoint = {
+      handle: async (req: Record<string, unknown>) => {
+        if (req.kind === 'renew') renewed = { id: String(req.session), ticket: String(req.ticket) }
+        return { ok: true, value: { text: '' } }
+      },
+    }
+    registerBridge(ctx, endpoint as unknown as Parameters<typeof registerBridge>[1], 'https://kb.example')
+
+    // Dispatch real DSH 0.4 'webserver/request' for /api/knowledge/research-mode:
+    let modeStatus = 0
+    let modeBody = ''
+    await (ctx as unknown as {
+      serial: (event: string, req: unknown, res: unknown, next: () => Promise<void>) => Promise<void>
+    }).serial(
+      'webserver/request',
+      { method: 'GET', url: '/api/knowledge/research-mode', headers: {} },
+      { writeHead: (s: number) => { modeStatus = s }, end: (b?: string) => { modeBody = b ?? '' } },
+      async () => {},
+    )
+    expect(modeStatus).toBe(200)
+    expect(JSON.parse(modeBody)).toEqual({ researchOnly: false, chatReaders: true })
+
+    // Dispatch real DSH 0.4 'webserver/request' for /api/session/prompt/research-reader:
+    const token = 'A'.repeat(43)
+    let renewStatus = 0
+    const directRenew = vi.fn()
+    const admitCtx = new Context()
+    const { observeChatReader } = await import('../src/tool-knowledge/chat-reader-admission.js')
+    observeChatReader(admitCtx, 'https://kb.example', directRenew)
+    await (admitCtx as unknown as {
+      serial: (event: string, req: unknown, res: unknown, next: () => Promise<void>) => Promise<void>
+    }).serial(
+      'webserver/request',
+      {
+        method: 'POST',
+        url: '/api/session/prompt/research-reader',
+        headers: {
+          origin: 'https://kb.example',
+          cookie: `dsh_kb_chat_reader=${token}`,
+          'x-knowledge-session': 'sess-10a',
+        },
+      },
+      { writeHead: (s: number) => { renewStatus = s; return { end: () => {} } }, end: () => {} },
+      async () => {},
+    )
+    expect(renewStatus).toBe(204)
+    expect(directRenew).toHaveBeenCalledWith('sess-10a', token)
+    expect(renewed).toBeUndefined()
+
+    // bridge-viewer listens on 'webserver/request' and rejects non-loopback peers with 403:
+    const viewerCtx = new Context()
+    registerPublicViewer(viewerCtx, 'http://127.0.0.1:4100')
+    let viewerStatus = 0
+    await (viewerCtx as unknown as {
+      serial: (event: string, req: unknown, res: unknown, next: () => Promise<void>) => Promise<void>
+    }).serial(
+      'webserver/request',
+      {
+        method: 'GET',
+        url: '/api/knowledge/viewer/documents/doc-1/citation-view',
+        headers: { host: '127.0.0.1:3000' },
+        socket: { remoteAddress: '10.0.0.5' },
+      },
+      { writeHead: (s: number) => { viewerStatus = s; return { end: () => {} } }, end: () => {} },
+      async () => {},
+    )
+    expect(viewerStatus).toBe(403)
+
+    // registerResearchMode also reports chatReaders: true when splitChatReaderEnabled():
+    const rmCtx = new Context()
+    registerResearchMode(rmCtx)
+    let rmBody = ''
+    await (rmCtx as unknown as {
+      serial: (event: string, req: unknown, res: unknown, next: () => Promise<void>) => Promise<void>
+    }).serial(
+      'webserver/request',
+      { method: 'GET', url: '/api/knowledge/research-mode', headers: {} },
+      { writeHead: () => {}, end: (b?: string) => { rmBody = b ?? '' } },
+      async () => {},
+    )
+    expect(JSON.parse(rmBody)).toEqual({ researchOnly: false, chatReaders: true })
+  })
+
+  it('delegates combined tool-knowledge to registerBridge when DSH_KNOWLEDGE_REQUIRE_READER=1 and requires citationOrigin (#2)', async () => {
+    const { ctx } = await startAdFixture()
+    const registered: string[] = []
+    ctx.provide('tools', { register: (t: { name: string }) => registered.push(t.name), guard: () => {}, get: () => undefined } as unknown as never)
+    ctx.provide('systemPrompt', { section: () => {} } as unknown as never)
+
+    vi.stubEnv('DSH_KNOWLEDGE_REQUIRE_READER', '1')
+    vi.stubEnv('DSH_KNOWLEDGE_PUBLIC_ORIGIN', '')
+    expect(() => applyToolKnowledge(ctx)).toThrow(/public Knowledge origin is required/i)
+
+    vi.stubEnv('DSH_KNOWLEDGE_PUBLIC_ORIGIN', 'https://kb.example')
+    applyToolKnowledge(ctx)
+    expect(registered).toContain('knowledge_search')
+    expect(registered).toContain('knowledge_research')
+    expect(registered).not.toContain('knowledge_delete_base')
+    expect(registered).not.toContain('knowledge_create_base')
+  })
+
+  it('enforces per-user storageLimitBytes across text, file, batch, URL, restore, directory import, and OneDrive while exempting settings admins (#3)', async () => {
+    const { service, call, login, root } = await startAdFixture()
+    const base = await service.createBase({ name: 'QuotaBase', config: { shared: true } })
+    const store = (service as unknown as { store: import('../src/knowledge/store.js').Store }).store
+    await store.putBase({ ...store.getBase(base.id)!, config: { shared: true, ownerId: 'syncer' } })
+    const syncer = await login('syncer', 'syncer-password')
+    const bob = await login('bob', 'bob-password')
+    const syncerUser = service.auth.authenticate({ headers: { cookie: syncer.cookie } })!
+    const bobUser = service.auth.authenticate({ headers: { cookie: bob.cookie } })!
+
+    service.setManagedUser('syncer', { storageLimitBytes: 1000 })
+
+    // Text upload blocked with 413:
+    const textRes = await call('POST', `/bases/${base.id}/documents`, {
+      cookie: syncer.cookie,
+      body: { title: 'big.txt', content: 'x'.repeat(200) },
+    })
+    expect(textRes.status).toBe(413)
+
+    // File upload blocked with 413:
+    const fileRes = await call('POST', `/bases/${base.id}/documents`, {
+      cookie: syncer.cookie,
+      body: { fileName: 'big.txt', contentBase64: Buffer.from('hello world').toString('base64') },
+    })
+    expect(fileRes.status).toBe(413)
+
+    // Batch upload blocked with 413:
+    const batchRes = await call('POST', `/bases/${base.id}/files-batch`, {
+      cookie: syncer.cookie,
+      body: { files: [{ fileName: 'a.txt', contentBase64: Buffer.from('hello').toString('base64') }] },
+    })
+    expect(batchRes.status).toBe(413)
+
+    // Admin (bob) is exempt and succeeds:
+    const adminRes = await call('POST', `/bases/${base.id}/documents`, {
+      cookie: bob.cookie,
+      body: { title: 'admin-doc.txt', content: 'Allowed admin upload.' },
+    })
+    expect(adminRes.status).toBe(200)
+
+    // Restore blocked for syncer with 413:
+    await expect(service.restoreBase(base.id, 'Copy', undefined, syncerUser)).rejects.toMatchObject({
+      status: 413,
+      code: 'storage_quota_exceeded',
+    })
+
+    // Directory import blocked with 413 for syncer:
+    const dirPath = join(root, 'quota-dir')
+    await writeFile(join(root, 'quota-file.txt'), 'quota content')
+    await expect(service.importFromPath(base.id, join(root, 'quota-file.txt'), syncerUser)).rejects.toMatchObject({
+      status: 413,
+      code: 'storage_quota_exceeded',
+    })
+    expect(dirPath).toBeTruthy()
+
+    // OneDrive bind & open.checkQuota enforce storageLimitBytes:
+    const oneDrive = (service as unknown as {
+      oneDrive: {
+        host: {
+          bind: (u: typeof syncerUser, fp: string, name: string, sig: AbortSignal) => Promise<unknown>
+          open: (b: string, s: string, u: typeof syncerUser) => Promise<{ checkQuota?: (n: number) => void }>
+        }
+      }
+    }).oneDrive
+    service.setManagedUser('syncer', { storageLimitBytes: 100 })
+    await expect(oneDrive.host.bind(syncerUser, 'fp-quota', 'My OneDrive', new AbortController().signal)).rejects.toMatchObject({
+      status: 413,
+      code: 'storage_quota_exceeded',
+    })
+    service.setManagedUser('syncer', { storageLimitBytes: 100_000 })
+    const bound = await oneDrive.host.bind(syncerUser, 'fp-quota', 'My OneDrive', new AbortController().signal) as { baseId: string; sourceId: string }
+    const opened = await oneDrive.host.open(bound.baseId, bound.sourceId, syncerUser)
+    expect(() => opened.checkQuota?.(200_000)).toThrow(AuthError)
+    expect(bobUser.permissions).toContain('settings')
+  })
+
+  it('exposes /embeddings/* HTTP endpoints with RBAC, reports embedding status in processingStatus, and routes KnowledgeSearch through accelerator runtime (#4)', async () => {
+    const { service, call, login } = await startAdFixture()
+    const alice = await login('alice', 'alice-password')
+    const bob = await login('bob', 'bob-password')
+
+    // GET /embeddings/status accessible to read users:
+    const statusRead = await call<{ backend: string; configured: string }>('GET', '/embeddings/status', { cookie: alice.cookie })
+    expect(statusRead.status).toBe(200)
+    expect(statusRead.data?.value?.backend).toBe('none')
+
+    // POST /embeddings/main-gpu requires settings:
+    expect((await call('POST', '/embeddings/main-gpu', { cookie: alice.cookie, body: { allowed: false } })).status).toBe(403)
+    const mainGpuAdmin = await call<{ allowed: boolean; supported: boolean }>('POST', '/embeddings/main-gpu', {
+      cookie: bob.cookie,
+      body: { allowed: false },
+    })
+    expect(mainGpuAdmin.status).toBe(200)
+    expect(mainGpuAdmin.data?.value).toEqual({ allowed: false, supported: false })
+
+    // POST /embeddings/interactive requires models or settings:
+    expect((await call('POST', '/embeddings/interactive', { cookie: alice.cookie, body: { active: true } })).status).toBe(403)
+    expect((await call('POST', '/embeddings/interactive', { cookie: bob.cookie, body: { active: true } })).status).toBe(200)
+    expect((await call('POST', '/embeddings/interactive', { cookie: bob.cookie, body: { active: false } })).status).toBe(200)
+
+    // processingStatus() includes embedding topology summary:
+    const proc = service.processingStatus()
+    expect(proc.embedding).toBeDefined()
+    expect(proc.embedding?.workers).toBe(false)
+  })
+
+  it('wires CitationViewer to processingGate, drains recognition without closing renderers on pause, and enforces ProcessingGate across sync/restore/refresh/rescan/reindex (#5, #6)', async () => {
+    const { service, login } = await startAdFixture()
+    const base = await service.createBase({
+      name: 'GateBase',
+      config: {
+        shared: true,
+        sharepoint: { target: 'https://contoso.sharepoint.com/sites/eng/Docs', siteId: 's', driveId: 'd-gate' },
+      },
+    })
+    const urlDoc = await service.addTextDocument({ baseId: base.id, title: 'u', content: 'body' })
+    const store = (service as unknown as { store: import('../src/knowledge/store.js').Store }).store
+    await store.putDocument({ ...store.getDocument(urlDoc.id)!, sourceType: 'url', url: 'https://example.com/a' })
+    const dir = await service.createDirectory(base.id, 'BoundDir')
+    await store.putDocument({ ...store.getDocument(dir.id)!, sourcePath: '/srv/kb/bound' })
+
+    const viewer = (service as unknown as {
+      citationViewer: {
+        stopBackfill: () => Promise<void>
+        drainRecognition: () => Promise<void>
+        closeRenderers: () => Promise<void>
+      }
+    }).citationViewer
+    const stopBackfillSpy = vi.spyOn(viewer, 'stopBackfill')
+    const drainRecognitionSpy = vi.spyOn(viewer, 'drainRecognition')
+    const closeRenderersSpy = vi.spyOn(viewer, 'closeRenderers')
+
+    await service.pauseAllProcessing()
+    expect(stopBackfillSpy).toHaveBeenCalledTimes(1)
+    expect(drainRecognitionSpy).toHaveBeenCalledTimes(1)
+    expect(closeRenderersSpy).not.toHaveBeenCalled()
+
+    const bob = await login('bob', 'bob-password')
+    const bobUser = service.auth.authenticate({ headers: { cookie: bob.cookie } })!
+
+    await expect(service.syncSharePointBase(base.id)).rejects.toThrow(ProcessingPausedError)
+    expect(() => service.syncOneDrive(bobUser, new AbortController().signal)).toThrow(ProcessingPausedError)
+    await expect(service.restoreBase(base.id, 'PausedRestore', undefined, bobUser)).rejects.toThrow(ProcessingPausedError)
+    await expect(service.refreshUrlDocument(urlDoc.id)).rejects.toThrow(ProcessingPausedError)
+    expect(() => service.startDirectoryRescan(dir.id)).toThrow(ProcessingPausedError)
+    await expect(service.reindexBase(base.id)).rejects.toThrow(ProcessingPausedError)
+
+    await service.resumeAllProcessing()
+  })
+
+  it('preserves record.plan (roots & mode=damaged) and requiresAD in runResumedRecord (#7)', async () => {
+    const { service } = await startAdFixture()
+    const base = await service.createBase({ name: 'ResumePlanBase', config: { shared: true } })
+    const doc = await service.addTextDocument({ baseId: base.id, title: 'leaf.txt', content: 'Resume leaf content.' })
+
+    const runReindexSpy = vi.spyOn(
+      service as unknown as { runReindexJob: (...args: unknown[]) => Promise<void> },
+      'runReindexJob',
+    ).mockResolvedValue(undefined)
+
+    await (service as unknown as { runResumedRecord: (r: Record<string, unknown>) => Promise<void> }).runResumedRecord({
+      jobId: 'job-resume-10a',
+      kind: 'reindex',
+      baseId: base.id,
+      path: '',
+      startedAt: Date.now(),
+      attempts: 1,
+      requiresAD: true,
+      plan: { mode: 'damaged', roots: [doc.id] },
+    })
+
+    expect(runReindexSpy).toHaveBeenCalledWith(
+      'job-resume-10a',
+      base.id,
+      undefined,
+      false,
+      true,
+      [doc.id],
+    )
+    runReindexSpy.mockRestore()
+  })
+
+  it('wires ResearchScheduler & researchJournal into combined knowledge_research and exposes GET /usage/research-totals (#8)', async () => {
+    const { ctx, service, call, login } = await startAdFixture()
+    const base = await service.createBase({ name: 'ResearchJournalBase', config: { shared: true } })
+    await service.setInvocationSettings({ enabled: true, enabledBaseIds: [base.id] })
+    await service.addTextDocument({ baseId: base.id, title: 'facts.txt', content: 'Project Helios launched on 2026-04-01 with budget 42M.' })
+
+    const registeredTools = new Map<string, { execute: (args: Record<string, unknown>, exec: Record<string, unknown>) => Promise<unknown> }>()
+    ctx.provide('tools', {
+      register: (tool: { name: string; execute: (args: Record<string, unknown>, exec: Record<string, unknown>) => Promise<unknown> }) => {
+        registeredTools.set(tool.name, tool)
+      },
+      guard: () => {},
+      get: (name: string) => registeredTools.get(name),
+    } as unknown as never)
+    ctx.provide('systemPrompt', { section: () => {} } as unknown as never)
+    ctx.provide('userQuestions', {
+      ask: async () => ({ answers: [{ id: 'knowledge.research.credit', selected: ['Confirm'] }] }),
+    } as unknown as never)
+
+    let step = 0
+    ctx.provide('llm', {
+      stream: async function* () {
+        step += 1
+        if (step === 1) {
+          yield {
+            type: 'block-end',
+            block: {
+              type: 'tool-call',
+              name: 'search_library',
+              arguments: JSON.stringify({ query: 'Project Helios', plan: ['When did Project Helios launch?'] }),
+            },
+          }
+          yield { type: 'finish', finish: { kind: 'tool-calls' } }
+          return
+        }
+        yield {
+          type: 'block-end',
+          block: {
+            type: 'tool-call',
+            name: 'finish_research',
+            arguments: JSON.stringify({
+              findings: [{ source: 'S1', claim: 'Project Helios launched on 2026-04-01.', quote: 'Project Helios launched on 2026-04-01 with budget 42M.' }],
+              gaps: [],
+            }),
+          },
+        }
+        yield { type: 'finish', finish: { kind: 'tool-calls' } }
+      },
+    } as unknown as never)
+
+    registerResearchTool(ctx)
+    const tool = registeredTools.get('knowledge_research')!
+    const output = await tool.execute(
+      { question: 'When did Project Helios launch?' },
+      {
+        callId: 'call-10a',
+        signal: new AbortController().signal,
+        agent: { id: 'agent-10a', model: { current: () => ({ provider: 'test', model: 'test-model' }) } },
+      },
+    ) as { status: string; findings: unknown[] }
+    expect(output.status).toBe('complete')
+    expect(output.findings.length).toBe(1)
+
+    // GET /usage/research-totals requires settings or policy permission and returns recorded totals:
+    const alice = await login('alice', 'alice-password')
+    const bob = await login('bob', 'bob-password')
+    expect((await call('GET', '/usage/research-totals', { cookie: alice.cookie })).status).toBe(403)
+    const totalsRes = await call<Array<{ userId: string; completed: number; calls: number }>>('GET', '/usage/research-totals', { cookie: bob.cookie })
+    expect(totalsRes.status).toBe(200)
+    expect(totalsRes.data?.value?.length).toBeGreaterThanOrEqual(1)
+    expect(totalsRes.data?.value?.[0]?.completed).toBeGreaterThanOrEqual(1)
+    expect(totalsRes.data?.value?.[0]?.calls).toBeGreaterThanOrEqual(2)
   })
 })

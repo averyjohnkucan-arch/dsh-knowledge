@@ -435,6 +435,33 @@ async function route(
     return undefined
   }
 
+  if (segments[0] === 'embeddings') {
+    if (segments[1] === 'status' && segments.length === 2 && method === 'GET') {
+      const status = service.embeddingStatus()
+      if (authMode === 'none' || user?.permissions.includes('settings') === true) return status
+      return {
+        ...status,
+        modelDir: undefined,
+        lanes: status.lanes?.map(
+          ({ modelDir: _path, runtime: _runtime, lastError: _error, blockedReason: _reason, ...publicLane }) => publicLane,
+        ),
+      }
+    }
+    if (segments[1] === 'main-gpu' && segments.length === 2 && method === 'POST') {
+      if (typeof body.allowed !== 'boolean') throw new InvalidRequestError('allowed must be a boolean')
+      return service.setEmbeddingMainGpuAllowed(body.allowed)
+    }
+    if (segments[1] === 'interactive' && segments.length === 2 && method === 'POST') {
+      if (typeof body.active !== 'boolean') throw new InvalidRequestError('active must be a boolean')
+      return body.active ? service.beginInteractiveEmbedding() : service.endInteractiveEmbedding()
+    }
+    return undefined
+  }
+
+  if (segments[0] === 'usage' && segments[1] === 'research-totals' && segments.length === 2 && method === 'GET') {
+    return service.researchJournal?.researchTotals() ?? []
+  }
+
   if (segments[0] === 'usage' && segments[1] === 'research' && segments.length === 2 && method === 'GET') {
     const requestedUserId = query.get('userId')
     const isAdmin = user?.permissions.includes('policy') === true || user?.permissions.includes('settings') === true
@@ -909,13 +936,25 @@ async function route(
         )
       }
       if (segments[2] === 'import-directory' && method === 'POST') {
-        return service.importDirectory({ baseId, path: typeof body.path === 'string' ? body.path : '' })
+        return service.importDirectory(
+          { baseId, path: typeof body.path === 'string' ? body.path : '' },
+          authMode !== 'none' ? (user ?? null) : undefined,
+        )
       }
       if (segments[2] === 'import-directory-tree' && method === 'POST') {
-        return service.importDirectoryTree(baseId, typeof body.path === 'string' ? body.path : '')
+        return service.importDirectoryTree(
+          baseId,
+          typeof body.path === 'string' ? body.path : '',
+          undefined,
+          authMode !== 'none' ? (user ?? null) : undefined,
+        )
       }
       if (segments[2] === 'import-path' && method === 'POST') {
-        return service.importFromPath(baseId, typeof body.path === 'string' ? body.path : '')
+        return service.importFromPath(
+          baseId,
+          typeof body.path === 'string' ? body.path : '',
+          authMode !== 'none' ? (user ?? null) : undefined,
+        )
       }
       if (segments[2] === 'source-path' && method === 'POST') {
         return service.setBaseSourcePath(
@@ -944,7 +983,7 @@ async function route(
               url: body.url,
               ...(typeof body.title === 'string' ? { title: body.title } : {}),
               ...(parentDirectoryId !== undefined ? { parentDirectoryId } : {}),
-            } satisfies ImportUrlRequest)
+            } satisfies ImportUrlRequest, searchSignal, authMode !== 'none' ? (user ?? null) : undefined)
             return redactDocumentResponse(added, user, authMode)
           }
           const request = body as Partial<AddTextDocumentRequest & AddFileDocumentRequest>
@@ -968,7 +1007,7 @@ async function route(
             title: typeof body.title === 'string' ? body.title : 'untitled',
             content: typeof body.content === 'string' ? body.content : '',
             ...(parentDirectoryId !== undefined ? { parentDirectoryId } : {}),
-          })
+          }, authMode !== 'none' ? (user ?? null) : undefined)
           return redactDocumentResponse(added, user, authMode)
         }
       }
@@ -1466,6 +1505,12 @@ function redactRescanSnapshot<T extends { active?: { lastPath?: string }; last?:
 function requiredPermission(method: string, segments: string[]): Permission | readonly Permission[] | undefined {
   const root = segments[0]
   if (root === 'admin') return 'policy'
+  if (root === 'usage' && segments[1] === 'research-totals') return ['settings', 'policy']
+  if (root === 'embeddings') {
+    if (segments[1] === 'status' && method === 'GET') return 'read'
+    if (segments[1] === 'interactive' && method === 'POST') return ['models', 'settings']
+    return 'settings'
+  }
   if (root === 'config' || root === 'processors' || root === 'sharepoint') return 'settings'
   if (root === 'import-directory') return ['sync', 'settings']
   if (root === 'reindex' || root === 'indexing-status') return 'sync'

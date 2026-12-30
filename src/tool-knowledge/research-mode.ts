@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
+import { splitChatReaderEnabled } from './chat-reader-admission.js'
 import { registerMath } from './research-math.js'
 
 const SHARED_READER_TOOLS = [
@@ -37,7 +38,7 @@ export function registerResearchMode(ctx: Context) {
     const path = req.url?.split('?')[0]
     if (req.method === 'GET' && path === '/api/knowledge/research-mode') {
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
-      res.end(JSON.stringify({ researchOnly }))
+      res.end(JSON.stringify({ researchOnly, ...(splitChatReaderEnabled() ? { chatReaders: true } : {}) }))
       return
     }
     if (!researchOnly || !path || !/^\/api\/session\/upload(?:File(?:Binary)?|Image(?:Stream)?)$/.test(path)) return next()

@@ -7,6 +7,8 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
+import { registerBridge } from '../bridge.js'
+import { splitChatReaderRequired } from './chat-reader-admission.js'
 import { registerToolAccess } from './tool-access.js'
 import { registerChatCitations } from './chat-citations.js'
 import { registerAutoRetrieve } from './auto-retrieve.js'
@@ -17,7 +19,7 @@ import { registerSearchTool } from './search-tool.js'
 import { registerLibraryTools } from './library-tools.js'
 import { registerDocumentTools } from './document-tools.js'
 import { registerPruneTool } from './prune-tool.js'
-import { registerIndexHost } from './index-host.js'
+import { indexHandler, registerIndexHost } from './index-host.js'
 
 export { knowledgeDestructiveApprovalReason } from './tool-access.js'
 export type { AnswerCheck, AnswerDecision, AnswerPrompt, GroundedAnswer } from './answer-check.js'
@@ -34,6 +36,15 @@ export { indexHandler, registerIndexHost } from './index-host.js'
 export const inject = ['knowledge', 'tools', 'systemPrompt']
 
 export function apply(ctx: Context): void {
+  registerIndexHost(ctx)
+  // Signed-in deployments share one model surface. Keep the standalone
+  // operator tools for trusted legacy profiles without reader delegation.
+  if (splitChatReaderRequired() || process.env.DSH_KNOWLEDGE_GROUNDED === '1') {
+    const origin = ctx.knowledge.citationOrigin()
+    if (!origin) throw new Error('A public Knowledge origin is required for reader chat.')
+    registerBridge(ctx, indexHandler(ctx), origin)
+    return
+  }
   registerResearchMode(ctx)
   registerToolAccess(ctx)
   registerChatCitations(ctx)
@@ -44,5 +55,4 @@ export function apply(ctx: Context): void {
   registerDocumentTools(ctx)
   registerPruneTool(ctx)
   registerAutoRetrieve(ctx)
-  registerIndexHost(ctx)
 }

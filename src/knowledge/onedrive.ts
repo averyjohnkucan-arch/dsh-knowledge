@@ -25,6 +25,7 @@ export function oneDriveConfig(): OAuthConfig | undefined {
 
 interface SourceHost {
   settings?(): OneDriveSettings
+  checkpoint?(baseId: string): Promise<void>
   bind(user: SessionUser, fingerprint: string, name: string, signal: AbortSignal): Promise<{ baseId: string; sourceId: string }>
   open(baseId: string, sourceId: string, user: SessionUser): Promise<{
     rows: readonly KnowledgeDocument[]
@@ -317,6 +318,8 @@ export class OneDriveConnector {
       const files = new Map(scan.files.map(file => [file.id, file]))
       for (const row of host.rows) {
         signal.throwIfAborted()
+        await this.host.checkpoint?.(binding.baseId)
+        signal.throwIfAborted()
         const file = files.get(row.sharePointItemId!)
         if (!file) {
           await host.remove(binding.baseId, row.id, signal)
@@ -326,6 +329,8 @@ export class OneDriveConnector {
         }
       }
       for (const file of files.values()) {
+        signal.throwIfAborted()
+        await this.host.checkpoint?.(binding.baseId)
         signal.throwIfAborted()
         const old = byId.get(file.id)
         if (old && sameFile(file, localFile(old)) && await host.healthy(old, signal)) { result.unchanged++; continue }

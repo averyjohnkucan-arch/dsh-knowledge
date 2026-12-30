@@ -5,6 +5,7 @@ import type { LaneResult, RetrievalDocumentFilter } from './chunkdb.js'
 import { DEFAULT_LOCAL_MODEL, embedTexts, embedWarmLocal, isLocalModelDownloaded } from './embed.js'
 import { embeddingBatchSize, isEmbeddingBatchLimitError, isEmbeddingOutOfMemory } from './embedding-batch.js'
 import { embeddingKey } from './embedding-key.js'
+import { embeddingKey as runtimeEmbeddingKey, type EmbeddingRuntime } from './embedding-runtime.js'
 import { expandMultiHop } from './multi-hop.js'
 import { LINK_POOL, pairQuestion, pairSelection } from './link-ranking.js'
 import { rankingIdentifiers } from './identifier.js'
@@ -122,6 +123,7 @@ export class KnowledgeSearch {
     private readonly getStore: () => Store,
     private readonly getConfigFor: (baseId?: string) => KnowledgeConfig,
     private readonly warn: (message: string) => void,
+    private readonly runtimeFor?: (config: KnowledgeConfig) => EmbeddingRuntime | undefined,
   ) {
     this.reranker = new SearchReranker(warn)
   }
@@ -173,8 +175,10 @@ export class KnowledgeSearch {
       return plan
     }
     plan.embedding = sources[0]
+    const activeRuntime = this.runtimeFor?.(plan.embedding)
     plan.vectorFilter = {
-      ...documentFilter, embeddingModel: embeddingKey(plan.embedding),
+      ...documentFilter,
+      embeddingModel: activeRuntime !== undefined ? runtimeEmbeddingKey(plan.embedding, activeRuntime) : embeddingKey(plan.embedding),
       ...(config.vectorIndex === 'int8' || config.vectorIndex === 'compact'
         ? { vectorMode: request.exactVector ? 'exact' : config.vectorIndex } : {}),
     }
@@ -847,6 +851,13 @@ export class KnowledgeSearch {
         const vectors = await embedWarmLocal(plan.warmLocalModel, [query], signal)
         this.checkInvocation(plan)
         return vectors?.[0]
+      }
+      const runtime = this.runtimeFor?.(config)
+      if (runtime !== undefined) {
+        const [vector] = await runtime.embed([query], 'query', signal)
+        throwIfAborted(signal)
+        this.checkInvocation(plan)
+        return vector
       }
       const [vector] = await embedTexts(
         config.embeddingProvider, config.embeddingBaseUrl, config.embeddingModel, config.embeddingApiKey, [query], signal,

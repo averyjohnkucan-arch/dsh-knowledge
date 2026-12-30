@@ -7,6 +7,8 @@ import { SEARCH_RENDER_MAX_TOKENS } from './render.js'
 import { Capacity, untilAbort } from '../knowledge/shared-work.js'
 import { modelSearchScope } from '../knowledge/search-scope.js'
 import { ResearchOutputLimit, researchRequest, runResearch, type Decide, type ResearchReport } from './research.js'
+import { ResearchScheduler } from './research-scheduler.js'
+import type { ResearchOutcome } from '../knowledge/research-journal.js'
 import { activityFor } from './research-activity.js'
 import { notConfirmed } from './research-credit.js'
 import { toolOutput } from './tool-schemas.js'
@@ -244,6 +246,7 @@ export async function confirmResearch(ctx: Context, agent: unknown, question: st
 
 export function registerResearchTool(ctx: Context): void {
   const capacity = new Capacity(2, 0, () => new Error('Two investigations are already active. Try again later.'))
+  const scheduler = new ResearchScheduler(Number(process.env.DSH_KNOWLEDGE_PLANNER_SLOTS ?? 2))
   const knowledge = ctx.knowledge
   const presence = knowledge.chatPresence
   ctx.on('agent/pre-step', async ({ agent, signal }, next) => {
@@ -345,9 +348,35 @@ export function registerResearchTool(ctx: Context): void {
       }
       const run = exec.agent && presence.research(exec.agent.id, harness ? config.researchDisconnectSeconds ?? 15 : undefined)
       const activity = activityFor(exec.agent?.session, exec.callId)
+      const journal = knowledge.researchJournal
+      const runId = run?.runId ?? createHash('sha256').update(JSON.stringify([exec.agent?.id, exec.callId])).digest('hex')
+      const owner = run?.userId() ?? 'local'
+      if (journal) {
+        try {
+          const fingerprint = createHash('sha256').update(JSON.stringify({ question: request.question, bases: request.bases })).digest('hex')
+          journal.admitResearchJob(
+            { id: runId, owner, fingerprint, deadline: Date.now() + 30 * 60_000 },
+            JSON.stringify({ question: request.question, placement: harness ? 'harness' : 'indexer' }),
+            Date.now(),
+            'confirm',
+          )
+        } catch { /* best-effort telemetry */ }
+      }
       let report: ResearchReport | undefined
       try {
-        const decide = route && llm ? modelDecisions(llm, route) : undefined
+        const baseDecide = route && llm ? modelDecisions(llm, route) : undefined
+        const decide: Decide | undefined = baseDecide
+          ? (turn, callSignal, onOutput, onUsage) => scheduler.request(
+            callSignal,
+            (stepSignal, sampleUsage) => baseDecide(turn, stepSignal, onOutput, usage => {
+              sampleUsage(usage)
+              onUsage?.(usage)
+            }),
+            sample => {
+              try { journal?.recordResearchCall(runId, sample) } catch { /* best-effort telemetry */ }
+            },
+          )
+          : undefined
         activity.progress(harness ? 'Planning in Harness…' : 'Planning on the indexing server…')
         report = await runResearch(knowledge, {
           question: args.question, baseIds, presence: harness ? run : undefined,
@@ -355,11 +384,25 @@ export function registerResearchTool(ctx: Context): void {
         }, decide)
         exec.signal.throwIfAborted()
         if (report.status === 'complete') {
-          const runId = run?.runId ?? createHash('sha256').update(JSON.stringify([exec.agent?.id, exec.callId])).digest('hex')
           report.usageRecorded = await knowledge.tryRecordResearch(runId, run?.userId() ?? null, exec.signal)
         }
         return toolOutput(activity.result(report))
-      } finally { release(); activity.end(report) }
+      } finally {
+        if (journal) {
+          const outcome: ResearchOutcome = report ? report.status : exec.signal.aborted ? 'cancelled' : 'unavailable'
+          try {
+            journal.saveResearchJob(
+              runId,
+              JSON.stringify({ status: outcome, findings: report?.findings.length ?? 0, gaps: report?.gaps.length ?? 0 }),
+              Date.now(),
+              outcome,
+              report?.steps.length ?? 0,
+            )
+          } catch { /* best-effort telemetry */ }
+        }
+        release()
+        activity.end(report)
+      }
     },
   }))
 }

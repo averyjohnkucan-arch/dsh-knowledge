@@ -10,7 +10,7 @@ import type { DocumentProcessingInfo, DocumentSourceSpan, MineruTier, ParsedAsse
 import type { MineruDeploymentPlan, MineruDeploymentStatus, MineruPythonDiscovery, MineruPythonEnvironment } from '../../knowledge/mineru-deployment-types.js'
 import type { DirectoryScanProgress, DirectoryScanSnapshot, SharePointResolvedDrive, SharePointSyncItem, SharePointSyncResult, SharePointSyncRun } from '../../knowledge/types.js'
 import type { OcrInstallState, OcrInstallStatus } from '../../knowledge/ocr3-installer.js'
-import type { ResearchPage } from '../../knowledge/research-work.js'
+import type { ResearchPage, ResearchTotals } from '../../knowledge/research-work.js'
 import type { OneDriveStatus, OneDriveSyncResult } from '../../knowledge/onedrive.js'
 export type { DirectoryScanProgress, DirectoryScanSnapshot, SharePointResolvedDrive, SharePointSyncItem, SharePointSyncResult, SharePointSyncRun, OneDriveStatus, OneDriveSyncResult }
 export type { OcrInstallState, OcrInstallStatus }
@@ -637,6 +637,10 @@ export class KnowledgeApi {
     const params = new URLSearchParams({ userId })
     if (before !== undefined) params.set('before', before)
     return this.call('GET', `/usage/research?${params.toString()}`, undefined, undefined, signal)
+  }
+
+  researchTotals(signal?: AbortSignal): Promise<ResearchTotals[]> {
+    return this.call('GET', '/usage/research-totals', undefined, undefined, signal)
   }
 
   authStatus(signal?: AbortSignal): Promise<AuthStatus> {

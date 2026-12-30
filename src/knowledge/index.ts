@@ -24,8 +24,8 @@ import { MineruDeployment } from './mineru-deployment.js'
 import type { DocumentEvidence, ProcessingProgress } from './processing-types.js'
 import { composeDocumentEvidence } from './evidence.js'
 import { BackgroundWork, IngestQueue, KeyedSerial } from './work-queue.js'
-import { ConflictError, DirectorySourceError, DocumentChangedError, ExportCancelledError, InvalidRequestError, NotFoundError } from './service-errors.js'
-export { ConflictError, DirectorySourceError, DocumentChangedError, ExportCancelledError, InvalidRequestError, NotFoundError } from './service-errors.js'
+import { ConflictError, DirectorySourceError, DocumentChangedError, EmbeddingDimensionError, ExportCancelledError, InvalidRequestError, NotFoundError } from './service-errors.js'
+export { ConflictError, DirectorySourceError, DocumentChangedError, EmbeddingDimensionError, ExportCancelledError, InvalidRequestError, NotFoundError } from './service-errors.js'
 import { MaintenanceReceipts } from './maintenance-receipts.js'
 import { ProcessingGate, ProcessingPausedError } from './processing-gate.js'
 export { ProcessingPausedError } from './processing-gate.js'
@@ -55,6 +55,11 @@ import { embeddingBatchSize, embedWithMemoryFallback, isEmbeddingBatchLimitError
 import { DirectorySyncScheduler } from './directory-sync-scheduler.js'
 import type { ConfigOverrides } from './domain.js'
 import { embeddingKey } from './embedding-key.js'
+import { embeddingKey as runtimeEmbeddingKey, fingerprintRuntime, hasValidEmbeddingNorm, runtimeSettings, type EmbeddingRuntime } from './embedding-runtime.js'
+import { runEmbeddingWindow } from './embedding-window.js'
+import { IgpuEmbedder, defaultIgpuWorkerPath, resolveIgpuModelDir, resolveIgpuPython } from './igpu-embed.js'
+import { MultiLaneEmbedder, cudaRuntime, resolveEmbeddingLaneDescriptors, type MultiLaneLaneStatus } from './multilane-embed.js'
+import { DOCUMENT_ROW_BYTES, estimateFileStorageBytes, estimatePathImportBytes, storedDocumentBytes } from './storage-estimate.js'
 import {
   DEFAULT_LOCAL_MODEL,
   disposeLocalModelWorker,
@@ -80,7 +85,7 @@ import { Ocr3Installer, type OcrInstallStatus, type OcrRemovalTarget } from './o
 import { OcrInstallError, resolveOcr3Root, setConfiguredOcr3Root } from './ocr3-release.js'
 import { ocrCpuLanguage, ocrSettings } from './ocr-fallback.js'
 import { resolveModelCacheDir } from './model-cache.js'
-import { beginOvisChange, disposeOvis, resetOvisInstallCache } from './ovis.js'
+import { beginOvisChange, disposeOvis, ocrIdleMs, releaseIdleOvisForEmbedding, resetOvisInstallCache, setOcrActivityListener, type OcrAllocation } from './ovis.js'
 export { setOcrGpuHandoffClaimer, type GpuHandoffClaimer } from './ovis.js'
 import { fetchUrlDocument } from './url-document.js'
 import { knowledgeRoute } from './http.js'
@@ -356,7 +361,14 @@ export class KnowledgeService extends Service {
     () => this.requireStore(),
     baseId => this.getConfigFor(baseId),
     message => this.warn(message),
+    config => this.acceleratorFor(config),
   )
+  private localEmbedder: MultiLaneEmbedder | IgpuEmbedder | undefined
+  private acceleratorBinding: EmbeddingRuntime | undefined
+  private mainGpuAllowed = true
+  private hardwareOcrActive = false
+  private hardwareOcrAllocation: OcrAllocation = 'cold'
+  private readonly activeInteractiveAgents = new Set<string>()
   private artifacts = new ArtifactRepository()
   private readonly processingQueue = new ProcessingQueue()
   private readonly processingProgress = new Map<string, ProcessingProgress>()
@@ -364,7 +376,7 @@ export class KnowledgeService extends Service {
   private readonly citationReadBytes = new Capacity(256 * 1024 * 1024, 32)
   private readonly citationViewer = new CitationViewer({
     shutdown: this.shutdown.signal,
-    processing: { paused: false, signal: this.shutdown.signal },
+    processing: this.processingGate,
     downloadSlots: this.downloadSlots,
     readBytes: this.citationReadBytes,
     store: () => this.requireStore(),
@@ -418,6 +430,7 @@ export class KnowledgeService extends Service {
           sharepointTenantId: current.sharepointTenantId,
         }
       },
+      checkpoint: baseId => this.processingGate.nextItem(baseId),
       bind: async (user, fingerprint, name, signal) => {
         signal.throwIfAborted()
         const store = this.requireStore()
@@ -427,6 +440,7 @@ export class KnowledgeService extends Service {
         if (existing?.config?.sharepoint?.driveId) {
           return { baseId: existing.id, sourceId: existing.config.sharepoint.driveId }
         }
+        this.checkUserStorageQuota(user, DOCUMENT_ROW_BYTES)
         const sourceId = delegatedSourceId()
         const created = await this.createBaseUnlocked({
           name,
@@ -452,6 +466,9 @@ export class KnowledgeService extends Service {
             if (doc.externalOriginal) return true
             if (doc.rawFilePath && store.raw) return (await store.raw.read(doc.rawFilePath)) !== null
             return doc.chunkCount > 0 || doc.rawText !== undefined
+          },
+          checkQuota: (additionalBytes: number) => {
+            this.checkUserStorageQuota(user, estimateFileStorageBytes(additionalBytes, this.getConfigFor(baseId).chunkSize))
           },
           ingest: input => this.ingestGraphItem(input, true),
           remove: async (_baseId, documentId) => { await this.deleteDocument(documentId) },
@@ -511,6 +528,7 @@ export class KnowledgeService extends Service {
       // A processor may have reached a worker between its first disposal and
       // the cancellation checkpoint. Close any such late worker as well.
       await Promise.allSettled([
+        this.disposeLocalEmbeddingWorkers(),
         disposeLocalModelWorker(), disposeLocalRerankProcess(), disposeGraphProcess(), disposePdfParseWorker(),
         disposeOcrWorker(), withNativeOwner(this[nativeOwner], disposeOvis), this.ocr3Installer.dispose(),
       ])
@@ -518,6 +536,13 @@ export class KnowledgeService extends Service {
     }, 'knowledge: close store')
     // Terminate the local-model inference worker on teardown so a loaded
     // ~600MB model can never outlive the plugin (Cherry: lifecycle-managed worker).
+    const stopOcrListener = setOcrActivityListener((active, allocation) => {
+      this.hardwareOcrActive = active
+      this.hardwareOcrAllocation = allocation
+      return this.setEmbeddingOcrActive(active, allocation)
+    })
+    this.ctx.effect(() => stopOcrListener, 'knowledge: detach OCR activity listener')
+    this.ctx.effect(() => () => this.disposeLocalEmbeddingWorkers(), 'knowledge: dispose local embedding pool')
     this.ctx.effect(() => () => disposeLocalModelWorker(), 'knowledge: dispose local model worker')
     this.ctx.effect(() => () => disposeLocalRerankProcess(), 'knowledge: dispose local rerank process')
     this.ctx.effect(() => () => disposeGraphProcess(), 'knowledge: dispose local graph process')
@@ -577,6 +602,9 @@ export class KnowledgeService extends Service {
     ocrSettings().ocrCpuLanguage = resolved.ocrCpuLanguage
     ocrSettings().ocrMinFreeGpuMiB = resolved.ocrMinFreeGpuMiB
     setOnnxCpuReserve(resolved.localEmbeddingCpuReserve)
+    await this.configureLocalEmbedding().catch(error => {
+      this.warn(`local accelerator embedding setup failed; using default local runtime: ${error instanceof Error ? error.message : String(error)}`)
+    })
     for (const source of store.listDocuments()) {
       if (source.sourceType === 'directory' && source.sourcePath !== undefined && source.parentDirectoryId === undefined
           && store.getBase(source.baseId) !== undefined) {
@@ -660,6 +688,7 @@ export class KnowledgeService extends Service {
   }
 
   private async refreshStaleUrls(): Promise<void> {
+    if (this.processingGate.paused) return
     const store = this.requireStore()
     const cutoffs = new Map<string, number>()
     const now = Date.now()
@@ -674,7 +703,7 @@ export class KnowledgeService extends Service {
       if (doc.sourceType === 'url' && doc.url && cutoff !== undefined && (doc.urlCheckedAt ?? doc.updatedAt ?? 0) < cutoff) stale.push(doc.id)
     }
     for (const id of stale) {
-      if (this.shutdown.signal.aborted) return
+      if (this.shutdown.signal.aborted || this.processingGate.paused) return
       try {
         const result = await this.refreshUrlDocument(id)
         if (result.changed) this.ctx.logger.info(`knowledge: URL auto-refreshed: ${result.title}`)
@@ -881,7 +910,37 @@ export class KnowledgeService extends Service {
   }
 
   syncOneDrive(user: SessionUser, signal: AbortSignal) {
+    this.assertProcessingAdmitted()
     return this.oneDrive.sync(user, signal)
+  }
+
+  /** Sum stored document bytes across all bases owned by `userId`. */
+  userStorageBytes(userId: string): number {
+    const store = this.requireStore()
+    let total = 0
+    for (const base of store.listBases()) {
+      if (base.config?.ownerId !== userId) continue
+      for (const doc of store.catalog.iterate(base.id)) {
+        total += storedDocumentBytes(doc.fileSize, doc.charCount, doc.chunkCount)
+      }
+    }
+    return total
+  }
+
+  /** Enforce `managed_user.storageLimitBytes` for non-admin accounts in auth modes. */
+  checkUserStorageQuota(actor: SessionUser | null | undefined, additionalBytes: number): void {
+    if (this.authMode === 'none' || !actor || actor.permissions.includes('settings')) return
+    if (!(additionalBytes > 0)) return
+    const limit = this.requireStore().managedUser(actor.id)?.storageLimitBytes
+    if (limit === undefined) return
+    const used = this.userStorageBytes(actor.id)
+    if (used + additionalBytes > limit) {
+      throw new AuthError(
+        413,
+        'storage_quota_exceeded',
+        `This account's storage limit (${limit} bytes) does not allow an estimated ${additionalBytes} more bytes (currently using ${used} bytes).`,
+      )
+    }
   }
 
   /** Synchronous visibility for ticketless model-facing tools (no browser session). */
@@ -1208,7 +1267,7 @@ export class KnowledgeService extends Service {
       && (config.sharepointClientSecret ?? '') !== ''
   }
 
-  private createGraphClient(): GraphClient {
+  private createGraphClient(options?: { beforeRequest?: () => Promise<void> }): GraphClient {
     const config = this.getConfig()
     return new GraphClient({
       tenantId: (config.sharepointTenantId ?? '').trim(),
@@ -1218,7 +1277,7 @@ export class KnowledgeService extends Service {
       ...(config.sharepointBaseUrl?.trim() ? { baseUrl: config.sharepointBaseUrl.trim() } : {}),
       ...(config.sharepointTokenUrl?.trim() ? { tokenUrl: config.sharepointTokenUrl.trim() } : {}),
       warn: message => this.ctx.logger.warn(message),
-    })
+    }, undefined, options?.beforeRequest)
   }
 
   async resolveSharePoint(target: string): Promise<SharePointResolvedDrive> {
@@ -1236,7 +1295,9 @@ export class KnowledgeService extends Service {
   }
 
   async syncSharePointBase(baseId: string): Promise<SharePointSyncResult> {
+    this.assertProcessingAdmitted()
     return this.sharepointSyncs.run(baseId, async () => {
+      this.assertProcessingAdmitted()
       const store = this.requireStore()
       const base = store.getBase(baseId)
       if (!base) throw new NotFoundError(`knowledge base not found: ${baseId}`)
@@ -1244,12 +1305,16 @@ export class KnowledgeService extends Service {
       if (!source) throw new ConflictError('Knowledge base is not backed by SharePoint/OneDrive')
       if (source.delegated) throw new ConflictError('Sync delegated OneDrive bases through the OneDrive connector')
       const driveId = source.driveId
-      const client = this.createGraphClient()
+      const client = this.createGraphClient({
+        beforeRequest: () => this.processingGate.wait(baseId, this.shutdown.signal),
+      })
       const runSync = (current: SharePointSource) => syncSharePoint({
         baseId,
         source: current,
         client,
         signal: this.shutdown.signal,
+        checkpoint: () => this.processingGate.nextItem(baseId),
+        processingEpoch: () => this.processingGate.signal,
         directorySids: this.authService.usesDirectorySids,
         host: {
           reconciledFiles: epoch => store.listDocuments(baseId)
@@ -1464,6 +1529,7 @@ export class KnowledgeService extends Service {
       bytes,
       config,
       artifacts: this.artifacts,
+      gate: this.processingGate,
       signal: input.signal ?? this.shutdown.signal,
     })
     let rawFilePath: string | undefined
@@ -1559,6 +1625,181 @@ export class KnowledgeService extends Service {
     this.ctx.logger.warn(`knowledge: ${message}`)
   }
 
+  // ── multi-lane local accelerator embedding runtime ────────────────────────
+
+  private acceleratorFor(config: KnowledgeConfig): EmbeddingRuntime | undefined {
+    if (config.embeddingProvider !== 'local' || (config.embeddingModel.trim() || DEFAULT_LOCAL_MODEL) !== DEFAULT_LOCAL_MODEL) return undefined
+    return this.acceleratorBinding?.settings === runtimeSettings(config) ? this.acceleratorBinding : undefined
+  }
+
+  embeddingStatus(): {
+    configured: string
+    layout: string
+    backend: string
+    modelDir?: string
+    device?: string
+    lastDevice?: string
+    lanes?: readonly MultiLaneLaneStatus[]
+    mainGpuAllowed?: boolean
+    texts?: number
+    throughput?: number
+  } {
+    const config = this.getConfig()
+    const configured = config.localEmbeddingDevice ?? 'auto'
+    const layout = config.localEmbeddingLanes ?? 'auto'
+    const backend = this.processingGate.paused ? 'paused'
+      : config.embeddingProvider !== 'local' ? config.embeddingProvider
+        : this.localEmbedder instanceof MultiLaneEmbedder ? 'pool'
+          : this.localEmbedder !== undefined ? 'openvino' : 'onnx'
+    return { ...this.localEmbedder?.status(), configured, layout, backend }
+  }
+
+  setEmbeddingMainGpuAllowed(allowed: boolean): { allowed: boolean; supported: boolean } {
+    if (!(this.localEmbedder instanceof MultiLaneEmbedder) || !this.localEmbedder.hasMainGpu) {
+      return { allowed: false, supported: false }
+    }
+    this.mainGpuAllowed = allowed
+    this.localEmbedder.setMainGpuAllowed(allowed)
+    return { allowed, supported: true }
+  }
+
+  setEmbeddingOcrActive(active: boolean, allocation: OcrAllocation = 'cold') {
+    if (this.localEmbedder instanceof MultiLaneEmbedder) {
+      return this.localEmbedder.setOcrActive(active, allocation)
+    }
+    return undefined
+  }
+
+  beginInteractiveEmbedding(agentId = 'service'): { paused: boolean } {
+    if (!this.activeInteractiveAgents.size && this.localEmbedder instanceof MultiLaneEmbedder) {
+      this.localEmbedder.preemptForInteractive()
+    }
+    this.activeInteractiveAgents.add(agentId)
+    return { paused: this.processingGate.paused || this.localEmbedder instanceof MultiLaneEmbedder }
+  }
+
+  endInteractiveEmbedding(agentId = 'service'): { resumed: boolean } {
+    if (!this.activeInteractiveAgents.delete(agentId)) return { resumed: false }
+    if (this.activeInteractiveAgents.size > 0 || !(this.localEmbedder instanceof MultiLaneEmbedder)) {
+      return { resumed: false }
+    }
+    this.localEmbedder.resumeAfterInteractive()
+    return { resumed: true }
+  }
+
+  private async disposeLocalEmbeddingWorkers(): Promise<boolean> {
+    const embedder = this.localEmbedder
+    if (embedder === undefined) return false
+    try {
+      await embedder.dispose()
+      if (this.localEmbedder === embedder) {
+        this.localEmbedder = undefined
+        this.acceleratorBinding = undefined
+      }
+    } catch (error) {
+      this.ctx.logger.warn(`knowledge: could not dispose the local embedding pool: ${error instanceof Error ? error.message : String(error)}`)
+      throw error
+    }
+    return true
+  }
+
+  private async prepareAcceleration(config: KnowledgeConfig) {
+    if (
+      config.embeddingProvider !== 'local'
+      || (config.embeddingModel.trim() || DEFAULT_LOCAL_MODEL) !== DEFAULT_LOCAL_MODEL
+      || config.localEmbeddingDevice === 'cpu'
+      || config.localEmbeddingDevice === undefined
+    ) {
+      return undefined
+    }
+    const lanes = (config.localEmbeddingLanes ?? 'auto').trim()
+    if (config.localEmbeddingDevice === 'auto' && lanes !== '') {
+      const resolved = resolveEmbeddingLaneDescriptors({
+        lanes,
+        cpuInstances: config.localEmbeddingCpuInstances,
+        cpuThreads: config.localEmbeddingCpuThreads ?? 4,
+        cpuReserve: config.localEmbeddingCpuReserve ?? 4,
+        mainGpu: config.localEmbeddingMainGpu !== false,
+      })
+      if (resolved.length === 0) throw new Error('localEmbeddingLanes resolved to zero enabled embedding lanes')
+    }
+    const modelDir = resolveIgpuModelDir(config.ovModelDir ?? '')
+    if (modelDir === undefined) {
+      this.ctx.logger.warn('knowledge: local OpenVINO embeddings requested but no model was found; using default local runtime')
+      return undefined
+    }
+    if (config.ovPython && config.ovPython !== this.baseConfig.ovPython) {
+      throw new Error('Configure ovPython in the host profile')
+    }
+    const python = resolveIgpuPython(config.ovPython ?? '')
+    if (python === '') {
+      this.ctx.logger.warn('knowledge: local OpenVINO embeddings requested but no trusted Python interpreter was found; using default local runtime')
+      return undefined
+    }
+    const workerPath = defaultIgpuWorkerPath()
+    const multi = config.localEmbeddingDevice === 'auto' && lanes !== ''
+    const cuda = multi && config.localEmbeddingMainGpu !== false ? cudaRuntime(workerPath) : undefined
+    const embedder = multi
+      ? new MultiLaneEmbedder({
+          python,
+          modelDir,
+          workerPath,
+          lanes,
+          cpuInstances: config.localEmbeddingCpuInstances,
+          cpuThreads: config.localEmbeddingCpuThreads ?? 4,
+          cpuReserve: config.localEmbeddingCpuReserve ?? 4,
+          mainGpu: config.localEmbeddingMainGpu !== false,
+          cuda,
+          mainGpuMinFreeMiB: config.localEmbeddingMainGpuMinFreeMiB ?? 2048,
+          releaseIdleOcr: ocrIdleMs() === 0 ? undefined
+            : needed => withNativeOwner(this[nativeOwner], () => releaseIdleOvisForEmbedding(needed)),
+          device: 'auto',
+          logger: this.ctx.logger,
+        })
+      : new IgpuEmbedder({
+          python,
+          modelDir,
+          workerPath,
+          device: config.localEmbeddingDevice,
+        })
+    const roots = new Set([modelDir])
+    const main = embedder instanceof MultiLaneEmbedder && embedder.hasMainGpu
+    if (main) {
+      roots.add(modelDir + '-int8').add(join(dirname(modelDir), 'model-int8'))
+      if (cuda) roots.add(cuda.modelDir)
+    }
+    const identity = await fingerprintRuntime(config, [...roots], false, this.shutdown.signal, main ? cuda?.modelDir : undefined)
+    if (!identity) throw new Error('Missing local accelerator model')
+    this.shutdown.signal.throwIfAborted()
+    return { embedder, identity }
+  }
+
+  private async configureLocalEmbedding(): Promise<void> {
+    const config = this.getConfig()
+    const prepared = await this.prepareAcceleration(config)
+    const previous = this.localEmbedder
+    if (previous && previous !== prepared?.embedder) {
+      await this.disposeLocalEmbeddingWorkers()
+    }
+    if (!prepared) {
+      this.localEmbedder = undefined
+      this.acceleratorBinding = undefined
+      return
+    }
+    this.localEmbedder = prepared.embedder
+    if (prepared.embedder instanceof MultiLaneEmbedder) {
+      if (!this.mainGpuAllowed) prepared.embedder.setMainGpuAllowed(false)
+      if (this.hardwareOcrActive) void prepared.embedder.setOcrActive(true, this.hardwareOcrAllocation)
+      if (this.activeInteractiveAgents.size > 0) prepared.embedder.preemptForInteractive()
+    }
+    this.acceleratorBinding = {
+      ...prepared.identity,
+      embed: (texts, priority, signal) => prepared.embedder instanceof MultiLaneEmbedder
+        ? prepared.embedder.embed(texts, priority, signal)
+        : prepared.embedder.embed(texts, signal),
+    }
+  }
+
   // ── operational controls: pause/resume, pipeline, notifications, export ────
 
   private processingState(): ProcessingState {
@@ -1567,6 +1808,7 @@ export class KnowledgeService extends Service {
 
   processingStatus(): ProcessingStatus {
     const jobs = [...this.jobs.values()]
+    const embStatus = this.embeddingStatus()
     return {
       ...this.processingState(),
       ...(this.exporting !== undefined ? { exporting: { ...this.exporting.progress } } : {}),
@@ -1575,6 +1817,26 @@ export class KnowledgeService extends Service {
         imports: jobs.filter(job => job.kind === 'directory' && !job.done && !job.cancelled).length,
         reindexes: jobs.filter(job => job.kind === 'reindex' && !job.done && !job.cancelled).length,
         documents: this.indexing.size,
+      },
+      embedding: {
+        configured: embStatus.configured,
+        workers: this.localEmbedder !== undefined,
+        ...(embStatus.lanes !== undefined ? {
+          lanes: embStatus.lanes.map(lane => ({
+            device: lane.device,
+            backend: lane.backend,
+            enabled: lane.enabled,
+            completed: lane.completed,
+            pending: lane.pending,
+            paused: lane.blockedReason !== undefined,
+            qualified: lane.qualified,
+            ...(lane.blockedReason !== undefined
+              ? { reason: lane.blockedReason }
+              : lane.lastError !== undefined
+                ? { reason: safeIndexingErrorMessage(lane.lastError).slice(0, 320) }
+                : {}),
+          })),
+        } : {}),
       },
     }
   }
@@ -1586,12 +1848,16 @@ export class KnowledgeService extends Service {
   private async releaseProcessing(): Promise<void> {
     this.processingPhase = 'draining'
     try {
+      await this.citationViewer.stopBackfill()
       const results = await Promise.allSettled([
+        this.disposeLocalEmbeddingWorkers(),
         disposeLocalModelWorker(),
         disposeLocalRerankProcess(),
         disposeGraphProcess(),
         disposePdfParseWorker(),
         disposeOcrWorker(),
+        withNativeOwner(this[nativeOwner], disposeOvis),
+        this.citationViewer.drainRecognition(),
         this.processingGate.drainParsers(),
         this.store?.drainCheckpoint?.(),
       ])
@@ -1631,6 +1897,7 @@ export class KnowledgeService extends Service {
       this.shutdown.signal.throwIfAborted()
       if (this.processingPhase !== 'released') await this.releaseProcessing()
       this.processingPhase = 'resuming'
+      await this.configureLocalEmbedding()
       const now = Date.now()
       const since = this.processingGate.pausedAt ?? now
       for (const job of this.jobs.values()) {
@@ -1975,6 +2242,9 @@ export class KnowledgeService extends Service {
           await this.resumeStore.forget(record.jobId)
           continue
         }
+        if (record.requiresAD === true && record.processingAsAdmin !== true && record.kind !== 'reindex') {
+          continue
+        }
         if (record.attempts >= MAX_RESUME_ATTEMPTS) {
           await this.resumeStore.markFailed(record.jobId, 'Automatic resume attempt limit reached.', 'terminal')
           continue
@@ -2034,7 +2304,14 @@ export class KnowledgeService extends Service {
         attemptStartedAt: Date.now(),
       }
       this.jobs.set(record.jobId, job)
-      await this.runReindexJob(record.jobId, record.baseId)
+      await this.runReindexJob(
+        record.jobId,
+        record.baseId,
+        undefined,
+        record.requiresAD !== true,
+        record.plan?.mode === 'damaged',
+        roots.length > 0 ? roots : undefined,
+      )
     }
   }
 
@@ -2281,6 +2558,7 @@ export class KnowledgeService extends Service {
       ocrSettings().ocrCpuLanguage = resolved.ocrCpuLanguage
       ocrSettings().ocrMinFreeGpuMiB = resolved.ocrMinFreeGpuMiB
       setOnnxCpuReserve(resolved.localEmbeddingCpuReserve)
+      await this.configureLocalEmbedding()
       for (const baseId of backfill) this.background.run('in-place embedding backfill', this.reindexBase(baseId))
       return resolved
     } finally {
@@ -2428,6 +2706,7 @@ export class KnowledgeService extends Service {
     actor?: SessionUser | null,
     signal?: AbortSignal,
   ): Promise<KnowledgeBase> {
+    this.assertProcessingAdmitted()
     return this.trackImport(() => this.restoreBaseContents(sourceBaseId, name, config, actor, signal))
   }
 
@@ -2466,6 +2745,8 @@ export class KnowledgeService extends Service {
       if (docs.some(doc => this.indexing.has(doc.id) || this.processingControllers.has(doc.id))) {
         throw new ConflictError('source is still being indexed; retry after processing completes')
       }
+      const restoreBytes = docs.reduce((sum, doc) => sum + storedDocumentBytes(doc.fileSize, doc.charCount, doc.chunkCount), 0)
+      this.checkUserStorageQuota(actor, restoreBytes)
       return { source: current, ordered: docs }
     })
     // A model change overrides only the selected fields, including an
@@ -2893,12 +3174,14 @@ export class KnowledgeService extends Service {
     }
   }
 
-  async addTextDocument(request: AddTextDocumentRequest): Promise<KnowledgeDocument> {
+  async addTextDocument(request: AddTextDocumentRequest, actor?: SessionUser | null): Promise<KnowledgeDocument> {
     this.shutdown.signal.throwIfAborted()
     this.assertProcessingAdmitted()
     const store = this.requireStore()
     if (store.getBase(request.baseId) === undefined) throw new Error(`knowledge base not found: ${request.baseId}`)
     if (request.content.trim().length === 0) throw new Error('document content is empty')
+    const delta = estimateFileStorageBytes(Buffer.byteLength(request.content, 'utf8'), this.getConfigFor(request.baseId).chunkSize)
+    this.checkUserStorageQuota(actor, delta)
     return this.trackImport(() => this.ingestDocument({
       baseId: request.baseId,
       title: request.title.trim(),
@@ -2975,6 +3258,12 @@ export class KnowledgeService extends Service {
         }
       }
       if (replacing && !request.contentBase64.trim()) throw new Error('replacement file content is required')
+      const incomingBytes = decodeBase64(request.contentBase64)
+      const incomingEstimate = estimateFileStorageBytes(incomingBytes.byteLength, this.getConfigFor(request.baseId).chunkSize)
+      const replacedBytes = replacing && store.getBase(request.baseId)?.config?.ownerId === actor?.id
+        ? storedDocumentBytes(replacing.fileSize, replacing.charCount, replacing.chunkCount)
+        : 0
+      this.checkUserStorageQuota(actor, Math.max(0, incomingEstimate - replacedBytes))
       let resolvedFileName = request.fileName
       let resolvedTitle = request.title?.trim() || replacing?.title || request.fileName
       if (conflictStrategyNow === 'rename' && existing) {
@@ -3013,7 +3302,7 @@ export class KnowledgeService extends Service {
       // it, and a crash before/during parse is recoverable from the file
       // instead of being a lost upload.
       const newRawFilePath = store.raw !== undefined
-        ? await store.raw.write(request.baseId, newDocId, safeRawExtension(resolvedFileName), decodeBase64(request.contentBase64))
+        ? await store.raw.write(request.baseId, newDocId, safeRawExtension(resolvedFileName), incomingBytes)
         : undefined
       try {
         this.shutdown.signal.throwIfAborted()
@@ -3211,6 +3500,12 @@ export class KnowledgeService extends Service {
       if (request.files.some(file => file.contentBase64 === undefined)) return { status: 'clean' }
     }
     const strategy = request.conflict === 'detect' ? 'rename' : request.conflict
+    if (actor) {
+      const fileSizes = request.files.map(file => decodeBase64(file.contentBase64 ?? '').byteLength)
+      const totalBytes = fileSizes.reduce((sum, size) => sum + size, 0)
+      const estimate = estimatePathImportBytes(request.files.length, totalBytes, this.getConfigFor(request.baseId).chunkSize, { fileBytes: fileSizes })
+      this.checkUserStorageQuota(actor, estimate)
+    }
     const accepted: Array<{ id: string; title: string; fileName: string; skipped?: boolean }> = []
     for (const file of request.files) {
       const doc = await this.addFileDocument({
@@ -3232,13 +3527,19 @@ export class KnowledgeService extends Service {
   }
 
   /** Start importing a local directory as a cancellable background job. */
-  async importDirectory(request: ImportDirectoryRequest): Promise<{ jobId: string; total: number }> {
+  async importDirectory(request: ImportDirectoryRequest, actor?: SessionUser | null): Promise<{ jobId: string; total: number }> {
     this.shutdown.signal.throwIfAborted()
     this.assertProcessingAdmitted()
     const store = this.requireStore()
     if (store.getBase(request.baseId) === undefined) throw new Error(`knowledge base not found: ${request.baseId}`)
     const files = await scanDirectory(request.path)
     this.shutdown.signal.throwIfAborted()
+    if (actor && this.authMode !== 'none' && !actor.permissions.includes('settings') && files.length > 0) {
+      const sizes = await Promise.all(files.map(file => stat(file).then(info => info.size).catch(() => 0)))
+      const totalBytes = sizes.reduce((sum, size) => sum + size, 0)
+      const estimate = estimatePathImportBytes(files.length, totalBytes, this.getConfigFor(request.baseId).chunkSize, { fileBytes: sizes })
+      this.checkUserStorageQuota(actor, estimate)
+    }
     const jobId = crypto.randomUUID()
     const now = Date.now()
     if (store.materialDirectory !== undefined && isAbsolute(request.path)) {
@@ -3259,7 +3560,7 @@ export class KnowledgeService extends Service {
       startedAt: now,
       attemptStartedAt: now,
     })
-    this.background.run('directory import job', this.runDirectoryImport(jobId, files))
+    this.background.run('directory import job', this.runDirectoryImport(jobId, files, actor))
     return { jobId, total: files.length }
   }
 
@@ -3279,10 +3580,11 @@ export class KnowledgeService extends Service {
     }
   }
 
-  private async runDirectoryImport(jobId: string, files: readonly string[]): Promise<void> {
+  private async runDirectoryImport(jobId: string, files: readonly string[], actor?: SessionUser | null): Promise<void> {
     const job = this.jobs.get(jobId)
     if (job === undefined) return
     await this.processingGate.withJob(job, async () => {
+      let quotaStopped = false
       try {
         for (const file of files) {
           if (job.cancelled) break
@@ -3294,14 +3596,27 @@ export class KnowledgeService extends Service {
           }
           job.current = file
           try {
+            if (actor && this.authMode !== 'none' && !actor.permissions.includes('settings')) {
+              const info = await stat(file).catch(() => undefined)
+              const estimate = estimateFileStorageBytes(info?.size ?? 0, this.getConfigFor(job.baseId).chunkSize)
+              this.checkUserStorageQuota(actor, estimate)
+            }
             await this.ingestPathFile(job.baseId, file, basename(file))
             job.imported += 1
           } catch (error) {
+            if (error instanceof AuthError && error.code === 'storage_quota_exceeded') {
+              quotaStopped = true
+              job.errors.push({ file, error: error.message })
+              if (this.store?.materialDirectory !== undefined) {
+                await this.resumeStore.markFailed(jobId, error.message, 'quota').catch(() => {})
+              }
+              break
+            }
             if (job.cancelled || this.shutdown.signal.aborted || this.deletingBases.has(job.baseId)) break
             job.errors.push({ file, error: error instanceof Error ? error.message : String(error) })
           }
         }
-        if (this.store?.materialDirectory !== undefined && !this.shutdown.signal.aborted) {
+        if (!quotaStopped && this.store?.materialDirectory !== undefined && !this.shutdown.signal.aborted) {
           await this.resumeStore.forget(jobId).catch(() => {})
         }
       } finally {
@@ -3345,8 +3660,18 @@ export class KnowledgeService extends Service {
     baseId: string,
     path: string,
     parentDirectoryId?: string,
+    actor?: SessionUser | null,
   ): Promise<DirectoryImportResult> {
     this.assertProcessingAdmitted()
+    if (actor && this.authMode !== 'none' && !actor.permissions.includes('settings')) {
+      const files = await scanDirectory(path).catch(() => [])
+      if (files.length > 0) {
+        const sizes = await Promise.all(files.map(file => stat(file).then(info => info.size).catch(() => 0)))
+        const totalBytes = sizes.reduce((sum, size) => sum + size, 0)
+        const estimate = estimatePathImportBytes(files.length, totalBytes, this.getConfigFor(baseId).chunkSize, { fileBytes: sizes })
+        this.checkUserStorageQuota(actor, estimate)
+      }
+    }
     return this.processingGate.withDirectory(baseId, () =>
       this.withDirectorySyncLock(baseId, () => this.importDirectoryTreeUnlocked(baseId, path, parentDirectoryId)),
     )
@@ -3490,7 +3815,7 @@ export class KnowledgeService extends Service {
    * validating that it exists first. Directories reuse the tree import, which
    * records `sourcePath` on every container so reindex rescans the disk.
    */
-  async importFromPath(baseId: string, path: string): Promise<PathImportResult> {
+  async importFromPath(baseId: string, path: string, actor?: SessionUser | null): Promise<PathImportResult> {
     this.assertProcessingAdmitted()
     const store = this.requireStore()
     if (store.getBase(baseId) === undefined) throw new Error(`knowledge base not found: ${baseId}`)
@@ -3504,7 +3829,7 @@ export class KnowledgeService extends Service {
       throw new Error(`path not found: ${trimmed}`)
     }
     if (st.isDirectory()) {
-      const result = await this.importDirectoryTree(baseId, trimmed)
+      const result = await this.importDirectoryTree(baseId, trimmed, undefined, actor)
       return {
         kind: 'directory',
         imported: result.imported,
@@ -3516,6 +3841,10 @@ export class KnowledgeService extends Service {
       }
     }
     if (st.isFile()) {
+      if (actor) {
+        const estimate = estimateFileStorageBytes(st.size, this.getConfigFor(baseId).chunkSize)
+        this.checkUserStorageQuota(actor, estimate)
+      }
       await this.importFileFromPath(baseId, trimmed)
       return { kind: 'file', imported: 1, errors: [] }
     }
@@ -3662,13 +3991,15 @@ export class KnowledgeService extends Service {
     }
   }
 
-  async addUrlDocument(request: ImportUrlRequest, signal?: AbortSignal): Promise<KnowledgeDocument> {
+  async addUrlDocument(request: ImportUrlRequest, signal?: AbortSignal, actor?: SessionUser | null): Promise<KnowledgeDocument> {
     this.assertProcessingAdmitted()
     this.assertDestination(request.baseId, request.parentDirectoryId)
     const docId = crypto.randomUUID()
     const result = await this.runUrlTask(docId, request.baseId, request.title ?? request.url, async taskSignal => {
       const active = signal ? AbortSignal.any([taskSignal, signal]) : taskSignal
       const extracted = await fetchUrlDocument(request.url, active)
+      const delta = estimateFileStorageBytes(Buffer.byteLength(extracted.text, 'utf8'), this.getConfigFor(request.baseId).chunkSize)
+      this.checkUserStorageQuota(actor, delta)
       const document = await this.ingestDocument({
         documentId: docId, baseId: request.baseId, sourceType: 'url', url: request.url,
         title: request.title?.trim() || extracted.title || request.url,
@@ -3682,6 +4013,7 @@ export class KnowledgeService extends Service {
 
   /** Publish changed URL content through the same generation journal as file rebuilds. */
   async refreshUrlDocument(id: string): Promise<{ changed: boolean; title: string; chunkCount: number }> {
+    this.assertProcessingAdmitted()
     const store = this.requireStore()
     const document = store.getDocument(id)
     if (document === undefined) throw new Error(`document not found: ${id}`)
@@ -4308,14 +4640,14 @@ export class KnowledgeService extends Service {
     const pending = this.directoryScans.get(document.id)
     if (pending !== undefined) return pending
     const items: DirectorySyncItem[] = []
-    const result = this.withDirectorySyncLock(document.baseId, async () => {
+    const result = this.processingGate.withDirectory(document.baseId, () => this.withDirectorySyncLock(document.baseId, async () => {
       const source = this.requireStore().getDocument(document.id)
       if (source === undefined) throw new NotFoundError('directory source no longer exists')
       this.assertSourceBindingReady(source)
       const sync = await this.syncDirectorySource(source, source.sourcePath!, 'synced', items, runId)
       const current = this.requireStore().getDocument(source.id) ?? source
       return { ...current, sync }
-    })
+    }))
     const scan = { runId, items, result }
     this.directoryScans.set(document.id, scan)
     const clear = (): void => { this.directoryScans.delete(document.id) }
@@ -4335,6 +4667,7 @@ export class KnowledgeService extends Service {
   }
 
   startDirectoryRescan(sourceId: string, runId?: string): DirectoryScanSnapshot {
+    this.assertProcessingAdmitted()
     const doc = this.requireStore().getDocument(sourceId)
     if (doc === undefined) throw new NotFoundError('directory source not found')
     if (doc.sourceType !== 'directory' || doc.sourcePath === undefined) {
@@ -4551,6 +4884,7 @@ export class KnowledgeService extends Service {
     // User-created/legacy children with no source path are
     // retained until a unique disk match lets the sync adopt them safely.
     for (const child of [...children]) {
+      await this.processingGate.nextItem(directory.baseId)
       const path = pendingPaths.get(child.id) ?? child.sourcePath
       if (!path) continue
       if (!this.sameSourcePath(dirname(path), diskPath)) {
@@ -4601,6 +4935,7 @@ export class KnowledgeService extends Service {
     for (const entry of entries) {
       if (kindConflicts.has(entry.name)) continue
       if (this.shutdown.signal.aborted) throw new Error('knowledge service is stopping')
+      await this.processingGate.nextItem(directory.baseId)
       this.assertIndexTargetAlive(directory.id, directory.baseId)
       const fullPath = join(diskPath, entry.name)
       const relativePath = this.relativeSourcePath(rootPath, fullPath)
@@ -4789,6 +5124,7 @@ export class KnowledgeService extends Service {
    *  drive) must not stop the remaining documents, exactly as the background job
    *  and the bulk endpoint already behave. */
   async reindexBase(baseId: string): Promise<{ reindexed: number; skipped: number; failed: number; items: DirectorySyncItem[] }> {
+    this.assertProcessingAdmitted()
     const store = this.requireStore()
     if (store.getBase(baseId) === undefined) throw new Error(`knowledge base not found: ${baseId}`)
     const ids = store.listDocuments(baseId).map(doc => doc.id)
@@ -6134,7 +6470,8 @@ export class KnowledgeService extends Service {
     if (config.embeddingProvider === 'none' || chunks.length === 0) {
       await guardedOnBatch?.([], true)
     } else {
-      const key = embeddingKey(config)
+      const accelerator = this.acceleratorFor(config)
+      const key = accelerator !== undefined ? runtimeEmbeddingKey(config, accelerator) : embeddingKey(config)
       const taskController = this.indexing.get(docId)?.controller
       this.indexing.set(docId, { baseId, title, phase: 'embedding', total: chunks.length, progress: 0, controller: taskController })
       try {
@@ -6178,32 +6515,28 @@ export class KnowledgeService extends Service {
         // persisted state — hash reuse re-embeds only the missing batches.
         // Bound the isolated local process's forward-pass memory as well as
         // honoring smaller user-configured batches.
-        let batchSize = embeddingBatchSize(config.embeddingProvider, config.embeddingBatchSize)
-        for (let i = 0; i < need.length;) {
-          const batch = need.slice(i, i + batchSize)
-          const batchTexts = needTexts.slice(i, i + batchSize)
-          // Cherry's job retry policy (3 attempts, exponential backoff): a
-          // transient provider/network failure retries the batch before the
-          // import degrades to lexical-only.
-          let vectors: number[][]
-          try {
-            vectors = await this.embedWithRetry(config, batchTexts, signal)
-          } catch (error) {
-            batchSize = this.reduceEmbeddingBatchSize(error, batch.length, signal)
-            continue
-          }
+        const batchSize = embeddingBatchSize(config.embeddingProvider, config.embeddingBatchSize)
+        const pooled = accelerator !== undefined && this.localEmbedder instanceof MultiLaneEmbedder
+        const window = pooled ? Math.max(1, Math.min(4, Math.floor(128 / batchSize))) : 1
+        let completed = 0
+        await runEmbeddingWindow(need.length, batchSize, window, async (start, end) => {
+          const batch = need.slice(start, end)
+          const batchTexts = needTexts.slice(start, end)
+          const vectors = await this.embedWithRetry(config, batchTexts, signal)
           // Same-width guarantee across the whole batch (a provider mixing
           // widths would poison every vector comparison in the store).
           if (vectors.length !== batch.length) throw new Error('embedding provider returned an incomplete batch')
           const widths = new Set(vectors.map(vector => vector.length))
           if (widths.size > 1) {
-            throw new Error(`embedding returned mixed vector dimensions: ${[...widths].join(', ')}`)
+            throw new EmbeddingDimensionError(`embedding returned mixed vector dimensions: ${[...widths].join(', ')}`)
           }
           const width = vectors[0]?.length ?? 0
-          if (width === 0) throw new Error('embedding returned empty vectors')
+          if (width === 0 || vectors.some(vector => !hasValidEmbeddingNorm(vector))) {
+            throw new Error('embedding returned empty or invalid vectors')
+          }
           if (storedDimension !== undefined && storedDimension !== width) {
             embeddingErrorCode = 'dimension_mismatch'
-            throw new Error(`embedding vector dimension ${width} does not match the ${storedDimension} already stored for model "${key}" — switch back or reindex the base`)
+            throw new EmbeddingDimensionError(`embedding vector dimension ${width} does not match the ${storedDimension} already stored for model "${key}" — switch back or reindex the base`)
           }
           storedDimension = width
           const done: KnowledgeChunk[] = []
@@ -6213,9 +6546,9 @@ export class KnowledgeService extends Service {
             done.push(chunks[index])
           }
           if (guardedOnBatch !== undefined) await guardedOnBatch(done)
-          this.indexing.set(docId, { baseId, title, phase: 'embedding', total: chunks.length, progress: Math.round((chunks.length - need.length + i + batch.length) / chunks.length * 100), controller: taskController })
-          i += batch.length
-        }
+          completed += batch.length
+          this.indexing.set(docId, { baseId, title, phase: 'embedding', total: chunks.length, progress: Math.round((chunks.length - need.length + completed) / chunks.length * 100), controller: taskController })
+        }, (error, count) => this.reduceEmbeddingBatchSize(error, count, signal))
       } catch (error) {
         signal?.throwIfAborted()
         if (isMetadataWriteFailure(error)) throw error
@@ -6276,6 +6609,10 @@ export class KnowledgeService extends Service {
     )
     if (config.embeddingProvider !== 'local') {
       return this.processingGate.once(undefined, signal, owner => runEmbed(texts, owner))
+    }
+    const accelerator = this.acceleratorFor(config)
+    if (accelerator !== undefined) {
+      return this.processingGate.run(undefined, signal, attempt => accelerator.embed(texts, 'bulk', attempt))
     }
     return this.processingGate.run(undefined, signal, attempt => {
       const model = config.embeddingModel.trim() || DEFAULT_LOCAL_MODEL
