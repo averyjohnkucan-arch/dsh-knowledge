@@ -1195,7 +1195,7 @@ function KnowledgeWorkspace(props: {
       await run(() => requestDirectoryRescan(doc))
       return
     }
-    const effectiveMode = !canConfigure && doc.sourceType === 'directory' && isBound && mode === undefined
+    const effectiveMode = !canConfigure && isBound && mode === undefined
       ? 'reparse'
       : mode
     // Optimistic: mark the folder and its WHOLE subtree (all nesting levels)

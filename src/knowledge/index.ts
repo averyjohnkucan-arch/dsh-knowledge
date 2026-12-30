@@ -371,9 +371,9 @@ export class KnowledgeService extends Service {
     storedText: doc => Promise.resolve(this.storedText(doc)),
     loadProjection: (...args) => this.artifacts.load(...args),
     chunkSeparator: id => this.getConfigFor(id).chunkSeparator,
-    readRaw: (id, signal) => {
+    readRaw: (id, signal, size) => {
       signal.throwIfAborted()
-      return this.getRawFile(id)
+      return this.loadRawFileBytes(id, signal, { maxBytes: size })
     },
     warn: message => this.warn(message),
   })
@@ -835,8 +835,17 @@ export class KnowledgeService extends Service {
     return this.authService.logout(token)
   }
 
+  /** True when durable storage failed to open or is not currently mounted. */
+  get storageUnavailable(): boolean {
+    return this.storageError !== undefined || this.store === undefined
+  }
+
   setAdminPassword(password: string, actor?: SessionUser, setupToken?: string): Promise<SessionUser> {
     return this.authService.setAdminPassword(password, actor, setupToken)
+  }
+
+  bootstrapSetupToken(): string | undefined {
+    return this.authService.bootstrapToken()
   }
 
   requirePermission(req: { headers: { cookie?: string } }, permission: Permission): SessionUser {
@@ -1064,13 +1073,22 @@ export class KnowledgeService extends Service {
     return detail
   }
 
-  async getRawFileFor(user: SessionUser | undefined, id: string, signal?: AbortSignal) {
-    if (!await this.canAccessDocument(user, id, signal, true)) throw new NotFoundError(`document not found: ${id}`)
+  private async loadRawFileBytes(
+    id: string,
+    signal?: AbortSignal,
+    options: { maxBytes?: number; checkAccess?: (effectiveSignal: AbortSignal) => Promise<void> } = {},
+  ): Promise<{ bytes: Uint8Array; fileName: string; mimeType?: string } | undefined> {
     const store = this.requireStore()
     const doc = store.getDocument(id)
     if (!doc) return undefined
-    if (!doc.externalOriginal) return this.getRawFile(id)
+    if (!doc.externalOriginal) {
+      const raw = await this.getRawFile(id)
+      if (!raw) return undefined
+      if (options.maxBytes !== undefined && raw.bytes.byteLength > options.maxBytes) return undefined
+      return raw
+    }
     if (!doc.sharePointDriveId || !doc.sharePointItemId) return undefined
+    if (options.maxBytes !== undefined && doc.fileSize !== undefined && doc.fileSize > options.maxBytes) return undefined
     const base = store.getBase(doc.baseId)
     if (!base?.config?.sharepoint) return undefined
     const effectiveSignal = signal ? AbortSignal.any([this.shutdown.signal, signal]) : this.shutdown.signal
@@ -1095,18 +1113,28 @@ export class KnowledgeService extends Service {
         cap,
         effectiveSignal,
         async () => {
-          if (!await this.canAccessDocument(user, id, effectiveSignal, true)) {
-            throw new NotFoundError(`document not found: ${id}`)
-          }
+          if (options.checkAccess) await options.checkAccess(effectiveSignal)
         },
         fetchBytes,
       )
       : await fetchBytes()
+    if (options.maxBytes !== undefined && bytes.byteLength > options.maxBytes) return undefined
     return {
       bytes,
       fileName: doc.fileName ?? doc.title,
       mimeType: doc.mimeType,
     }
+  }
+
+  async getRawFileFor(user: SessionUser | undefined, id: string, signal?: AbortSignal) {
+    if (!await this.canAccessDocument(user, id, signal, true)) throw new NotFoundError(`document not found: ${id}`)
+    return this.loadRawFileBytes(id, signal, {
+      checkAccess: async effectiveSignal => {
+        if (!await this.canAccessDocument(user, id, effectiveSignal, true)) {
+          throw new NotFoundError(`document not found: ${id}`)
+        }
+      },
+    })
   }
 
   async searchFor(user: SessionUser | undefined, request: SearchRequest, execution: SearchExecutionOptions = {}): Promise<SearchResult> {
@@ -1744,6 +1772,19 @@ export class KnowledgeService extends Service {
     if (allowed.size !== subtreeIds.size) {
       throw new AuthError(403, 'forbidden', 'Full access to every document in this directory subtree is required.')
     }
+  }
+
+  /** True if any document in `ids` or any descendant is bound to a host filesystem path. */
+  hasBoundSourceInSubtree(ids: readonly string[]): boolean {
+    const store = this.requireStore()
+    for (const id of ids) {
+      const doc = store.getDocument(id)
+      if (!doc) continue
+      for (const node of this.documentTree(doc)) {
+        if (node.sourcePath !== undefined) return true
+      }
+    }
+    return false
   }
 
   /** True if any document in `ids` or any descendant directory is bound to a host filesystem path. */
@@ -3758,16 +3799,17 @@ export class KnowledgeService extends Service {
     })
   }
 
-  async reindexDocument(id: string, options: { mode?: 'reparse' | 'rechunk'; strictSource?: boolean } = {}): Promise<ReindexDocumentResult> {
+  async reindexDocument(id: string, options: { mode?: 'reparse' | 'rechunk'; strictSource?: boolean; allowHostSource?: boolean } = {}): Promise<ReindexDocumentResult> {
     this.assertProcessingAdmitted()
     return this.trackImport(() => this.reindexTarget(id, options))
   }
 
-  private async reindexTarget(id: string, options: { mode?: 'reparse' | 'rechunk'; strictSource?: boolean }): Promise<ReindexDocumentResult> {
+  private async reindexTarget(id: string, options: { mode?: 'reparse' | 'rechunk'; strictSource?: boolean; allowHostSource?: boolean }): Promise<ReindexDocumentResult> {
     const store = this.requireStore()
     const document = store.getDocument(id)
     if (document === undefined) throw new Error(`document not found: ${id}`)
-    if (options.mode !== 'rechunk') this.assertSourceBindingReady(document)
+    const allowHostSource = options.allowHostSource !== false
+    if (options.mode !== 'rechunk' && allowHostSource) this.assertSourceBindingReady(document)
     // A directory container has no content of its own: reindexing it means
     // reindexing its whole subtree (Cherry's reindex-subtree semantics).
     // In-flight leaves are skipped (Cherry's REINDEX_ALLOWED_STATUSES), not
@@ -3779,6 +3821,9 @@ export class KnowledgeService extends Service {
       // everything else is re-chunked/re-embedded. Legacy containers without
       // a source path fall back to re-indexing the existing children only.
       if (document.sourcePath !== undefined && options.mode === undefined) {
+        if (!allowHostSource) {
+          throw new AuthError(403, 'forbidden', 'Host filesystem directory rescan requires the settings permission')
+        }
         return this.rescanDirectory(document).result
       }
       // One bad leaf must not abort the rest of the subtree (Cherry's
@@ -3815,7 +3860,7 @@ export class KnowledgeService extends Service {
   }
 
   private async rebuildLeaf(document: KnowledgeDocument, options: {
-    mode?: 'reparse' | 'rechunk'; strictSource?: boolean; bindPath?: string
+    mode?: 'reparse' | 'rechunk'; strictSource?: boolean; bindPath?: string; allowHostSource?: boolean
   }): Promise<KnowledgeDocument> {
     const store = this.requireStore()
     const id = document.id
@@ -3846,7 +3891,7 @@ export class KnowledgeService extends Service {
         // Validate against the proposed path, but only publish the binding
         // together with the successfully parsed replacement generation.
         const source = options.bindPath ? { ...document, sourcePath: options.bindPath } : document
-        rebuilt = await this.sourceTextOf(source, controller.signal, options.strictSource)
+        rebuilt = await this.sourceTextOf(source, controller.signal, options.strictSource, options.allowHostSource !== false)
         if (options.bindPath) rebuilt.bindPath = options.bindPath
       }
       return await this.commitRebuiltDocument(document, rebuilt, controller.signal)
@@ -4023,7 +4068,12 @@ export class KnowledgeService extends Service {
    *  (parsed through the base's configured processor: MinerU first when set),
    *  then persisted text, then reconstructed chunks are used. Returns the rebuilt
    *  text and, when the raw copy was refreshed, its new base-relative path. */
-  private async sourceTextOf(document: KnowledgeDocument, signal?: AbortSignal, strictSource = false): Promise<RebuiltSource> {
+  private async sourceTextOf(
+    document: KnowledgeDocument,
+    signal?: AbortSignal,
+    strictSource = false,
+    allowHostSource = true,
+  ): Promise<RebuiltSource> {
     const store = this.requireStore()
     const sourceFailures: string[] = []
     let failedLiveSourceBytes: Uint8Array | undefined
@@ -4032,7 +4082,7 @@ export class KnowledgeService extends Service {
     // that path so edits and a repointed source (setBaseSourcePath) are actually
     // applied — the old behavior rebuilt only from the persisted raw copy and
     // ignored sourcePath. An unreadable path falls through to the stored copy.
-    if (document.sourceType === 'file' && document.sourcePath !== undefined) {
+    if (allowHostSource && document.sourceType === 'file' && document.sourcePath !== undefined) {
       try {
         const buffer = await readFile(document.sourcePath)
         if (strictSource && buffer.byteLength === 0) throw new Error('source file is empty')
@@ -4675,6 +4725,7 @@ export class KnowledgeService extends Service {
     actor?: SessionUser | null,
     signal?: AbortSignal,
     mode?: 'reparse' | 'rechunk',
+    allowHostSource = true,
   ): Promise<{ jobId: string; total: number; documentTotal: number }> {
     this.assertProcessingAdmitted()
     const store = this.requireStore()
@@ -4683,9 +4734,9 @@ export class KnowledgeService extends Service {
       await this.assertFullBaseAccess(actor, baseId, signal)
     }
     const documents = store.listDocuments(baseId)
-    if (this.authMode !== 'none' && mode === undefined && actor !== undefined && actor?.permissions.includes('settings') !== true
-      && documents.some(doc => doc.sourceType === 'directory' && doc.sourcePath !== undefined)) {
-      throw new AuthError(403, 'forbidden', 'Host filesystem directory rescan requires the settings permission')
+    const effectiveAllowHostSource = allowHostSource && (this.authMode === 'none' || actor === undefined || actor?.permissions.includes('settings') === true)
+    if (!effectiveAllowHostSource && mode === undefined && documents.some(doc => doc.sourcePath !== undefined)) {
+      throw new AuthError(403, 'forbidden', 'Host filesystem rescan requires the settings permission')
     }
     const roots = this.outermostSelectedIds(documents.map(document => document.id))
     const jobId = crypto.randomUUID()
@@ -4705,7 +4756,7 @@ export class KnowledgeService extends Service {
       startedAt: now,
       attemptStartedAt: now,
     })
-    this.background.run('reindex job', this.runReindexJob(jobId, baseId, mode))
+    this.background.run('reindex job', this.runReindexJob(jobId, baseId, mode, effectiveAllowHostSource))
     return { jobId, total: roots.length, documentTotal: documents.length }
   }
 
@@ -4722,7 +4773,12 @@ export class KnowledgeService extends Service {
     }
   }
 
-  private async runReindexJob(jobId: string, baseId: string, mode?: 'reparse' | 'rechunk'): Promise<void> {
+  private async runReindexJob(
+    jobId: string,
+    baseId: string,
+    mode?: 'reparse' | 'rechunk',
+    allowHostSource = true,
+  ): Promise<void> {
     const job = this.jobs.get(jobId)
     if (job === undefined) return
     const store = this.requireStore()
@@ -4751,7 +4807,7 @@ export class KnowledgeService extends Service {
             continue
           }
           try {
-            await this.reindexTarget(doc.id, mode !== undefined ? { mode } : {})
+            await this.reindexTarget(doc.id, { ...(mode !== undefined ? { mode } : {}), allowHostSource })
             job.imported += 1
           } catch (error) {
             if (job.cancelled || this.shutdown.signal.aborted || this.deletingBases.has(baseId)) break
@@ -4767,7 +4823,7 @@ export class KnowledgeService extends Service {
 
   async reindexDocuments(
     ids: readonly string[],
-    options?: { mode?: 'reparse' | 'rechunk' },
+    options?: { mode?: 'reparse' | 'rechunk'; allowHostSource?: boolean },
   ): Promise<ReindexDocumentsResult> {
     this.assertProcessingAdmitted()
     const store = this.requireStore()

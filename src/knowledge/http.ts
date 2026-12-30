@@ -855,11 +855,13 @@ async function route(
         if (body.mode !== undefined && body.mode !== 'reparse' && body.mode !== 'rechunk') {
           throw new InvalidRequestError('mode must be reparse or rechunk')
         }
+        const allowHostSource = authMode === 'none' || user?.permissions.includes('settings') === true
         return service.startReindexBase(
           baseId,
           authMode !== 'none' ? (user ?? null) : undefined,
           searchSignal,
           body.mode as 'reparse' | 'rechunk' | undefined,
+          allowHostSource,
         )
       }
       if (segments[2] === 'files-batch' && method === 'POST') {
@@ -995,13 +997,17 @@ async function route(
         throw new InvalidRequestError('mode must be reparse or rechunk')
       }
       const mode = body.mode as 'reparse' | 'rechunk' | undefined
+      const allowHostSource = authMode === 'none' || user?.permissions.includes('settings') === true
       if (authMode !== 'none') {
         await service.assertSubtreeAccess(user, ids, searchSignal)
-        if (mode === undefined && user?.permissions.includes('settings') !== true && service.hasBoundDirectoryInSubtree(ids)) {
-          throw new AuthError(403, 'forbidden', 'Host filesystem directory rescan requires the settings permission')
+        if (mode === undefined && !allowHostSource && service.hasBoundSourceInSubtree(ids)) {
+          throw new AuthError(403, 'forbidden', 'Host filesystem rescan requires the settings permission')
         }
       }
-      const result = await service.reindexDocuments(ids, mode !== undefined ? { mode } : undefined)
+      const result = await service.reindexDocuments(ids, {
+        ...(mode !== undefined ? { mode } : {}),
+        allowHostSource,
+      })
       if (authMode !== 'none' && user?.permissions.includes('settings') !== true) {
         return {
           ...result,
@@ -1084,14 +1090,17 @@ async function route(
       }
       if (segments[2] === 'reindex' && method === 'POST') {
         if (body.mode !== undefined && body.mode !== 'reparse' && body.mode !== 'rechunk') throw new InvalidRequestError('mode must be reparse or rechunk')
+        const allowHostSource = authMode === 'none' || user?.permissions.includes('settings') === true
         if (authMode !== 'none') {
           await service.assertSubtreeAccess(user, [documentId], searchSignal)
-          if (body.mode === undefined && user?.permissions.includes('settings') !== true
-            && service.hasBoundDirectoryInSubtree([documentId])) {
-            throw new AuthError(403, 'forbidden', 'Host filesystem directory rescan requires the settings permission')
+          if (body.mode === undefined && !allowHostSource && service.hasBoundSourceInSubtree([documentId])) {
+            throw new AuthError(403, 'forbidden', 'Host filesystem rescan requires the settings permission')
           }
         }
-        const reindexed = await service.reindexDocument(documentId, { mode: body.mode as 'reparse' | 'rechunk' | undefined })
+        const reindexed = await service.reindexDocument(documentId, {
+          ...(body.mode !== undefined ? { mode: body.mode as 'reparse' | 'rechunk' } : {}),
+          allowHostSource,
+        })
         return redactDocumentResponse(reindexed, user, authMode)
       }
       if (segments[2] === 'sync-settings' && method === 'PUT') {

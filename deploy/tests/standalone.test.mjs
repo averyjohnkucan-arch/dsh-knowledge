@@ -199,7 +199,7 @@ test('Real mTLS bridge retrieval, indexer planner research, and infrastructure p
   assert.equal(steps, 2)
 })
 
-test('first-run setup is visible only at the local operator terminal', async () => {
+test('first-run setup is visible only at the local operator terminal', async (t) => {
   const local = { authMode: 'local', bootstrapSetupToken: () => 'fixture-only' }
   let message = ''
   const write = (line) => {
@@ -213,6 +213,24 @@ test('first-run setup is visible only at the local operator terminal', async () 
   message = ''
   firstRunNotice({ ...local, bootstrapSetupToken: () => undefined }, { write, isTTY: true })
   assert.equal(message, '')
+
+  // Real standalone server in authMode: 'local' exposes bootstrapSetupToken() and storageUnavailable:
+  const { home } = await testHome(t, 'kb-local-bootstrap-')
+  const instance = await start({ home, port: 0, knowledge: { authMode: 'local' } })
+  try {
+    assert.equal(instance.service.storageUnavailable, false)
+    const token = instance.service.bootstrapSetupToken()
+    assert.equal(typeof token, 'string')
+    assert.ok(token.length >= 16)
+    message = ''
+    firstRunNotice(instance.service, { write, isTTY: false })
+    assert.ok(!message.includes(token))
+    message = ''
+    firstRunNotice(instance.service, { write, isTTY: true })
+    assert.ok(message.includes(token))
+  } finally {
+    await instance.close()
+  }
 })
 
 test('startup warms only enabled local encoders through the unmetered path', async () => {

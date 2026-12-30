@@ -1285,8 +1285,10 @@ describe('Audit #4A regressions: server-path perms, sourcePath/job redaction, mu
     expect((await call('POST', `/bases/${base.id}/import-directory-tree`, { cookie: bob.cookie, body: { path: '/etc' } })).status).toBe(403)
     expect((await call('POST', `/bases/${base.id}/import-path`, { cookie: bob.cookie, body: { path: '/etc/hosts' } })).status).toBe(403)
     expect((await call('POST', `/bases/${base.id}/source-path`, { cookie: bob.cookie, body: { sourceId: dir.id, path: '/etc' } })).status).toBe(403)
-    // #1: 'sync' user CAN still call /documents/:id/reindex (non-403):
-    expect((await call('POST', `/documents/${doc.id}/reindex`, { cookie: bob.cookie, body: {} })).status).toBe(200)
+    // #1: 'sync' user CAN still call /documents/:id/reindex with mode=reparse (non-403),
+    // while mode-less reindex on a bound file is blocked with 403 (Audit #7A #3):
+    expect((await call('POST', `/documents/${doc.id}/reindex`, { cookie: bob.cookie, body: {} })).status).toBe(403)
+    expect((await call('POST', `/documents/${doc.id}/reindex`, { cookie: bob.cookie, body: { mode: 'reparse' } })).status).toBe(200)
 
     // #1 & #2: GET /bases redacts sourcePath AND BaseSourceInfo.text while preserving bound: true:
     const bobBases = await call<Array<{ id: string; sourceInfo?: Array<{ text: string; sourcePath?: string; bound?: boolean }> }>>(
@@ -1938,6 +1940,168 @@ describe('Audit #6A regressions: index-host read, base/bulk reindex modes, sync-
       void child
     } finally {
       scansMap.delete(dir.id)
+    }
+  })
+})
+
+describe('Audit #7A regressions: bootstrapSetupToken, storageUnavailable, allowHostSource, externalOriginal citations (#1-#4)', () => {
+  it('exposes bootstrapSetupToken() in local authMode and accurate storageUnavailable getter (#1, #2)', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'kb-audit-7a-local-'))
+    cleanups.push(() => rm(root, { recursive: true, force: true }))
+    const ctx = new Context()
+    ctx.provide('webServer', { host: '127.0.0.1', register: () => () => {} })
+    ctx.provide('storageDomain', { open: async () => fakeDomain() })
+    const fiber = await ctx.plugin(KnowledgeService, {
+      ...Config({} as Config),
+      embeddingProvider: 'none',
+      embeddingModel: '',
+      chunkStorePath: join(root, 'chunks.sqlite'),
+      authMode: 'local',
+    })
+    cleanups.push(() => fiber.dispose())
+    const service = ctx.get('knowledge') as KnowledgeService
+    await service.whenReady()
+
+    // #1: bootstrapSetupToken returns the real local first-run token:
+    const token = service.bootstrapSetupToken()
+    expect(typeof token).toBe('string')
+    expect(token!.length).toBeGreaterThanOrEqual(16)
+
+    // #2: storageUnavailable is false when store is ready, true when storageError or missing store:
+    expect(service.storageUnavailable).toBe(false)
+    ;(service as unknown as { storageError?: Error }).storageError = new Error('disk fault')
+    expect(service.storageUnavailable).toBe(true)
+    ;(service as unknown as { storageError?: Error }).storageError = undefined
+    expect(service.storageUnavailable).toBe(false)
+    const savedStore = (service as unknown as { store?: unknown }).store
+    ;(service as unknown as { store?: unknown }).store = undefined
+    expect(service.storageUnavailable).toBe(true)
+    ;(service as unknown as { store?: unknown }).store = savedStore
+  })
+
+  it('prevents sync-only reindex from reading live host sourcePath, avoids 409 on repointed parents, and never leaks sourcePath in errors (#3)', async () => {
+    const { root, service, call, login } = await startAdFixture()
+    const shared = await service.createBase({ name: 'SharedFiles', config: { shared: true } })
+    const parentDir = await service.createDirectory(shared.id, 'RepointedParent')
+    const hostFile = join(root, 'secret-host-dir', 'live-note.txt')
+    await import('node:fs/promises').then(fs => fs.mkdir(join(root, 'secret-host-dir'), { recursive: true }))
+    await writeFile(hostFile, 'LIVE HOST SECRET CONTENT AFTER EDIT', 'utf8')
+
+    const doc = await service.addTextDocument({
+      baseId: shared.id,
+      title: 'live-note.txt',
+      content: 'STORED SNAPSHOT CONTENT ONLY',
+      parentDirectoryId: parentDir.id,
+    })
+    const emptyBoundDoc = await service.addTextDocument({
+      baseId: shared.id,
+      title: 'empty-bound.txt',
+      content: 'placeholder',
+    })
+    const store = (service as unknown as { store: import('../src/knowledge/store.js').Store }).store
+    // Mark parent as relocatingSource (repointed) and bind doc to live hostFile:
+    await store.putDocument({ ...store.getDocument(parentDir.id)!, sourcePath: join(root, 'secret-host-dir'), relocatingSource: true })
+    await store.putDocument({ ...store.getDocument(doc.id)!, sourceType: 'file', fileName: 'live-note.txt', sourcePath: hostFile })
+    await store.putDocument({ ...store.getDocument(emptyBoundDoc.id)!, sourceType: 'file', fileName: 'empty-bound.txt', sourcePath: join(root, 'secret-host-dir', 'missing-secret.txt'), rawText: '' })
+    await store.deleteChunks(emptyBoundDoc.id)
+
+    const syncer = await login('syncer', 'syncer-password')
+
+    // 1. Mode-less reindex on a bound file returns 403 across single, bulk, and base endpoints:
+    expect((await call('POST', `/documents/${doc.id}/reindex`, { cookie: syncer.cookie, body: {} })).status).toBe(403)
+    expect((await call('POST', '/documents/reindex', { cookie: syncer.cookie, body: { ids: [doc.id] } })).status).toBe(403)
+    expect((await call('POST', `/bases/${shared.id}/reindex`, { cookie: syncer.cookie, body: {} })).status).toBe(403)
+
+    // 2. mode=reparse on bound file under a repointed (relocatingSource) parent succeeds (no 409)
+    //    and reads ONLY stored content (never picks up LIVE HOST SECRET CONTENT AFTER EDIT from disk):
+    const reparseRes = await call('POST', `/documents/${doc.id}/reindex`, { cookie: syncer.cookie, body: { mode: 'reparse' } })
+    expect(reparseRes.status).toBe(200)
+    const afterDoc = store.getDocument(doc.id)
+    expect(afterDoc?.rawText).toContain('STORED SNAPSHOT CONTENT ONLY')
+    expect(afterDoc?.rawText).not.toContain('LIVE HOST SECRET CONTENT')
+
+    // 3. When a bound file has no stored raw/text, mode=reparse error NEVER leaks host sourcePath:
+    const emptyErr = await call('POST', `/documents/${emptyBoundDoc.id}/reindex`, { cookie: syncer.cookie, body: { mode: 'reparse' } })
+    expect(emptyErr.status).toBeGreaterThanOrEqual(400)
+    expect(emptyErr.text).not.toContain('secret-host-dir')
+    expect(emptyErr.text).not.toContain('missing-secret.txt')
+  })
+
+  it('emits valid citation URLs and serves PDF citation-view for externalOriginal SharePoint files (#4)', async () => {
+    const { service } = await startAdFixture()
+    const spBase = await service.createBase({
+      name: 'SharePointDocs',
+      config: {
+        shared: true,
+        sharepoint: { target: 'https://contoso.sharepoint.com/sites/eng/Shared Documents', driveId: 'drive-sp-1' },
+      },
+    })
+
+    // Build a valid minimal single-page PDF containing 'External SharePoint citation check':
+    const objects: string[] = []
+    const add = (body: string) => (objects.push(body), objects.length)
+    add('<< /Type /Catalog /Pages 2 0 R >>')
+    add('<< /Type /Pages /Kids [3 0 R] /Count 1 >>')
+    const stream = 'BT /F1 18 Tf 72 720 Td (External SharePoint citation check) Tj ET'
+    add('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>')
+    add(`<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`)
+    add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>')
+    const chunks: Buffer[] = [Buffer.from('%PDF-1.4\n')]
+    const offsets: number[] = []
+    objects.forEach((b, i) => { offsets.push(Buffer.concat(chunks).length); chunks.push(Buffer.from(`${i + 1} 0 obj\n${b}\nendobj\n`)) })
+    const xrefPos = Buffer.concat(chunks).length
+    let xref = `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`
+    for (const o of offsets) xref += `${String(o).padStart(10, '0')} 00000 n \n`
+    chunks.push(Buffer.from(`${xref}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF\n`))
+    const pdfBytes = new Uint8Array(Buffer.concat(chunks))
+    const digest = createHash('sha256').update(pdfBytes).digest('hex')
+
+    const doc = await service.addTextDocument({
+      baseId: spBase.id,
+      title: 'handbook.pdf',
+      content: 'External SharePoint citation check',
+    })
+    const store = (service as unknown as { store: import('../src/knowledge/store.js').Store }).store
+    await store.putDocument({
+      ...store.getDocument(doc.id)!,
+      sourceType: 'file',
+      fileName: 'handbook.pdf',
+      mimeType: 'application/pdf',
+      rawFilePath: undefined,
+      externalOriginal: true,
+      sharePointDriveId: 'drive-sp-1',
+      sharePointItemId: 'item-sp-99',
+      sourceHash: digest,
+      fileSize: pdfBytes.byteLength,
+    })
+
+    const docChunk = service.chunkAtIndex(doc.id, 0)!
+    const hit = {
+      chunkId: docChunk.id,
+      docId: doc.id,
+      baseId: spBase.id,
+      index: 0,
+      documentTitle: 'handbook.pdf',
+      text: 'External SharePoint citation check',
+      score: 1,
+    }
+    vi.stubEnv('DSH_KNOWLEDGE_PUBLIC_ORIGIN', 'https://kb.example')
+    const cite = service.citationFor(hit)
+    expect(cite?.href).toContain(`/knowledge/documents/${doc.id}/raw`)
+    expect(service.citationPathFor(hit)).toContain(`/knowledge/documents/${doc.id}/raw`)
+
+    // Stub createGraphClient to return pdfBytes and verify citationViewer loads the external PDF:
+    const downloadSpy = vi.fn(async () => pdfBytes)
+    const graphSpy = vi.spyOn(service as unknown as { createGraphClient: () => unknown }, 'createGraphClient')
+      .mockReturnValue({ downloadItem: downloadSpy })
+    try {
+      const view = await service.getCitationView(doc.id, docChunk.id, 0, 'External SharePoint citation check')
+      expect(downloadSpy).toHaveBeenCalledWith('drive-sp-1', 'item-sp-99', expect.anything())
+      expect(view.kind).toBe('pdf')
+      expect(view.pageCount).toBe(1)
+      expect(view.page).toBe(0)
+    } finally {
+      graphSpy.mockRestore()
     }
   })
 })
