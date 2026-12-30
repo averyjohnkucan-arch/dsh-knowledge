@@ -4458,3 +4458,191 @@ describe('Audit #16A regressions: HTTP Host/forwarding/Origin/Sec-Fetch-Site tru
     expect((await sendRaw(port, 'POST', '/knowledge/processing/resume', { host: `127.0.0.1:${port}`, cookie })).status).toBe(200)
   })
 })
+
+describe('Audit #17A regressions: fail-closed TCP-RST/HTTP1.0/bridge-viewer fences & base/config secret redaction (#2-#3)', () => {
+  it('captures remoteAddress synchronously before whenReady() (TCP-RST race), rejects missing Host on real socket, and hardens bridge-viewer (#2)', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'kb-audit17a-fence-'))
+    cleanups.push(() => rm(root, { recursive: true, force: true }))
+    const ctx = new Context()
+    ctx.provide('webServer', { host: '127.0.0.1', register: () => () => {} })
+    ctx.provide('storageDomain', { open: async () => fakeDomain() })
+    const fiber = await ctx.plugin(KnowledgeService, {
+      ...Config({} as Config),
+      embeddingProvider: 'none',
+      embeddingModel: '',
+      chunkStorePath: join(root, 'chunks.sqlite'),
+      authMode: 'none',
+    })
+    const service = ctx.get('knowledge') as KnowledgeService
+    await service.whenReady()
+    cleanups.push(() => fiber.dispose())
+    const route = knowledgeRoute(service)
+    if (route.kind !== 'prefix') throw new Error('Expected prefix route')
+
+    // 1. TCP-RST race: remote peer resets socket while whenReady() is pending (socket.remoteAddress becomes undefined after await):
+    let releaseReady!: () => void
+    const readyGate = new Promise<void>(resolve => { releaseReady = resolve })
+    const readySpy = vi.spyOn(service, 'whenReady').mockReturnValue(readyGate)
+    const sock: { remoteAddress: string | undefined; destroyed: boolean } = { remoteAddress: '203.0.113.42', destroyed: false }
+    let rstStatus = 0
+    const rstDone = new Promise<void>(resolve => {
+      const fakeReq = {
+        method: 'POST',
+        url: '/knowledge/processing/pause',
+        headers: { host: '127.0.0.1:8780' },
+        socket: sock,
+      }
+      const fakeRes = {
+        destroyed: false,
+        writableEnded: false,
+        writeHead: (code: number) => { rstStatus = code; return fakeRes },
+        end: () => { resolve() },
+        once: () => {},
+        off: () => {},
+      }
+      void route.handler(fakeReq as never, fakeRes as never)
+      // Simulate immediate TCP RST clearing remoteAddress BEFORE whenReady() resolves:
+      sock.remoteAddress = undefined
+      sock.destroyed = true
+      releaseReady()
+    })
+    await rstDone
+    readySpy.mockRestore()
+    expect(rstStatus).toBe(403)
+
+    // 2. HTTP/1.0 omitted Host on a real socket fails closed with 403:
+    let noHostStatus = 0
+    await new Promise<void>(resolve => {
+      const fakeReq = {
+        method: 'GET',
+        url: '/knowledge/bases',
+        headers: {},
+        socket: { remoteAddress: '127.0.0.1' },
+      }
+      const fakeRes = {
+        destroyed: false,
+        writableEnded: false,
+        writeHead: (code: number) => { noHostStatus = code; return fakeRes },
+        end: () => { resolve() },
+        once: () => {},
+        off: () => {},
+      }
+      void route.handler(fakeReq as never, fakeRes as never)
+    })
+    expect(noHostStatus).toBe(403)
+
+    // 3. bridge-viewer rejects X-Forwarded-For, Origin: null, and cross-origin headers with 403:
+    const viewerCtx = new Context()
+    registerPublicViewer(viewerCtx, 'http://127.0.0.1:8780')
+    const runViewer = async (headers: Record<string, string>) => {
+      let status = 0
+      await (viewerCtx as unknown as {
+        serial: (event: string, req: unknown, res: unknown, next: () => Promise<void>) => Promise<void>
+      }).serial(
+        'webserver/request',
+        { method: 'GET', url: '/api/knowledge/viewer/documents/doc-1/text-window', headers, socket: { remoteAddress: '127.0.0.1' } },
+        { writeHead: (code: number) => { status = code; return { end: () => {} } }, end: () => {}, once: () => {}, removeListener: () => {} },
+        async () => {},
+      )
+      return status
+    }
+    expect(await runViewer({ host: '127.0.0.1:8780', 'x-forwarded-for': '203.0.113.9' })).toBe(403)
+    expect(await runViewer({ host: '127.0.0.1:8780', origin: 'https://attacker.example' })).toBe(403)
+    expect(await runViewer({ host: '127.0.0.1:8780', origin: 'null' })).toBe(403)
+    expect(await runViewer({ host: '127.0.0.1:8780', 'sec-fetch-site': 'cross-site' })).toBe(403)
+  })
+
+  it('redacts base secrets, filesystem paths, delegated metadata and URL credentials on GET /bases, and masks/preserves notificationWebhookUrl and evidenceVerifierApiKey on /config (#3)', async () => {
+    const { service, call, login } = await startAdFixture()
+    const base1 = await service.createBase({ name: 'Redact17A-Smb', config: { shared: true } })
+    const base2 = await service.createBase({ name: 'Redact17A-Sp', config: { shared: true } })
+    const rawStore = (service as unknown as { store: { putBase: (b: unknown) => Promise<void> } }).store
+    await rawStore.putBase({
+      ...base1,
+      config: {
+        shared: true,
+        notificationWebhookUrl: 'https://hooks.example.com/secret-token-17a',
+        ovModelDir: '/srv/host/models/ov-bge',
+        ovPython: '/opt/venv/bin/python3',
+        embeddingBaseUrl: 'https://user:embed-pass@embed.example.com/v1?api_key=leak',
+        rerankBaseUrl: 'https://user:rerank-pass@rerank.example.com/v1',
+        mineruApiHost: 'https://user:mineru-pass@mineru.example.com',
+        mineruLocalUrl: 'http://admin:local-pass@127.0.0.1:9000',
+        imageCaptionBaseUrl: 'https://user:cap-pass@vision.example.com/v1',
+        smb: { share: 'Engineering', root: 'Engineering', localRoot: '/mnt/smb/docs' },
+      },
+    })
+    await rawStore.putBase({
+      ...base2,
+      config: {
+        ownerId: 'alice',
+        sharepoint: {
+          target: 'https://contoso.sharepoint.com/sites/eng',
+          driveId: 'drv-17a',
+          deltaToken: 'tok-secret',
+          delegated: 'delegated-fingerprint-17a',
+        },
+      },
+    })
+
+    const alice = await login('alice', 'alice-password')
+    const bob = await login('bob', 'bob-password')
+
+    const oneDriveSpy = vi.spyOn(service.oneDrive, 'allowsBase').mockReturnValue(true)
+    // Non-admin GET /bases strips secrets, host paths, delegated metadata, and URL credentials:
+    const aliceBases = await call<Array<{ id: string; config?: Record<string, unknown> }>>('GET', '/bases', { cookie: alice.cookie })
+    oneDriveSpy.mockRestore()
+    expect(aliceBases.status).toBe(200)
+    const redacted1 = aliceBases.data?.value?.find(b => b.id === base1.id)
+    const redacted2 = aliceBases.data?.value?.find(b => b.id === base2.id)
+    expect(redacted1).toBeDefined()
+    expect(redacted2).toBeDefined()
+    expect(redacted1?.config?.notificationWebhookUrl).toBeUndefined()
+    expect(redacted1?.config?.ovModelDir).toBeUndefined()
+    expect(redacted1?.config?.ovPython).toBeUndefined()
+    expect((redacted1?.config?.smb as Record<string, unknown> | undefined)?.localRoot).toBeUndefined()
+    expect((redacted1?.config?.smb as Record<string, unknown> | undefined)?.share).toBe('Engineering')
+    expect((redacted2?.config?.sharepoint as Record<string, unknown> | undefined)?.delegated).toBeUndefined()
+    expect((redacted2?.config?.sharepoint as Record<string, unknown> | undefined)?.deltaToken).toBeUndefined()
+    expect(aliceBases.text).not.toContain('secret-token-17a')
+    expect(aliceBases.text).not.toContain('/srv/host/models/ov-bge')
+    expect(aliceBases.text).not.toContain('/opt/venv/bin/python3')
+    expect(aliceBases.text).not.toContain('/mnt/smb/docs')
+    expect(aliceBases.text).not.toContain('delegated-fingerprint-17a')
+    expect(aliceBases.text).not.toContain('embed-pass')
+    expect(aliceBases.text).not.toContain('rerank-pass')
+    expect(aliceBases.text).not.toContain('mineru-pass')
+    expect(aliceBases.text).not.toContain('local-pass')
+    expect(aliceBases.text).not.toContain('cap-pass')
+    expect(aliceBases.text).not.toContain('api_key=leak')
+
+    // GET /config masks notificationWebhookUrl and preserves it on PUT /config with '':
+    await service.setConfig({
+      notificationWebhookUrl: 'https://hooks.example.com/global-secret-17a',
+    })
+    const cfgRes = await call<Record<string, unknown>>('GET', '/config', { cookie: bob.cookie })
+    expect(cfgRes.status).toBe(200)
+    expect(cfgRes.data?.value?.notificationWebhookUrl).toBe('')
+    expect(cfgRes.data?.value?.hasNotificationWebhookUrl).toBe(true)
+    expect(cfgRes.data?.value?.evidenceVerifierApiKey).toBeUndefined()
+    expect(cfgRes.text).not.toContain('global-secret-17a')
+
+    // Defense-in-depth: maskConfigForHttp also masks evidenceVerifierApiKey if present:
+    const { maskConfigForHttp } = await import('../src/knowledge/http.js')
+    const maskedDirect = maskConfigForHttp(
+      { ...service.getConfig(), evidenceVerifierApiKey: 'sk-verifier-secret-17a' } as never,
+      'ad',
+    )
+    expect(maskedDirect.evidenceVerifierApiKey).toBe('')
+    expect(maskedDirect.hasEvidenceVerifierApiKey).toBe(true)
+
+    // Saving back masked empty string preserves stored notificationWebhookUrl:
+    const saveRes = await call<Record<string, unknown>>('PUT', '/config', {
+      cookie: bob.cookie,
+      body: { topK: 7, notificationWebhookUrl: '' },
+    })
+    expect(saveRes.status).toBe(200)
+    expect(saveRes.data?.value?.hasNotificationWebhookUrl).toBe(true)
+    expect(service.getConfig().notificationWebhookUrl).toBe('https://hooks.example.com/global-secret-17a')
+  })
+})

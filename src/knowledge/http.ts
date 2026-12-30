@@ -24,6 +24,7 @@ import type { ConfigOverrides } from './domain.js'
 import { EvidenceRequestError } from './evidence.js'
 import { DeploymentError } from './mineru-deployment-plan.js'
 import { requireLocalManagement } from './mineru-management-security.js'
+import { displayUrl } from './base-export.js'
 import { isValidDocumentId, MAX_CITATION_PAGE_INDEX } from './citations.js'
 import { OcrCapacityError } from './citation-ocr.js'
 import { PdfViewBusyError } from './pdf-view-workers.js'
@@ -73,6 +74,16 @@ const ALL_SECRET_CONFIG_KEYS = [
   ['mineruApiKey', 'hasMineruApiKey'],
   ['mineruLocalApiKey', 'hasMineruLocalApiKey'],
   ['imageCaptionApiKey', 'hasImageCaptionApiKey'],
+  ['notificationWebhookUrl', 'hasNotificationWebhookUrl'],
+  ['evidenceVerifierApiKey', 'hasEvidenceVerifierApiKey'],
+] as const
+
+const BASE_REDACT_URL_KEYS = [
+  'embeddingBaseUrl',
+  'rerankBaseUrl',
+  'mineruApiHost',
+  'mineruLocalUrl',
+  'imageCaptionBaseUrl',
 ] as const
 
 const BASE_SECRET_KEYS = [
@@ -92,6 +103,10 @@ export function knowledgeRoute(service: KnowledgeService): WebRoute {
 }
 
 async function handleRequest(service: KnowledgeService, req: IncomingMessage, res: ServerResponse): Promise<void> {
+  // Capture peer socket identity synchronously before any `await` so a
+  // remote client cannot clear `req.socket.remoteAddress` via an immediate TCP RST.
+  const hasSocket = req.socket !== undefined
+  const peerAddress = req.socket?.remoteAddress
   let requestAbort: AbortController | undefined
   const abortRequest = (): void => requestAbort?.abort()
   try {
@@ -118,7 +133,7 @@ async function handleRequest(service: KnowledgeService, req: IncomingMessage, re
     // metadata on EVERY request in `none` mode, and enforce Origin/Sec-Fetch-Site
     // CSRF checks on all non-GET/HEAD requests in every auth mode.
     if (mode === 'none') {
-      requireTrustedKnowledgeRequest(req)
+      requireTrustedKnowledgeRequest(req, hasSocket, peerAddress)
       requireTrustedOriginAndFetchSite(req, service)
     } else if (method !== 'GET' && method !== 'HEAD') {
       requireTrustedOriginAndFetchSite(req, service)
@@ -145,7 +160,7 @@ async function handleRequest(service: KnowledgeService, req: IncomingMessage, re
         throw new InvalidRequestError('Invalid authentication path')
       }
       const authBody = method === 'GET' ? undefined : await readJson(req, AUTH_BODY_BYTES)
-      await handleAuth(service, req, res, method, segments, authBody ?? {})
+      await handleAuth(service, req, res, method, segments, authBody ?? {}, peerAddress)
       return
     }
 
@@ -440,7 +455,7 @@ async function route(
       if (body.collapseWorking !== undefined && typeof body.collapseWorking !== 'boolean') {
         throw new InvalidRequestError('collapseWorking must be a boolean')
       }
-      const sanitized = sanitizeConfigWrite(body)
+      const sanitized = sanitizeConfigWrite(body, authMode)
       const updated = await service.setConfig(sanitized as ConfigOverrides)
       return maskConfigForHttp(updated, authMode)
     }
@@ -1335,14 +1350,25 @@ export function maskConfigForHttp(
   return out
 }
 
-/** Preserve saved secrets when the client omits a secret or echoes the mask sentinel. */
-function sanitizeConfigWrite(body: Record<string, unknown>): Record<string, unknown> {
+/** Preserve saved secrets when the client omits a masked secret or echoes empty/sentinel values. */
+function sanitizeConfigWrite(body: Record<string, unknown>, authMode: AuthMode): Record<string, unknown> {
   const next: Record<string, unknown> = {}
   const flags = new Set<string>(ALL_SECRET_CONFIG_KEYS.map(([, flag]) => flag))
-  const secrets = new Set<string>(ALL_SECRET_CONFIG_KEYS.map(([key]) => key))
+  const maskedSecrets = new Set<string>(
+    (authMode === 'none'
+      ? ALL_SECRET_CONFIG_KEYS.filter(([key]) => key === 'sharepointClientSecret')
+      : ALL_SECRET_CONFIG_KEYS
+    ).map(([key]) => key),
+  )
   for (const [key, value] of Object.entries(body)) {
     if (flags.has(key)) continue
-    if (secrets.has(key) && (value === undefined || value === SECRET_MASK_SENTINEL)) continue
+    if (maskedSecrets.has(key)) {
+      if (value === undefined || value === '' || value === SECRET_MASK_SENTINEL) continue
+      if (value === null) {
+        next[key] = ''
+        continue
+      }
+    }
     next[key] = value
   }
   return next
@@ -1386,8 +1412,27 @@ function redactBasesForUser(bases: BaseSummary[], user: SessionUser | undefined)
     if (!base.config) return sourceInfo ? { ...base, sourceInfo } : base
     const cfg: Record<string, unknown> = { ...base.config }
     for (const secret of BASE_SECRET_KEYS) delete cfg[secret]
+    delete cfg.notificationWebhookUrl
+    delete cfg.ovModelDir
+    delete cfg.ovPython
+    for (const urlKey of BASE_REDACT_URL_KEYS) {
+      if (typeof cfg[urlKey] === 'string' && cfg[urlKey]) {
+        cfg[urlKey] = displayUrl(cfg[urlKey] as string)
+      }
+    }
+    if (base.config.smb) {
+      const { localRoot: _lr, ...safeSmb } = base.config.smb
+      cfg.smb = safeSmb
+    }
     if (base.config.sharepoint) {
-      const { deltaToken: _dt, deltaLink: _dl, continuation: _c, reconciliation: _r, ...safeSp } = base.config.sharepoint
+      const {
+        deltaToken: _dt,
+        deltaLink: _dl,
+        continuation: _c,
+        reconciliation: _r,
+        delegated: _del,
+        ...safeSp
+      } = base.config.sharepoint
       cfg.sharepoint = safeSp
     }
     return { ...base, ...(sourceInfo ? { sourceInfo } : {}), config: cfg as BaseConfig }
@@ -1634,12 +1679,18 @@ function isTrustedOrigin(originHeader: string, hostHeader: string | undefined, p
   return false
 }
 
-function requireTrustedKnowledgeRequest(req: IncomingMessage): void {
+function requireTrustedKnowledgeRequest(req: IncomingMessage, hasSocket: boolean, peerAddress: string | undefined): void {
   if (hasForwardingHeaders(req)) {
     throw new AuthError(403, 'forbidden', 'Proxied knowledge requests require local or AD authentication')
   }
-  if (req.socket?.remoteAddress !== undefined && !isLoopbackAddress(req.socket.remoteAddress)) {
-    throw new AuthError(403, 'forbidden', 'Trusted-local knowledge requests must come from this machine')
+  if (hasSocket) {
+    if (!isLoopbackAddress(peerAddress)) {
+      throw new AuthError(403, 'forbidden', 'Trusted-local knowledge requests must come from this machine')
+    }
+    if (!isTrustedKnowledgeHost(req.headers.host)) {
+      throw new AuthError(403, 'forbidden', 'Trusted-local knowledge requests require a loopback or configured trusted Host header')
+    }
+    return
   }
   if (req.headers.host !== undefined && !isTrustedKnowledgeHost(req.headers.host)) {
     throw new AuthError(403, 'forbidden', 'Trusted-local knowledge requests require a loopback or configured trusted Host header')
@@ -1682,18 +1733,18 @@ function isTrustedLoginProxy(remoteAddress: string | undefined): boolean {
   return Boolean(process.env.DSH_KNOWLEDGE_PUBLIC_ORIGIN?.startsWith('https://')) && isLoopbackAddress(remote)
 }
 
-function requestIsSecure(req: IncomingMessage): boolean {
+function requestIsSecure(req: IncomingMessage, peerAddress: string | undefined): boolean {
   if ((req.socket as { encrypted?: boolean } | undefined)?.encrypted === true) return true
   if (process.env.DSH_KNOWLEDGE_PUBLIC_ORIGIN?.startsWith('https://')) return true
-  const peer = req.socket?.remoteAddress ?? ''
+  const peer = peerAddress ?? ''
   if (!isLoopbackAddress(peer) && !isTrustedLoginProxy(peer)) return false
   const proto = req.headers['x-forwarded-proto']
   const raw = Array.isArray(proto) ? proto[0] ?? '' : proto ?? ''
   return raw.split(',').at(-1)?.trim().toLowerCase() === 'https'
 }
 
-function loginPeerAddress(req: IncomingMessage): string {
-  const remote = normalizeIpAddress(req.socket?.remoteAddress)
+function loginPeerAddress(req: IncomingMessage, peerAddress: string | undefined): string {
+  const remote = normalizeIpAddress(peerAddress)
   if (!isTrustedLoginProxy(remote)) return remote
   const header = req.headers['x-forwarded-for']
   const raw = Array.isArray(header) ? header.join(',') : header ?? ''
@@ -1714,11 +1765,12 @@ async function handleAuth(
   method: string,
   segments: string[],
   body: Record<string, unknown>,
+  peerAddress: string | undefined,
 ): Promise<void> {
   const action = segments[1]
   const mode = authModeOf(service)
   const chatReaders = splitChatReaderEnabled() && mode !== 'none'
-  const secure = requestIsSecure(req)
+  const secure = requestIsSecure(req, peerAddress)
   const setAuthCookies = (token: string, maxAgeSeconds: number) => {
     const main = sessionCookie(token, maxAgeSeconds, { secure })
     res.setHeader('set-cookie', chatReaders && service.auth
@@ -1744,7 +1796,7 @@ async function handleAuth(
     // Capture any existing session cookie so account switches revoke the old
     // session and dispose its Kerberos ticket cache immediately upon login.
     const priorToken = tokenFromCookie(req.headers.cookie)
-    const result = await service.login(username, password, loginPeerAddress(req))
+    const result = await service.login(username, password, loginPeerAddress(req, peerAddress))
     if (priorToken && priorToken !== result.token) {
       await service.logout(priorToken).catch(() => {})
     }
@@ -1773,7 +1825,7 @@ async function handleAuth(
     if (typeof password !== 'string' || password.length === 0) throw new InvalidRequestError('password is required')
     const bootstrap = service.authStatus(req).bootstrap
     if (bootstrap) {
-      if (!isLoopbackAddress(req.socket?.remoteAddress)) {
+      if (!isLoopbackAddress(peerAddress)) {
         throw new AuthError(403, 'forbidden', 'first-run admin setup is only allowed from this machine')
       }
       if (req.headers['x-forwarded-for'] !== undefined || req.headers.forwarded !== undefined) {
@@ -1784,7 +1836,7 @@ async function handleAuth(
     const setupToken = typeof body.setupToken === 'string' ? body.setupToken : undefined
     await service.setAdminPassword(password, actor, setupToken)
     if (bootstrap) {
-      const result = await service.login('', password, req.socket?.remoteAddress ?? '')
+      const result = await service.login('', password, peerAddress ?? '')
       setAuthCookies(result.token, result.maxAgeSeconds)
       writeJson(res, 200, {
         ok: true,

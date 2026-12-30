@@ -147,7 +147,7 @@ async function commitSelection(file, name) {
 }
 export async function configure(cfg, role) {
   if (!cfg.infrastructureFile) return cfg
-  const { name, target } = await profile(cfg.infrastructureFile)
+  const { name, target, config: infraConfig } = await profile(cfg.infrastructureFile)
   if (role === 'foreground') {
     const models = Object.fromEntries(
       Object.entries(cfg.models ?? {}).map(([id, value]) => [
@@ -161,7 +161,7 @@ export async function configure(cfg, role) {
   if (role === 'kb')
     return {
       ...cfg,
-      activeInfrastructure: { name, target },
+      activeInfrastructure: { name, target, config: infraConfig },
       planner: cfg.planner && { ...cfg.planner, origin: target.router, caFile: target.caFile },
     }
   if (role === 'chat') {

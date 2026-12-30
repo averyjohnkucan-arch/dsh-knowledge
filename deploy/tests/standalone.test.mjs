@@ -2,9 +2,10 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { certificate } from './certificate.mjs'
-import { writeFile } from 'node:fs/promises'
+import { readFile, writeFile } from 'node:fs/promises'
 import { testHome } from './test-home.mjs'
 import { join } from 'node:path'
+import { createConnection } from 'node:net'
 import { createServer, request as httpRequest } from 'node:http'
 import { randomBytes } from 'node:crypto'
 import { configure, select, profile } from '../infrastructure.mjs'
@@ -292,7 +293,62 @@ test('standalone server enforces Host, forwarding-header, Origin and Sec-Fetch-S
       origin: `http://127.0.0.1:${port}`,
       'sec-fetch-site': 'same-origin',
     }), 200)
+
+    // HTTP/1.0 omitted Host header fails closed with 403 on real TCP socket:
+    const rawStatus = await new Promise((resolve, reject) => {
+      const sock = createConnection({ host: '127.0.0.1', port }, () => {
+        sock.write('GET /healthz HTTP/1.0\r\n\r\n')
+      })
+      let data = ''
+      sock.on('data', (chunk) => { data += chunk.toString('utf8') })
+      sock.on('end', () => resolve(Number(data.split(' ')[1])))
+      sock.on('error', reject)
+    })
+    assert.equal(rawStatus, 403)
   } finally {
     await localInstance.close()
+  }
+
+  // Container/gateway wildcard host (0.0.0.0) + publicOrigin + healthName allows loopback peer, publicOrigin host, and healthName while rejecting foreign hosts:
+  const { home: wildHome } = await testHome(t, 'kb-trust-wildcard-')
+  const tls = certificate(wildHome)
+  const wildInstance = await start({
+    home: wildHome,
+    host: '0.0.0.0',
+    port: 0,
+    tls,
+    publicOrigin: 'https://research.example.org',
+    healthName: 'kb.internal.example',
+    knowledge: { authMode: 'local' },
+  })
+  try {
+    const { request: httpsRequest } = await import('node:https')
+    const ca = await readFile(tls.caFile)
+    const sendTls = (reqHost) =>
+      new Promise((resolve, reject) => {
+        const req = httpsRequest(
+          {
+            hostname: '127.0.0.1',
+            port: wildInstance.port,
+            path: '/healthz',
+            method: 'GET',
+            ca,
+            servername: 'localhost',
+            headers: { host: reqHost },
+          },
+          (res) => {
+            res.resume()
+            res.on('end', () => resolve(res.statusCode))
+          },
+        )
+        req.on('error', reject)
+        req.end()
+      })
+    assert.equal(await sendTls(`127.0.0.1:${wildInstance.port}`), 200)
+    assert.equal(await sendTls('research.example.org'), 200)
+    assert.equal(await sendTls(`kb.internal.example:${wildInstance.port}`), 200)
+    assert.equal(await sendTls('evil.example'), 403)
+  } finally {
+    await wildInstance.close()
   }
 })

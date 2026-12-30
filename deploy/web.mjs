@@ -278,7 +278,9 @@ export async function startGateway(input) {
     if (req.headers.host !== origin.host || (req.headers.origin && req.headers.origin !== origin.origin)) return reject(403)
     if (req.method === 'GET' && req.url === '/healthz' && !upgrade) {
       const check = await jsonRequest(new URL('/healthz', kb), {
+        headers: { host: origin.host },
         ca,
+        servername: tlsName(kb),
         signal: AbortSignal.timeout(4000),
       }).catch(() => null)
       return res

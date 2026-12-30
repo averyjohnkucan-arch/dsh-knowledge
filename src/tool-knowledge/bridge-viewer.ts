@@ -18,10 +18,36 @@ export function registerPublicViewer(ctx: Context, origin: string) {
     if (isInlineHtml && parsedUrl.searchParams.get('inline') !== '1') return next()
     // An anonymous KB is loopback-only. Keep that boundary on both ends
     // even when the Harness itself also accepts network connections.
-    const peer = req.socket.remoteAddress?.replace(/^::ffff:/, '')
+    const peer = req.socket?.remoteAddress?.replace(/^::ffff:/, '')
+    const hasForwarding = Object.keys(req.headers).some(
+      name => name === 'forwarded' || name === 'x-real-ip' || name.startsWith('x-forwarded-'),
+    )
+    const rawHost = typeof req.headers.host === 'string' ? req.headers.host.trim() : ''
+    const rawFetchSite = req.headers['sec-fetch-site']
+    const fetchSite = (Array.isArray(rawFetchSite) ? rawFetchSite[0] : rawFetchSite)?.trim().toLowerCase()
+    const rawOrigin = req.headers.origin
+    const reqOrigin = Array.isArray(rawOrigin) ? rawOrigin[0] : rawOrigin
+    const originInvalid = (() => {
+      if (typeof reqOrigin !== 'string') return false
+      const trimmed = reqOrigin.trim()
+      if (!trimmed || trimmed.toLowerCase() === 'null') return true
+      let parsed: URL
+      try { parsed = new URL(trimmed) } catch { return true }
+      if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.origin !== trimmed) return true
+      const candidate = parsed.origin.toLowerCase()
+      const normalizedHost = rawHost.toLowerCase()
+      for (const proto of ['http', 'https'] as const) {
+        try {
+          if (new URL(`${proto}://${normalizedHost}`).origin.toLowerCase() === candidate) return false
+        } catch { /* ignore */ }
+      }
+      return true
+    })()
     if (!peer || !['127.0.0.1', '::1'].includes(peer) ||
-        !/^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(req.headers.host ?? '') ||
-        (req.headers['sec-fetch-site'] && req.headers['sec-fetch-site'] !== 'same-origin')) {
+        hasForwarding ||
+        !/^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(rawHost) ||
+        (fetchSite !== undefined && fetchSite !== 'same-origin' && fetchSite !== 'none') ||
+        originInvalid) {
       res.writeHead(403).end()
       return
     }
