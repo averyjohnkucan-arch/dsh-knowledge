@@ -9,10 +9,13 @@
  * @module dsh-knowledge/knowledge/store
  */
 
+import { randomUUID } from 'node:crypto'
+import { constants } from 'node:fs'
 import { copyDocument, DocumentCatalog } from './document-catalog.js'
 import { MemoryStore } from './memory-store.js'
 import type { Domain, DomainSpec } from '@deepseek-ai/dsh-storage-domain'
-import { mkdir, open, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, open, readFile, readdir, rename, rm, unlink } from 'node:fs/promises'
+import type { FileHandle } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { knowledgeDomainSpec, TABLES } from './domain.js'
 import type { ConfigOverrides } from './domain.js'
@@ -20,10 +23,12 @@ import { isMetadataWriteFailure, MetadataWriter } from './metadata-write.js'
 import { ChunkDatabase, legacyChunkFilePath, migrateLegacyChunkFile, resolveChunkStorePath } from './chunkdb.js'
 import type { RetrievalLane, StagedDocumentGeneration } from './chunkdb.js'
 import type { CitationWordStore } from './citation-word-store.js'
+import { materialRoot } from './storage-owner.js'
 import type {
   KnowledgeBase,
   KnowledgeChunk,
   KnowledgeDocument,
+  KnowledgeNotification,
   EmbeddingProgress,
 } from './types.js'
 
@@ -59,9 +64,19 @@ export interface RawFileStore {
    */
   writeRel(baseId: string, relativePath: string, bytes: Uint8Array): Promise<string>
   /** Read a document's source bytes back (null when absent). */
-  read(relativePath: string): Promise<Uint8Array | null>
+  read(relativePath: string, signal?: AbortSignal, expectedSize?: number): Promise<Uint8Array | null>
   /** Read a bounded header prefix + byte length without materializing the full file. */
   prefix?(relativePath: string, signal?: AbortSignal): Promise<{ bytes: Uint8Array; size: number } | null>
+  /** Size in bytes of a stored source file (null when absent). */
+  size?(relativePath: string): Promise<number | null>
+  /** Optional streaming download with size/digest verification (used by export). */
+  openDownload?(
+    relativePath: string,
+    size: number,
+    digest: string | undefined,
+    mimeType: string,
+    signal?: AbortSignal,
+  ): Promise<{ stream: AsyncIterable<Uint8Array>; release: () => Promise<void> } | null>
   /** Every stored base-relative path (for orphan-raw reconciliation). */
   listAll(): Promise<string[]>
   /** Remove one document's source file by its stored relative path (missing = no-op). */
@@ -70,7 +85,7 @@ export interface RawFileStore {
   deleteBase(baseId: string): Promise<void>
 }
 
-/** Filesystem-backed {@link RawFileStore}. */
+/** Filesystem-backed {@link RawFileStore}. Writes atomically via temp + sync + rename. */
 export class RawFileStorage implements RawFileStore {
   constructor(private readonly root: string) {}
 
@@ -85,24 +100,60 @@ export class RawFileStorage implements RawFileStore {
     return resolved
   }
 
+  private async writeAtomic(full: string, bytes: Uint8Array): Promise<void> {
+    await mkdir(dirname(full), { recursive: true, mode: 0o700 })
+    const temporary = `${full}.${process.pid}.${randomUUID()}.tmp`
+    let handle: FileHandle | undefined
+    let closed = false
+    try {
+      handle = await open(
+        temporary,
+        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+        0o600,
+      )
+      await handle.writeFile(bytes)
+      await handle.sync()
+      await handle.close()
+      closed = true
+      await rename(temporary, full)
+    } catch (error) {
+      if (handle !== undefined && !closed) await handle.close().catch(() => {})
+      await unlink(temporary).catch(() => {})
+      throw error
+    }
+  }
+
   async write(baseId: string, docId: string, ext: string, bytes: Uint8Array): Promise<string> {
     const relativePath = `${baseId}/${docId}${ext}`
-    const full = this.pathOf(relativePath)
-    await mkdir(dirname(full), { recursive: true })
-    await writeFile(full, bytes)
+    await this.writeAtomic(this.pathOf(relativePath), bytes)
     return relativePath
   }
 
   async writeRel(baseId: string, relativePath: string, bytes: Uint8Array): Promise<string> {
-    const full = this.pathOf(`${baseId}/${relativePath.replace(/\\/g, '/')}`)
-    await mkdir(dirname(full), { recursive: true })
-    await writeFile(full, bytes)
-    return `${baseId}/${relativePath.replace(/\\/g, '/')}`
+    const normalized = `${baseId}/${relativePath.replace(/\\/g, '/')}`
+    await this.writeAtomic(this.pathOf(normalized), bytes)
+    return normalized
   }
 
-  async read(relativePath: string): Promise<Uint8Array | null> {
+  async read(relativePath: string, signal?: AbortSignal, expectedSize?: number): Promise<Uint8Array | null> {
     try {
-      return await readFile(this.pathOf(relativePath))
+      signal?.throwIfAborted()
+      const bytes = await readFile(this.pathOf(relativePath))
+      signal?.throwIfAborted()
+      if (expectedSize !== undefined && bytes.byteLength !== expectedSize) {
+        throw new Error('stored source changed before reading')
+      }
+      return bytes
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+      throw error
+    }
+  }
+
+  async size(relativePath: string): Promise<number | null> {
+    try {
+      const info = await lstat(this.pathOf(relativePath))
+      return info.isFile() ? info.size : null
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
       throw error
@@ -145,6 +196,7 @@ export class RawFileStorage implements RawFileStore {
         return
       }
       for (const entry of entries) {
+        if (entry.name.endsWith('.tmp')) continue
         const full = join(dir, entry.name)
         if (entry.isDirectory()) await walk(full)
         else out.push(relative(this.root, full).replace(/\\/g, '/'))
@@ -253,6 +305,14 @@ export interface Store {
   readonly citationWords?: CitationWordStore
   /** Original source bytes of uploaded documents (absent on in-memory stores). */
   readonly raw?: RawFileStore
+  /** Owned material root holding `knowledge-raw`, `knowledge-artifacts`, and export journals. */
+  readonly materialDirectory?: string
+  /** Trigger or drain background WAL checkpoints (absent on in-memory stores). */
+  checkpoint?(force?: boolean): void
+  drainCheckpoint?(): Promise<void>
+  addNotification(notification: Omit<KnowledgeNotification, 'read'>): void
+  listNotifications(userId: string, limit?: number): KnowledgeNotification[]
+  markNotificationRead(id: string, userId: string): void
   /**
    * Return space a large delete freed back to the OS (Cherry's
    * `reclaimSpace`): WAL checkpoint, threshold-gated VACUUM + FTS optimize.
@@ -327,11 +387,16 @@ export async function openStore(
   try {
     const chunkStorePath = resolveChunkStorePath(options?.chunkStorePath)
     chunkDb = new ChunkDatabase(chunkStorePath)
+    const root = await materialRoot(
+      chunkStorePath,
+      chunkDb.storageIdentity(),
+      chunkDb.hasStoredContent() || (domain.table(TABLES.documents)?.size ?? 0) > 0,
+    )
     await migrateLegacyChunkFile(options?.legacyJsonPath ?? legacyChunkFilePath(), chunkDb, message => console.warn(message))
-    // Original source bytes live next to the chunk store (Cherry's `raw/`
-    // material store): `<chunkStoreDir>/knowledge-raw`.
-    const raw = new RawFileStorage(join(dirname(chunkStorePath), 'knowledge-raw'))
-    const store = new DomainStore(domain, chunkDb, raw)
+    // Original source bytes live under the owned material root (Cherry's `raw/`
+    // material store): `<materialRoot>/knowledge-raw`.
+    const raw = new RawFileStorage(join(root, 'knowledge-raw'))
+    const store = new DomainStore(domain, chunkDb, raw, root)
     let recovery: InterruptedImportRecovery | undefined
     try {
       await store.recoverDocumentGenerations()
@@ -395,6 +460,7 @@ class DomainStore implements Store {
     private readonly domain: Domain<typeof knowledgeDomainSpec>,
     private readonly chunkDb: ChunkDatabase,
     private readonly rawStore: RawFileStorage,
+    readonly materialDirectory: string,
   ) {}
 
   private get bases() {
@@ -804,6 +870,26 @@ class DomainStore implements Store {
     return this.rawStore
   }
 
+  checkpoint(force?: boolean): void {
+    this.chunkDb.checkpoint(force)
+  }
+
+  drainCheckpoint(): Promise<void> {
+    return this.chunkDb.waitForCheckpoint()
+  }
+
+  addNotification(notification: Omit<KnowledgeNotification, 'read'>): void {
+    this.chunkDb.addNotification(notification)
+  }
+
+  listNotifications(userId: string, limit?: number): KnowledgeNotification[] {
+    return this.chunkDb.listNotifications(userId, limit)
+  }
+
+  markNotificationRead(id: string, userId: string): void {
+    this.chunkDb.markNotificationRead(id, userId)
+  }
+
   reclaimSpace(): { vacuumed: boolean; reclaimedBytes: number } {
     return this.chunkDb.reclaimSpace()
   }
@@ -870,7 +956,7 @@ class DomainStore implements Store {
     await this.documentWriteChain
     await this.globalWriteChain
     await this.metadata.drain()
-    await this.chunkDb.close()
+    await this.chunkDb.closeAsync()
     this.catalog.invalidate()
     await this.domain.close()
   }

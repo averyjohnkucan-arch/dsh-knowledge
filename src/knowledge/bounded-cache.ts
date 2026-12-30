@@ -1,7 +1,7 @@
 /**
- * Bounded cache pruning for view-time PDF data. Entries carry the time they
- * were last used; a cache keeps the newest entries under both a count and a
- * byte budget and drops anything older than the TTL.
+ * Bounded cache pruning. Entries carry the time they were last used; a cache
+ * keeps the newest entries under both a count and a byte budget and drops
+ * anything older than the TTL.
  * @module dsh-knowledge/knowledge/bounded-cache
  */
 

@@ -136,6 +136,10 @@ const hostEntries = [
   // Document grep worker: isolates user/model regex evaluation off the host
   // event loop so exponential backtracking cannot stall the service.
   ['src/knowledge/grep-worker.mjs', 'lib/knowledge/grep-worker.mjs'],
+  // Background SQLite WAL checkpoint worker: runs passive/truncate checkpoints
+  // on a dedicated maintenance thread so periodic WAL maintenance never blocks
+  // the HTTP or retrieval event loop.
+  ['src/knowledge/sqlite-checkpoint.mjs', 'lib/knowledge/sqlite-checkpoint.mjs'],
 ]
 
 for (const [entry, outfile] of hostEntries) {
