@@ -7,6 +7,7 @@
  */
 
 import { httpFetch } from './net.js'
+import { InvalidRequestError } from './service-errors.js'
 
 export interface OllamaPullStatus {
   status: 'idle' | 'pulling' | 'ready' | 'error'
@@ -29,8 +30,21 @@ export function getOllamaPullStatus(model: string): OllamaPullStatus {
   return ollamaPullStatus.get(model) ?? { status: 'idle', progress: 0, message: '' }
 }
 
-function ollamaBase(baseUrl: string): string {
-  return (baseUrl.trim() === '' ? 'http://127.0.0.1:11434' : baseUrl.trim()).replace(/\/+$/, '')
+export function ollamaBase(baseUrl: string): string {
+  const raw = baseUrl.trim() === '' ? 'http://127.0.0.1:11434' : baseUrl.trim()
+  let parsed: URL
+  try {
+    parsed = new URL(raw)
+  } catch {
+    throw new InvalidRequestError('Invalid Ollama base URL')
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new InvalidRequestError('Ollama base URL must use http or https')
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new InvalidRequestError('Ollama base URL must not include credentials, query parameters, or fragments')
+  }
+  return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '')
 }
 
 /** An installed Ollama model (name + on-disk size in bytes when reported). */

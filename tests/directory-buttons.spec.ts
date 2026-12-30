@@ -43,6 +43,7 @@ function clientEntry(globals: Record<string, unknown> = {}) {
     './locales.js': { en: {}, zh: {} },
     './panel-store.js': { createKnowledgePanelStore: () => ({}) },
     './directory-actions.js': { createDirectoryActions },
+    './reader-layout.js': { clientMode: async () => ({ researchOnly: false }), installReaderLayout: () => () => {} },
     './source-viewer.js': { installKnowledgeSource: () => {} },
     './ResearchConfirmation.js': { ResearchConfirmation: () => null, selectCredit: () => null },
     './ResearchRow.js': { ResearchRow: () => null },
@@ -412,7 +413,7 @@ describe('Cordis directory service integration (#47)', () => {
     await expect(directoryActions.pickDirectory?.()).resolves.toBe('C:\\ui')
     expect(uiWorkspace.pickDirectory).toHaveBeenCalledOnce()
     expect(fixture.registrations.map(item => item.options.id ?? item.options.key ?? item.options.name))
-      .toEqual(['knowledge', 'conversation.composer', 'knowledge-chat-view', 'knowledge_research', 'knowledge', 'local-models'])
+      .toEqual(['knowledge', 'knowledge-chat-view', 'conversation.composer', 'knowledge_research', 'knowledge', 'local-models'])
   })
 
   it('keeps the native picker usable on a host without desktopFiles or workspace picker', async () => {

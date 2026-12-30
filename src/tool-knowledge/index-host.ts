@@ -1,7 +1,9 @@
 import { createHash, randomBytes } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
+import type { LlmRuntime } from '@deepseek-ai/dsh-llm'
 import { z } from 'zod'
 import type { KnowledgeService } from '../knowledge/index.js'
+import type { SessionUser } from '../knowledge/auth/session.js'
 import { estimateContextTokens } from '../knowledge/context-protocol.js'
 import { ensureWellFormed } from '../knowledge/text-safety.js'
 import { buildAutoRetrieveMessage } from './auto-retrieve.js'
@@ -9,6 +11,8 @@ import { chatReaderPattern, splitChatReaderEnabled, splitChatReaderRequired } fr
 import { MAX_INDEX_EVENTS, serveIndex, untilAbort, type Channel } from './index-channel.js'
 import { readerSearchPolicy } from './reader-policy.js'
 import { renderKnowledgeDocumentPage, renderKnowledgeSearchResult, SEARCH_RENDER_MAX_TOKENS } from './render.js'
+import { runResearch, type ResearchStep } from './research.js'
+import { modelDecisions } from './research-tool.js'
 import { requireDocumentEnabled } from './tool-access.js'
 
 const SEARCH_TIMEOUT_MS = 60_000
@@ -93,27 +97,6 @@ export interface IndexHostServiceExtension {
   canAccessDocument?(user: IndexReaderUser, docId: string, signal: AbortSignal, strict?: boolean): Promise<boolean>
   filterDocumentIds?(user: IndexReaderUser, docIds: string[], signal: AbortSignal, strict?: boolean): Promise<Set<string>>
   searchAuthorized?(user: IndexReaderUser, req: Parameters<KnowledgeService['search']>[0], options?: Parameters<KnowledgeService['search']>[1]): ReturnType<KnowledgeService['search']>
-}
-
-interface PlannerStreamEvent {
-  type: string
-  block?: { type: string; name?: string; arguments?: string }
-  reason?: { kind: string }
-}
-
-interface PlannerLlm {
-  stream(options: {
-    provider: string
-    model: string
-    signal: AbortSignal
-    maxTokens: number
-    system: string
-    messages: Array<{ role: string; content: Array<{ text: string }> }>
-    tools: Array<{ name: string; description: string; parameters: Record<string, unknown> }>
-    plannerPrincipal?: string
-    onOutput?: (count: number) => void
-    onUsage?: (usage: { queued?: boolean; queueMs?: number; inputTokens?: number; outputTokens?: number }) => void
-  }): AsyncIterable<PlannerStreamEvent>
 }
 
 class Capacity {
@@ -258,120 +241,6 @@ async function executeSearchOrRead(
     baseId => baseNames.get(baseId),
     { maxTokens: SEARCH_RENDER_MAX_TOKENS },
   )
-}
-
-const plannerTools = [
-  {
-    name: 'search_library',
-    description: 'Search visible knowledge bases for relevant evidence.',
-    parameters: {
-      type: 'object',
-      properties: {
-        query: { type: 'string' },
-        plan: { type: 'array', items: { type: 'string' } },
-      },
-      required: ['query'],
-    },
-  },
-  {
-    name: 'finish_research',
-    description: 'Finish the investigation with verified findings and remaining gaps.',
-    parameters: {
-      type: 'object',
-      properties: {
-        findings: { type: 'array', items: { type: 'object' } },
-        gaps: { type: 'array', items: { type: 'string' } },
-      },
-      required: ['findings', 'gaps'],
-    },
-  },
-]
-
-async function runPlannerResearch(
-  service: KnowledgeService,
-  ext: IndexHostServiceExtension,
-  llm: PlannerLlm,
-  model: string,
-  provider: string,
-  req: Extract<IndexRequest, { kind: 'research' }>,
-  baseIds: string[],
-  reader: IndexReaderUser | undefined,
-  principal: string | undefined,
-  signal: AbortSignal,
-  progress: (preview: string, step?: unknown) => void,
-) {
-  const maxSteps = req.maxSteps ?? 6
-  const plan: string[] = []
-  const steps: Array<{ kind: string; query?: string; hitCount?: number }> = []
-  const evidence: Array<{ source: string; docId: string; title: string; text: string }> = []
-  let seq = 0
-
-  for (let step = 0; step < maxSteps; step++) {
-    signal.throwIfAborted()
-    progress(step === 0 ? 'Planning the search…' : 'Reviewing collected evidence…')
-    const turnState = JSON.stringify({ question: req.question, plan, evidence })
-    let toolName = ''
-    let toolArgs = ''
-    let truncated = false
-    for await (const event of llm.stream({
-      provider,
-      model,
-      signal,
-      maxTokens: 2048,
-      system: 'Investigate the user question using search_library and conclude with finish_research.',
-      messages: [{ role: 'user', content: [{ text: turnState }] }],
-      tools: plannerTools,
-      plannerPrincipal: principal,
-      onOutput: () => {},
-      onUsage: () => {},
-    })) {
-      if (event.type === 'block-end' && event.block?.type === 'tool-call') {
-        toolName = event.block.name ?? ''
-        toolArgs = event.block.arguments ?? ''
-      } else if (event.type === 'finish' && event.reason?.kind === 'max-tokens') {
-        truncated = true
-      }
-    }
-    signal.throwIfAborted()
-    if (truncated || !toolName) {
-      return { status: 'incomplete', plan, steps, findings: [], gaps: ['Planner did not return a valid action.'], usageRecorded: false }
-    }
-    let parsedArgs: Record<string, unknown>
-    try {
-      parsedArgs = JSON.parse(toolArgs || '{}') as Record<string, unknown>
-    } catch {
-      return { status: 'incomplete', plan, steps, findings: [], gaps: ['Planner returned malformed arguments.'], usageRecorded: false }
-    }
-    if (toolName === 'finish_research') {
-      const findings = Array.isArray(parsedArgs.findings) ? parsedArgs.findings : []
-      const gaps = Array.isArray(parsedArgs.gaps) ? parsedArgs.gaps.map(String) : []
-      return { status: 'complete', plan, steps, findings, gaps, usageRecorded: true }
-    }
-    if (toolName === 'search_library') {
-      const query = typeof parsedArgs.query === 'string' ? parsedArgs.query.trim() : ''
-      if (Array.isArray(parsedArgs.plan) && !plan.length) {
-        for (const item of parsedArgs.plan) if (typeof item === 'string') plan.push(item)
-      }
-      if (!query) continue
-      const searchFn = reader && ext.searchAuthorized
-        ? ext.searchAuthorized.bind(ext, reader)
-        : service.search.bind(service)
-      const result = await searchFn({ query, baseIds, topK: 5 }, { ...readerSearchPolicy(reader), signal })
-      let hits = result.hits
-      if (reader && ext.filterDocumentIds && hits.length) {
-        const allowed = await ext.filterDocumentIds(reader, hits.map(hit => hit.docId), signal, true)
-        hits = hits.filter(hit => allowed.has(hit.docId))
-      }
-      for (const hit of hits) {
-        const source = `S${++seq}`
-        evidence.push({ source, docId: hit.docId, title: hit.documentTitle, text: hit.text })
-      }
-      const stepRecord = { kind: 'search', query, hitCount: hits.length }
-      steps.push(stepRecord)
-      progress(`Searched: ${query}`, stepRecord)
-    }
-  }
-  return { status: 'incomplete', plan, steps, findings: [], gaps: ['Research reached maximum steps.'], usageRecorded: false }
 }
 
 export function indexHandler(ctx: Context) {
@@ -606,9 +475,9 @@ export function indexHandler(ctx: Context) {
     const bases = await resolveScopeBases(service, ext, req.baseIds, reader, signal)
     check()
     if (!bases.length) return connection.send({ kind: 'disabled' })
-    const llm = ctx.get('llm' as never) as PlannerLlm | undefined
-    const researchModel = process.env.DSH_KNOWLEDGE_RESEARCH_MODEL
-    const researchProvider = process.env.DSH_KNOWLEDGE_RESEARCH_PROVIDER ?? 'private-router'
+    const llm = ctx.get('llm' as never) as Pick<LlmRuntime, 'stream'> | undefined
+    const researchModel = process.env.DSH_KNOWLEDGE_RESEARCH_MODEL?.trim()
+    const researchProvider = process.env.DSH_KNOWLEDGE_RESEARCH_PROVIDER?.trim() || 'private-router'
     if (!llm || !researchModel) return connection.send({ kind: 'unconfigured' })
 
     const stopId = randomBytes(32).toString('hex')
@@ -632,25 +501,76 @@ export function indexHandler(ctx: Context) {
         }
         check()
         let progressSeq = 0
+        const startedAt = Date.now()
+        const timeline: ResearchStep[] = []
+        const journal = service.researchJournal
+        const owner = reader?.id ?? ''
+        const fingerprint = createHash('sha256')
+          .update(JSON.stringify([req.session, req.question, bases.map(base => base.id).sort()]))
+          .digest('hex')
+        const stopDigest = createHash('sha256').update(stopId).digest('hex')
+        journal?.admitResearchJob(
+          { id: jobId, owner, fingerprint, deadline: 0, stopDigest },
+          JSON.stringify({ timeline }),
+          startedAt,
+          'confirm',
+        )
         const principal = createHash('sha256')
           .update(reader
             ? JSON.stringify([reader.kind ?? 'local', reader.directory?.userSid ?? reader.id])
             : JSON.stringify(['session', req.session]))
           .digest('hex')
-        const report = await runPlannerResearch(
-          service, ext, llm, researchModel, researchProvider,
-          req, bases.map(base => base.id), reader, principal, jobSignal,
-          (preview, step) => {
-            check()
-            if (step !== undefined) {
-              connection.send({ kind: 'progress', seq: ++progressSeq, preview, step })
-            } else {
-              connection.send({ kind: 'activity', preview })
-            }
-          },
-        )
-        check()
-        send(report)
+        const decide = modelDecisions(llm, { provider: researchProvider, model: researchModel }, principal)
+        try {
+          const report = await runResearch(
+            service,
+            {
+              question: req.question,
+              baseIds: bases.map(base => base.id),
+              maxSteps: req.maxSteps,
+              placement: 'indexer',
+              reader: reader as SessionUser | undefined,
+              signal: jobSignal,
+              progress: (preview, step) => {
+                check()
+                if (step !== undefined) {
+                  timeline.push(step)
+                  connection.send({ kind: 'progress', seq: ++progressSeq, preview, step })
+                } else {
+                  connection.send({ kind: 'activity', preview })
+                }
+              },
+              activity: preview => {
+                check()
+                connection.send({ kind: 'activity', preview })
+              },
+            },
+            (turn, active, onOutput, onUsage) => decide(turn, active, onOutput, sample => {
+              onUsage?.(sample)
+              if (journal) {
+                try {
+                  journal.recordResearchCall(jobId, {
+                    queueMs: sample.queueMs ?? 0,
+                    inferenceMs: null,
+                    ...sample,
+                    dispatched: true,
+                  })
+                } catch { /* Telemetry must not interrupt verified research. */ }
+              }
+            }),
+          )
+          check()
+          report.timeline = timeline
+          report.elapsedMs = Math.max(0, Date.now() - startedAt)
+          report.usageRecorded = report.status === 'complete'
+            ? await service.tryRecordResearch(jobId, reader?.id ?? null, jobSignal)
+            : false
+          journal?.saveResearchJob(jobId, JSON.stringify({ timeline, report }), Date.now(), report.status)
+          send(report)
+        } catch (error) {
+          journal?.saveResearchJob(jobId, JSON.stringify({ timeline }), Date.now(), 'cancelled')
+          throw error
+        }
       } finally {
         release()
       }

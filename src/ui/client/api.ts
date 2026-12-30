@@ -907,6 +907,7 @@ export class KnowledgeApi {
     if (page.parent !== undefined) params.set('parent', page.parent)
     if (page.query) params.set('query', page.query)
     const response = await this.request('GET', `/bases/${encodeURIComponent(baseId)}/document-page?${params}`, undefined, undefined, signal)
+    checkSession(response)
     // Older hosts expose only the original snapshot endpoint.
     if (response.status === 404) return undefined
     return this.readEnvelope<DirectoryPage>(response)
@@ -918,6 +919,7 @@ export class KnowledgeApi {
     documents?: DocumentSummary[]; etag?: string
   }> {
     const response = await this.request('GET', `/bases/${encodeURIComponent(baseId)}/documents`, undefined, undefined, signal, previous)
+    checkSession(response)
     const etag = response.headers.get('etag') ?? undefined
     if (response.status === 304 && previous && etag === previous) return { etag }
     return { documents: await this.readEnvelope<DocumentSummary[]>(response), etag }

@@ -21,6 +21,9 @@ import { indexHandler } from '../src/tool-knowledge/index-host.js'
 import { exchange } from '../src/tool-knowledge/index-channel.js'
 import { registerBridge } from '../src/bridge.js'
 import { runResearch } from '../src/tool-knowledge/research.js'
+import { render as renderResearch } from '../src/tool-knowledge/research-tool.js'
+import { ollamaBase } from '../src/knowledge/ollama.js'
+import { InvalidRequestError } from '../src/knowledge/service-errors.js'
 import { clearPageTokens, createPageToken, pageMarker, releaseMarkedPageTokens, splitMarkedPages } from '../src/knowledge/page-markers.js'
 import { FakeTable } from './helpers/memory-kv-table.js'
 
@@ -167,12 +170,15 @@ describe('Browser bundle & minimal Cordis context safety (Issue #1 & #8)', () =>
       return stubModule()
     }) as { apply(ctx: unknown): void }
 
-    const slots: string[] = []
+    const registeredSlots: Array<{ id?: string; key?: string; name?: string; select?: unknown; priority?: unknown; order?: unknown }> = []
     const services: Record<string, unknown> = {
       slots: {
         inject(_name: string, cb: () => void) { cb() },
-        register(opts: { id?: string; key?: string; name?: string }) {
-          slots.push(opts.id ?? opts.key ?? opts.name ?? 'unknown')
+        register(opts: { id?: string; key?: string; name?: string; select?: unknown; priority?: unknown; order?: unknown }) {
+          if (opts.name === 'conversation.composer' && opts.select === undefined) {
+            throw new Error(`chain slot "${opts.name}" requires options.select`)
+          }
+          registeredSlots.push(opts)
           return () => {}
         },
       },
@@ -180,7 +186,12 @@ describe('Browser bundle & minimal Cordis context safety (Issue #1 & #8)', () =>
     }
     // Note: no `inject` method on `ctx` (matches benchmark-panel.mjs)!
     expect(() => exports.apply({ get: (k: string) => services[k], effect() {} })).not.toThrow()
-    expect(slots).toContain('knowledge-chat-view')
+    const chatSlot = registeredSlots.find(s => s.id === 'knowledge-chat-view')
+    expect(chatSlot?.name).toBe('conversation.input.dock')
+    const composerSlots = registeredSlots.filter(s => s.name === 'conversation.composer')
+    expect(composerSlots).toHaveLength(1)
+    expect(composerSlots[0]?.select).toBeTypeOf('function')
+    expect(composerSlots[0]?.priority).toBe(-100)
   })
 })
 
@@ -332,12 +343,32 @@ describe('filterDocumentIds, index-host ACLs & slots-before-approve (Issues #2, 
     const base = await service.createBase({ name: 'Public', config: { shared: true } })
     await service.addTextDocument({ baseId: base.id, title: 'doc.txt', content: 'hello world' })
     let releaseFirstLlm!: () => void
+    let callCount = 0
     const firstLlmStarted = new Promise<void>(resolve => {
       ctx.provide('llm' as never, {
         async *stream() {
-          resolve()
-          await new Promise<void>(r => { releaseFirstLlm = r })
-          yield { type: 'block-end', block: { type: 'tool-call', name: 'finish_research', arguments: JSON.stringify({ findings: [], gaps: [] }) } }
+          const idx = callCount++
+          if (idx === 0) {
+            resolve()
+            await new Promise<void>(r => { releaseFirstLlm = r })
+            yield {
+              type: 'block-end',
+              index: 0,
+              block: { type: 'tool-call', id: 'tc-1', name: 'search_library', arguments: JSON.stringify({ query: 'hello', plan: ['Find hello'] }) },
+            }
+            yield { type: 'finish', reason: { kind: 'tool-calls' } }
+            return
+          }
+          yield {
+            type: 'block-end',
+            index: 0,
+            block: {
+              type: 'tool-call',
+              id: 'tc-2',
+              name: 'finish_research',
+              arguments: JSON.stringify({ findings: [{ source: 'S1', claim: 'Greeting', quote: 'hello world' }], gaps: [] }),
+            },
+          }
           yield { type: 'finish', reason: { kind: 'tool-calls' } }
         },
       } as never)
@@ -365,7 +396,10 @@ describe('filterDocumentIds, index-host ACLs & slots-before-approve (Issues #2, 
         const ack = await client.read() as { kind: string }
         expect(ack.kind).toBe('approve')
         client.send({ kind: 'confirm' })
-        return client.read()
+        for (;;) {
+          const pkt = await client.read() as { kind: string; value?: unknown }
+          if (pkt.kind === 'result') return pkt.value
+        }
       })
       await firstLlmStarted
 
@@ -536,5 +570,331 @@ describe('Page-marker token release & research.ts citation href (Issues #10 & #1
     )
     const searchStep = steps.find(s => s.passages.length > 0)
     expect(searchStep?.passages[0]?.href).toBe('https://kb.example/knowledge/documents/doc-1?chunk=chunk-1&page=1')
+  })
+})
+
+describe('Audit #2A regressions: Thin-bridge research contract, Base ACLs & Ollama SSRF (#2, #5, #6)', () => {
+  it('routes thin-bridge knowledge_research through real runResearch with reader ACLs, verified quotes, journal, and schema-valid output (#2)', async () => {
+    vi.stubEnv('DSH_KNOWLEDGE_CHAT_READERS', '1')
+    vi.stubEnv('DSH_KNOWLEDGE_RESEARCH_MODEL', 'planner-v1')
+    const { ctx, service, login } = await startAdFixture()
+
+    const eng = await service.createBase({
+      name: 'Engineering',
+      config: { smb: { server: 'dc1.corp', share: 'Data', prefix: 'Engineering', localRoot: '/srv/kb', verifyFiles: 'open' } },
+    })
+    const allowedDoc = await service.addTextDocument({ baseId: eng.id, title: 'allowed.md', content: 'Project Orion launches on November 12.' })
+    const deniedDoc = await service.addTextDocument({ baseId: eng.id, title: 'secret.md', content: 'Project Orion secret budget is $99M.' })
+    const store = (service as unknown as { store: import('../src/knowledge/store.js').Store }).store
+    const hash = createHash('sha256').update('orion').digest('hex')
+    await store.putDocument({ ...store.getDocument(allowedDoc.id)!, sourceType: 'file', sourcePath: '/srv/kb/allowed.md', sourceHash: hash })
+    await store.putDocument({ ...store.getDocument(deniedDoc.id)!, sourceType: 'file', sourcePath: '/srv/kb/secret.md', sourceHash: hash })
+
+    const alice = await login('alice', 'alice-password')
+    let stepNum = 0
+    let enforceNoSecret = true
+    ctx.provide('llm' as never, {
+      async *stream(opts: { messages: Array<{ content: Array<{ text: string }> }> }) {
+        const turn = JSON.parse(opts.messages[0]!.content[0]!.text) as { plan: string[]; evidence: Array<{ source: string; text: string }> }
+        if (enforceNoSecret) {
+          // Denied document must NEVER enter planner evidence for Alice!
+          expect(JSON.stringify(turn.evidence)).not.toContain('$99M')
+        }
+        if (stepNum++ === 0) {
+          yield {
+            type: 'block-end',
+            index: 0,
+            block: { type: 'tool-call', id: 'c1', name: 'search_library', arguments: JSON.stringify({ query: 'Project Orion', plan: ['When does Orion launch?'] }) },
+          }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+        const orionSource = turn.evidence.find(item => item.text.includes('November 12'))?.source ?? 'S1'
+        yield {
+          type: 'block-end',
+          index: 0,
+          block: {
+            type: 'tool-call',
+            id: 'c2',
+            name: 'finish_research',
+            arguments: JSON.stringify({
+              findings: [{ source: orionSource, claim: 'Orion launches November 12', quote: 'Project Orion launches on November 12.' }],
+              gaps: [],
+            }),
+          },
+        }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+      },
+    } as never)
+
+    const handle = indexHandler(ctx)
+    const tools: Array<{ name: string; output?: { render?: (a: unknown, r: unknown) => unknown; presentationMeta?: (a: unknown, r: unknown) => unknown }; execute: (args: any, exec: any) => Promise<any> }> = []
+    const listeners = new Map<string, (...args: any[]) => any>()
+    const bridgeCtx = {
+      get(name: string) {
+        if (name === 'userQuestions') {
+          return {
+            async ask() {
+              return { answers: [{ id: 'knowledge.research.credit', selected: ['Confirm'] }] }
+            },
+          }
+        }
+        return undefined
+      },
+      on(event: string, fn: (...args: any[]) => any) { listeners.set(event, fn); return () => {} },
+      effect() {},
+      systemPrompt: { section() {} },
+      tools: { register(tool: any) { tools.push(tool) } },
+    }
+    registerBridge(bridgeCtx as never, handle, 'https://kb.example')
+    const preStep = listeners.get('agent/pre-step')!
+    const userMsg = { id: 'm-research', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'When does Orion launch?' }] }
+    // Attach reader token via bridge HTTP endpoint or direct watch? Pre-step starts watch without reader when DSH_KNOWLEDGE_REQUIRE_READER is unset;
+    // test with explicit reader by sending it via chat-reader header? Even better: test BOTH authenticated reader via IndexClient and bridge tool execution!
+    await preStep({ agent: { id: 'a-orion' }, messages: [userMsg], signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [userMsg] }))
+
+    // Also verify reader ACLs through direct authenticated watch with alice's reader token:
+    const watchAbort = new AbortController()
+    let aliceRun = ''
+    await new Promise<void>(resolve => {
+      void exchange(handle, watchAbort.signal, async client => {
+        client.send({ kind: 'watch', session: 'sess-orion-acl', origin: 'https://kb.example', message: 'm-acl', reader: alice.readerToken })
+        const ack = await client.read() as { kind: string; run?: string }
+        expect(ack.kind).toBe('watching')
+        aliceRun = ack.run!
+        resolve()
+        await new Promise<void>(r => watchAbort.signal.addEventListener('abort', () => r(), { once: true }))
+      }).catch(() => {})
+    })
+    try {
+      const aclReport = await exchange(handle, AbortSignal.timeout(5000), async client => {
+        client.send({ kind: 'research', session: 'sess-orion-acl', run: aliceRun, question: 'When does Orion launch?', baseIds: [eng.id] })
+        const ack = await client.read() as { kind: string }
+        expect(ack.kind).toBe('approve')
+        client.send({ kind: 'confirm' })
+        for (;;) {
+          const pkt = await client.read() as { kind: string; value?: any; step?: any }
+          if (pkt.kind === 'progress') {
+            expect(typeof pkt.step?.request).toBe('string')
+            expect(typeof pkt.step?.response).toBe('string')
+            expect(Array.isArray(pkt.step?.passages)).toBe(true)
+          }
+          if (pkt.kind === 'result') return pkt.value
+        }
+      })
+      expect(aclReport.status).toBe('complete')
+      expect(aclReport.usageRecorded).toBe(true)
+      expect(aclReport.steps.every((s: unknown) => typeof s === 'string')).toBe(true)
+      expect(aclReport.findings).toHaveLength(1)
+      expect(aclReport.findings[0]).toMatchObject({
+        baseId: eng.id,
+        documentId: allowedDoc.id,
+        quote: 'Project Orion launches on November 12.',
+      })
+      expect(typeof aclReport.findings[0].chunkId).toBe('string')
+      expect(typeof aclReport.findings[0].citation).toBe('string')
+      expect(Array.isArray(aclReport.timeline)).toBe(true)
+      expect(aclReport.timeline.length).toBeGreaterThanOrEqual(3)
+      // Verify ResearchJournal persisted the run for alice:
+      const runs = service.researchJournal?.researchRuns('alice')
+      expect(runs?.items.length).toBeGreaterThanOrEqual(1)
+      // Verify renderResearch formats without error:
+      const rendered = renderResearch(aclReport)
+      expect(rendered).toContain('Library research — complete')
+      expect(rendered).toContain('One research credit recorded.')
+    } finally {
+      watchAbort.abort()
+    }
+
+    // Now execute the registered thin-bridge `knowledge_research` tool end-to-end:
+    stepNum = 0
+    enforceNoSecret = false
+    const researchTool = tools.find(t => t.name === 'knowledge_research')!
+    const bridgeOut = await researchTool.execute(
+      { question: 'When does Orion launch?', baseId: eng.id },
+      { agent: { id: 'a-orion' }, callId: 'call-orion', signal: new AbortController().signal },
+    )
+    expect(bridgeOut.status).toBe('complete')
+    expect(bridgeOut.usageRecorded).toBe(true)
+    expect(bridgeOut.findings[0]?.documentId).toBe(allowedDoc.id)
+    expect(bridgeOut.timeline.every((s: any) => typeof s.request === 'string' && typeof s.response === 'string' && Array.isArray(s.passages))).toBe(true)
+    // Verify presentationMeta & render callbacks on the registered thin-bridge tool:
+    const meta = researchTool.output?.presentationMeta?.({ question: 'When does Orion launch?' }, bridgeOut) as { status?: string; timeline?: unknown[] }
+    expect(meta?.status).toBe('complete')
+    expect(Array.isArray(meta?.timeline)).toBe(true)
+    const renderedBlocks = researchTool.output?.render?.({ question: 'When does Orion launch?' }, bridgeOut) as Array<{ text?: string }>
+    expect(renderedBlocks?.[0]?.text).toContain('Library research — complete')
+
+    // Verify runResearch read_source + recheck enforce filterDocumentIds when reader access is revoked mid-run:
+    const chunkSpy = vi.spyOn(service, 'chunkAtIndex')
+    const aliceRec = service.auth.chatReaders.get(alice.readerToken)!
+    let allowAllowedDoc = true
+    const origFilter = service.filterDocumentIds.bind(service)
+    const filterSpy = vi.spyOn(service, 'filterDocumentIds').mockImplementation(async (u, ids, sig, fresh) => {
+      const set = await origFilter(u, ids, sig, fresh)
+      if (!allowAllowedDoc) set.delete(allowedDoc.id)
+      return set
+    })
+    try {
+      let revokeTurn = 0
+      await expect(runResearch(
+        service,
+        { question: 'Read Orion', baseIds: [eng.id], maxSteps: 4, reader: aliceRec.user, signal: new AbortController().signal },
+        async () => {
+          if (revokeTurn++ === 0) return { name: 'search_library', args: { query: 'Project Orion', plan: ['Read Orion'] } }
+          allowAllowedDoc = false
+          return { name: 'read_source', args: { source: 'S1', offset: 0 } }
+        },
+      )).rejects.toThrow(/access changed/i)
+      expect(chunkSpy).not.toHaveBeenCalled()
+    } finally {
+      filterSpy.mockRestore()
+      chunkSpy.mockRestore()
+    }
+  })
+
+  it('enforces settings permission and full-document ACLs on export, restore, PATCH, and DELETE (#5)', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'kb-acl-exp-'))
+    cleanups.push(() => rm(root, { recursive: true, force: true }))
+    const usersFile = join(root, 'users.json')
+    const policyFile = join(root, 'policy.json')
+    await writeFile(usersFile, JSON.stringify({
+      users: {
+        syncer: { password: 'syncer-password', groups: ['KB-Readers', 'KB-Syncers'], paths: ['**'] },
+        partialAdmin: { password: 'partial-password', groups: ['KB-Readers', 'KB-Admins'], paths: ['Engineering', 'Engineering/allowed.md'] },
+        fullAdmin: { password: 'full-password', groups: ['KB-Readers', 'KB-Admins'], paths: ['**'] },
+      },
+    }))
+    await writeFile(policyFile, JSON.stringify({
+      read: ['KB-Readers'],
+      settings: ['KB-Admins'],
+      sync: ['KB-Admins', 'KB-Syncers'],
+      models: ['KB-Admins'],
+      policy: ['KB-Admins'],
+    }))
+
+    const ctx = new Context()
+    ctx.provide('webServer', { host: '127.0.0.1', register: () => () => {} })
+    ctx.provide('storageDomain', { open: async () => fakeDomain() })
+    const fiber = await ctx.plugin(KnowledgeService, {
+      ...Config({} as Config),
+      embeddingProvider: 'none',
+      embeddingModel: '',
+      chunkStorePath: join(root, 'chunks.sqlite'),
+      authMode: 'ad',
+      adBackend: 'mock',
+      adMockFile: usersFile,
+      adGroupPolicyFile: policyFile,
+    })
+    const service = ctx.get('knowledge') as KnowledgeService
+    await service.whenReady()
+    const route = knowledgeRoute(service)
+    if (route.kind !== 'prefix') throw new Error('Expected prefix route')
+    const server = createServer((req, res) => { void route.handler(req, res) })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const addr = server.address() as { port: number }
+    const baseUrl = `http://127.0.0.1:${addr.port}/knowledge`
+    cleanups.push(async () => {
+      await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections() })
+      await fiber.dispose()
+    })
+
+    const call = async (method: string, path: string, cookie?: string, body?: unknown) => {
+      const res = await fetch(baseUrl + path, {
+        method,
+        headers: { ...(body !== undefined ? { 'content-type': 'application/json' } : {}), ...(cookie ? { cookie } : {}) },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      })
+      return { status: res.status, headers: res.headers, text: await res.text() }
+    }
+    const login = async (username: string, password: string) => {
+      const res = await call('POST', '/auth/login', undefined, { username, password })
+      expect(res.status).toBe(200)
+      return res.headers.getSetCookie().find(h => h.startsWith('dsh_kb_session='))?.split(';')[0] ?? ''
+    }
+
+    const eng = await service.createBase({
+      name: 'Engineering',
+      config: { smb: { server: 'dc1.corp', share: 'Data', prefix: 'Engineering', localRoot: '/srv/kb', verifyFiles: 'open' } },
+    })
+    const hr = await service.createBase({
+      name: 'HR',
+      config: { smb: { server: 'dc1.corp', share: 'Data', prefix: 'HR', localRoot: '/srv/hr', verifyFiles: 'open' } },
+    })
+    const store = (service as unknown as { store: import('../src/knowledge/store.js').Store }).store
+    const delegated = {
+      id: 'delegated-od-1',
+      name: 'FullAdmin OneDrive',
+      description: '',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      config: {
+        ownerId: 'fullAdmin',
+        sharepoint: { target: 'Private OneDrive folder', oneDrive: true, driveId: 'onedrive:test-1', delegated: 'fp-1' },
+      },
+    }
+    await store.putBase(delegated)
+    const allowedDoc = await service.addTextDocument({ baseId: eng.id, title: 'allowed.md', content: 'public info' })
+    const secretDoc = await service.addTextDocument({ baseId: eng.id, title: 'secret.md', content: 'top secret' })
+    const h = createHash('sha256').update('z').digest('hex')
+    await store.putDocument({ ...store.getDocument(allowedDoc.id)!, sourceType: 'file', sourcePath: '/srv/kb/allowed.md', sourceHash: h })
+    await store.putDocument({ ...store.getDocument(secretDoc.id)!, sourceType: 'file', sourcePath: '/srv/kb/secret.md', sourceHash: h })
+
+    const syncerCookie = await login('syncer', 'syncer-password')
+    const partialCookie = await login('partialAdmin', 'partial-password')
+    const fullCookie = await login('fullAdmin', 'full-password')
+
+    // 1. Sync-only user gets 403 on all /export* routes (requires 'settings').
+    expect((await call('POST', `/bases/${eng.id}/export/estimate`, syncerCookie, {})).status).toBe(403)
+    expect((await call('POST', `/bases/${eng.id}/export`, syncerCookie, { directory: root })).status).toBe(403)
+    expect((await call('POST', `/bases/${eng.id}/export/cancel`, syncerCookie, { exportId: 'x'.repeat(20) })).status).toBe(403)
+
+    // 2. Partial-access admin cannot export, estimate, restore, or flip shared=true on a base with denied docs.
+    expect((await call('POST', `/bases/${eng.id}/export/estimate`, partialCookie, {})).status).toBe(403)
+    expect((await call('POST', `/bases/${eng.id}/export`, partialCookie, { directory: root })).status).toBe(403)
+    expect((await call('POST', `/bases/${eng.id}/restore`, partialCookie, { name: 'Clone' })).status).toBe(403)
+    expect((await call('PATCH', `/bases/${eng.id}`, partialCookie, { config: { shared: true } })).status).toBe(403)
+
+    // 3. Partial-access admin cannot restore, PATCH, or DELETE denied HR base (404).
+    expect((await call('POST', `/bases/${hr.id}/restore`, partialCookie, { name: 'HR Clone' })).status).toBe(404)
+    expect((await call('PATCH', `/bases/${hr.id}`, partialCookie, { name: 'Renamed HR' })).status).toBe(404)
+    expect((await call('DELETE', `/bases/${hr.id}`, partialCookie)).status).toBe(404)
+
+    // 4. Delegated OneDrive base refuses export/restore even for owner, and refuses PATCH/DELETE by other admin.
+    expect((await call('PATCH', `/bases/${delegated.id}`, partialCookie, { name: 'Hijacked' })).status).toBe(404)
+    expect((await call('DELETE', `/bases/${delegated.id}`, partialCookie)).status).toBe(404)
+    await expect(service.estimateBaseExport(delegated.id, undefined, service.auth.authenticate({ headers: { cookie: fullCookie } }))).rejects.toThrow(/Delegated OneDrive/)
+    await expect(service.restoreBase(delegated.id, 'Copy', undefined, service.auth.authenticate({ headers: { cookie: fullCookie } }))).rejects.toThrow(/Delegated OneDrive/)
+
+    // 5. PATCH forbids mutating ownerId.
+    expect((await call('PATCH', `/bases/${eng.id}`, fullCookie, { config: { ownerId: 'attacker' } })).status).toBe(403)
+  })
+
+  it('requires models permission on /local-ollama/*, /ocr/*, /local-ocr, /local-models, /model-suggestions, and hardens ollamaBase (#6)', async () => {
+    const { call, login } = await startAdFixture()
+    const alice = await login('alice', 'alice-password')
+
+    // Read-only user is rejected (403) on all model-management & Ollama SSRF surfaces:
+    expect((await call('GET', '/local-ollama/tags?baseUrl=http://169.254.169.254', { cookie: alice.cookie })).status).toBe(403)
+    expect((await call('GET', '/local-ollama/status?model=x', { cookie: alice.cookie })).status).toBe(403)
+    expect((await call('GET', '/local-ollama/pulls', { cookie: alice.cookie })).status).toBe(403)
+    expect((await call('GET', '/ocr/install-status', { cookie: alice.cookie })).status).toBe(403)
+    expect((await call('GET', '/local-ocr', { cookie: alice.cookie })).status).toBe(403)
+    expect((await call('GET', '/local-models', { cookie: alice.cookie })).status).toBe(403)
+    expect((await call('GET', '/model-suggestions', { cookie: alice.cookie })).status).toBe(403)
+    expect((await call('POST', '/probe-embedding-dimensions', { cookie: alice.cookie, body: {} })).status).toBe(403)
+    // Read-only user CAN still read /local-model-status:
+    expect((await call('GET', '/local-model-status', { cookie: alice.cookie })).status).toBe(200)
+
+    // ollamaBase hardening:
+    expect(ollamaBase('')).toBe('http://127.0.0.1:11434')
+    expect(ollamaBase('http://127.0.0.1:11434///')).toBe('http://127.0.0.1:11434')
+    expect(ollamaBase('https://ollama.internal/v1/')).toBe('https://ollama.internal/v1')
+    expect(() => ollamaBase('file:///etc/passwd')).toThrow(InvalidRequestError)
+    expect(() => ollamaBase('ftp://127.0.0.1:11434')).toThrow(InvalidRequestError)
+    expect(() => ollamaBase('http://user:pass@127.0.0.1:11434')).toThrow(InvalidRequestError)
+    expect(() => ollamaBase('http://127.0.0.1:11434?x=1')).toThrow(InvalidRequestError)
+    expect(() => ollamaBase('http://127.0.0.1:11434#frag')).toThrow(InvalidRequestError)
+    expect(() => ollamaBase('not a url')).toThrow(InvalidRequestError)
   })
 })

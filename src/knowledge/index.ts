@@ -111,7 +111,7 @@ import {
   type OllamaPullStatus,
 } from './ollama.js'
 import { AccessController, graphPublicationPending } from './acl.js'
-import { AuthService } from './auth/service.js'
+import { AuthError, AuthService } from './auth/service.js'
 export { AuthError } from './auth/service.js'
 import type { AuthStatus, Permission, SessionUser } from './auth/session.js'
 import { documentHeader, documentHeaders } from './document-header.js'
@@ -1586,10 +1586,42 @@ export class KnowledgeService extends Service {
     this.requireStore().markNotificationRead(id, userId)
   }
 
+  getBase(baseId: string): KnowledgeBase | undefined {
+    return this.requireStore().getBase(baseId)
+  }
+
+  /** Verify `actor` has fresh access to `baseId` and EVERY document inside it.
+   *  When `rejectDelegated` is set, delegated OneDrive bases are always refused. */
+  async assertFullBaseAccess(
+    actor: SessionUser | null | undefined,
+    baseId: string,
+    signal?: AbortSignal,
+    options: { rejectDelegated?: boolean } = {},
+  ): Promise<void> {
+    const store = this.requireStore()
+    const base = store.getBase(baseId)
+    if (base === undefined) throw new NotFoundError(`knowledge base not found: ${baseId}`)
+    if (options.rejectDelegated && base.config?.sharepoint?.delegated !== undefined) {
+      throw new AuthError(403, 'forbidden', 'Delegated OneDrive bases cannot be exported or restored.')
+    }
+    if (this.authMode === 'none') return
+    if (!actor) throw new NotFoundError(`knowledge base not found: ${baseId}`)
+    if (!await this.canAccessBase(actor, baseId, signal, true)) {
+      throw new NotFoundError(`knowledge base not found: ${baseId}`)
+    }
+    const headers = [...store.catalog.iterate(baseId)]
+    if (headers.length === 0) return
+    const allowed = await this.access.allowedRows(actor, headers, signal, true)
+    if (allowed.size !== headers.length) {
+      throw new AuthError(403, 'forbidden', 'Full access to every document in this knowledge base is required.')
+    }
+  }
+
   /** Estimate uncompressed export size for one base using indexed catalog iteration. */
-  async estimateBaseExport(baseId: string, signal?: AbortSignal): Promise<{ bytes: number; external: number }> {
+  async estimateBaseExport(baseId: string, signal?: AbortSignal, actor?: SessionUser | null): Promise<{ bytes: number; external: number }> {
     const store = this.requireStore()
     if (store.getBase(baseId) === undefined) throw new NotFoundError(`knowledge base not found: ${baseId}`)
+    await this.assertFullBaseAccess(actor, baseId, signal, { rejectDelegated: true })
     const stats = store.chunkStats([baseId])
     let bytes = 2048 + stats.count * (384 + 4 * (stats.dimensions ?? 0))
     let external = 0
@@ -1624,11 +1656,13 @@ export class KnowledgeService extends Service {
     destination: string,
     request?: AbortSignal,
     exportId: string = crypto.randomUUID(),
+    actor?: SessionUser | null,
   ): Promise<BaseExportResult> {
     const store = this.requireStore()
     if (store.getBase(baseId) === undefined) throw new NotFoundError(`knowledge base not found: ${baseId}`)
     if (this.exporting !== undefined) throw new ConflictError('Another knowledge base is already being exported.')
     if (!/^[a-zA-Z0-9_-]{16,80}$/.test(exportId)) throw new InvalidRequestError('Invalid export ID')
+    await this.assertFullBaseAccess(actor, baseId, request, { rejectDelegated: true })
     const controller = new AbortController()
     const signal = AbortSignal.any([controller.signal, this.shutdown.signal, ...(request ? [request] : [])])
     const progress = { done: 0, total: 0, cancellable: true }
@@ -1644,6 +1678,7 @@ export class KnowledgeService extends Service {
           try {
             await this.pauseLocked()
             result = await this.withBaseWriteLock(baseId, async () => {
+              await this.assertFullBaseAccess(actor, baseId, signal, { rejectDelegated: true })
               const base = store.getBase(baseId)
               if (base === undefined) throw new NotFoundError(`knowledge base not found: ${baseId}`)
               return exportSnapshot(
@@ -2135,18 +2170,34 @@ export class KnowledgeService extends Service {
   /** Cherry-style restore: re-embed every source document into a fresh base
    *  (with the source's current config), returning the new base. Raw source
    *  files are copied across so the restored base keeps the rebuild source. */
-  async restoreBase(sourceBaseId: string, name: string, config?: BaseConfig): Promise<KnowledgeBase> {
-    return this.trackImport(() => this.restoreBaseContents(sourceBaseId, name, config))
+  async restoreBase(
+    sourceBaseId: string,
+    name: string,
+    config?: BaseConfig,
+    actor?: SessionUser | null,
+    signal?: AbortSignal,
+  ): Promise<KnowledgeBase> {
+    return this.trackImport(() => this.restoreBaseContents(sourceBaseId, name, config, actor, signal))
   }
 
-  private async restoreBaseContents(sourceBaseId: string, name: string, config?: BaseConfig): Promise<KnowledgeBase> {
+  private async restoreBaseContents(
+    sourceBaseId: string,
+    name: string,
+    config?: BaseConfig,
+    actor?: SessionUser | null,
+    signal?: AbortSignal,
+  ): Promise<KnowledgeBase> {
     const store = this.requireStore()
-    const source = store.getBase(sourceBaseId)
-    if (source === undefined) throw new Error(`knowledge base not found: ${sourceBaseId}`)
-    const ordered = restoreOrder(store.listDocuments(sourceBaseId))
-    if (ordered.some(doc => this.indexing.has(doc.id) || this.processingControllers.has(doc.id))) {
-      throw new ConflictError('source is still being indexed; retry after processing completes')
-    }
+    const { source, ordered } = await this.withBaseWriteLock(sourceBaseId, async () => {
+      await this.assertFullBaseAccess(actor, sourceBaseId, signal, { rejectDelegated: true })
+      const current = store.getBase(sourceBaseId)
+      if (current === undefined) throw new NotFoundError(`knowledge base not found: ${sourceBaseId}`)
+      const docs = restoreOrder(store.listDocuments(sourceBaseId))
+      if (docs.some(doc => this.indexing.has(doc.id) || this.processingControllers.has(doc.id))) {
+        throw new ConflictError('source is still being indexed; retry after processing completes')
+      }
+      return { source: current, ordered: docs }
+    })
     // A model change overrides only the selected fields, including an
     // explicit opt-out of inherited reranking. No disk watcher is cloned.
     const base = await this.createBase({

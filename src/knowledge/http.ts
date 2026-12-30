@@ -739,21 +739,44 @@ async function route(
       return undefined
     }
     if (segments.length === 2) {
+      if (authMode !== 'none') {
+        if (service.canAccessBase && !await service.canAccessBase(user, baseId, searchSignal, true)) {
+          throw new NotFoundError(`knowledge base not found: ${baseId}`)
+        }
+        const existing = service.getBase(baseId)
+        if (existing?.config?.sharepoint?.delegated !== undefined && existing.config.ownerId !== user?.id) {
+          throw new AuthError(403, 'forbidden', 'Cannot modify another user\'s delegated OneDrive base')
+        }
+        if (method === 'PATCH' && typeof body.config === 'object' && body.config !== null) {
+          const patchConfig = body.config as Record<string, unknown>
+          if ('ownerId' in patchConfig && patchConfig.ownerId !== existing?.config?.ownerId) {
+            throw new AuthError(403, 'forbidden', 'Cannot change knowledge base owner')
+          }
+          if (typeof patchConfig.sharepoint === 'object' && patchConfig.sharepoint !== null) {
+            const spPatch = patchConfig.sharepoint as Record<string, unknown>
+            if ('delegated' in spPatch && spPatch.delegated !== existing?.config?.sharepoint?.delegated) {
+              throw new AuthError(403, 'forbidden', 'Cannot modify delegated OneDrive binding')
+            }
+          }
+          if (patchConfig.shared === true && existing?.config?.shared !== true) {
+            await service.assertFullBaseAccess(user, baseId, searchSignal)
+          }
+        }
+      }
       if (method === 'PATCH') return service.renameBase(baseId, body as unknown as UpdateBaseRequest)
       if (method === 'DELETE') return service.deleteBase(baseId).then(() => ({ deleted: true }))
       return undefined
     }
     if (segments.length === 4 && segments[2] === 'export' && method === 'POST') {
-      if (authMode !== 'none' && service.canAccessBase && !await service.canAccessBase(user, baseId, searchSignal)) {
+      if (authMode !== 'none' && service.canAccessBase && !await service.canAccessBase(user, baseId, searchSignal, true)) {
         throw new NotFoundError(`knowledge base not found: ${baseId}`)
       }
       if (segments[3] === 'cancel') return service.cancelBaseExport(baseId, body.exportId)
-      if (segments[3] === 'estimate') return service.estimateBaseExport(baseId, searchSignal)
+      if (segments[3] === 'estimate') return service.estimateBaseExport(baseId, searchSignal, authMode !== 'none' ? (user ?? null) : null)
       return undefined
     }
     if (segments.length === 3) {
-      const isRestore = segments[2] === 'restore' && method === 'POST'
-      if (authMode !== 'none' && !isRestore && service.canAccessBase && !await service.canAccessBase(user, baseId, searchSignal)) {
+      if (authMode !== 'none' && service.canAccessBase && !await service.canAccessBase(user, baseId, searchSignal, true)) {
         throw new NotFoundError(`knowledge base not found: ${baseId}`)
       }
       if (segments[2] === 'stats' && method === 'GET') return service.stats(baseId)
@@ -761,7 +784,8 @@ async function route(
         if (typeof body.directory !== 'string') throw new InvalidRequestError('Select an export directory')
         if (body.exportId !== undefined && typeof body.exportId !== 'string') throw new InvalidRequestError('Invalid export ID')
         const exportId = body.exportId as string | undefined
-        const runExport = () => service.exportBase(baseId, body.directory as string, searchSignal, exportId)
+        const actor = authMode !== 'none' ? (user ?? null) : null
+        const runExport = () => service.exportBase(baseId, body.directory as string, searchSignal, exportId, actor)
         if (typeof body.operationId === 'string') {
           if (!/^[a-zA-Z0-9_-]{16,80}$/.test(body.operationId)) throw new InvalidRequestError('Invalid operation ID')
           const owner = receiptOwner('operations')
@@ -808,7 +832,13 @@ async function route(
         const config = typeof body.config === 'object' && body.config !== null
           ? body.config as BaseConfig
           : undefined
-        return service.restoreBase(baseId, typeof body.name === 'string' ? body.name : '', config)
+        return service.restoreBase(
+          baseId,
+          typeof body.name === 'string' ? body.name : '',
+          config,
+          authMode !== 'none' ? (user ?? null) : null,
+          searchSignal,
+        )
       }
       if (segments[2] === 'import-directory' && method === 'POST') {
         return service.importDirectory({ baseId, path: typeof body.path === 'string' ? body.path : '' })
@@ -1172,9 +1202,10 @@ function requiredPermission(method: string, segments: string[]): Permission | un
   if (root === 'admin') return 'policy'
   if (root === 'config' || root === 'processors' || root === 'sharepoint') return 'settings'
   if (root === 'import-directory' || root === 'reindex' || root === 'indexing-status') return 'sync'
+  if (root === 'local-model-status') return method === 'GET' ? 'read' : 'models'
   if (root === 'ocr' || root === 'local-models' || root === 'local-ocr' || root === 'local-ollama'
-    || root === 'local-model-status' || root === 'probe-embedding-dimensions') {
-    return method === 'GET' ? 'read' : 'models'
+    || root === 'model-suggestions' || root === 'probe-embedding-dimensions') {
+    return 'models'
   }
   if (root === 'onedrive' || root === 'search' || root === 'chat-view' || root === 'notifications') return 'read'
   if (root === 'groups' || root === 'knowledge-toggle') return method === 'GET' ? 'read' : 'settings'
@@ -1182,7 +1213,7 @@ function requiredPermission(method: string, segments: string[]): Permission | un
     if (segments.length === 1) return method === 'GET' ? 'read' : 'settings'
     if (segments.length === 2) return 'settings'
     if (segments[2] === 'sharepoint') return segments[3] === 'sync' ? 'sync' : 'read'
-    if (segments[2] === 'restore') return 'settings'
+    if (segments[2] === 'restore' || segments[2] === 'export') return 'settings'
     if (method === 'GET') return 'read'
     return 'sync'
   }

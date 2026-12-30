@@ -60,14 +60,7 @@ class Warming extends Error {}
 
 export class ResearchOutputLimit extends Error {}
 
-export interface ResearchReport {
-  status: string
-  gaps: string[]
-  steps: unknown[]
-  plan: unknown[]
-  findings: Array<{ source?: string; quote?: string; claim?: string }>
-  usageRecorded?: boolean
-}
+export type ResearchReport = FullResearchReport
 
 export interface ResearchExecuteArgs {
   question: string

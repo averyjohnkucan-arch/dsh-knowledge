@@ -5,6 +5,7 @@
  */
 
 import { en, type Translate } from './locales.js'
+import type { ClientMode } from './reader-layout.js'
 import { Capacity } from '../../knowledge/shared-work.js'
 import { citationFragmentIndex, citationReasons, parseOriginalSourceUrl } from '../../knowledge/citations.js'
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
@@ -86,8 +87,12 @@ interface TabInfo {
   }
 }
 
-function documentPath(docId: string): string {
-  return '/knowledge/documents/' + encodeURIComponent(docId)
+export const ViewerBridge = React.createContext<ClientMode['bridge']>(undefined)
+
+function useDocumentPath(docId: string): string {
+  const bridge = React.useContext(ViewerBridge)
+  const relay = bridge && bridge.publicOrigin !== window.location.origin && !bridge.chatReaders
+  return (relay ? '/api/knowledge/viewer' : '/knowledge') + '/documents/' + encodeURIComponent(docId)
 }
 
 interface SourceProps { useTabInfo: () => TabInfo }
@@ -282,10 +287,12 @@ const TextSegment = React.memo(function TextSegment({ part, focus }: {
 
 export function KnowledgeSource(props: SourceProps & { revision?: string; onReload?: () => void; onReturn?: () => void }): React.JSX.Element {
   const t = React.useContext(ViewerLocale)
+  const bridge = React.useContext(ViewerBridge)
   const params = props.useTabInfo().tab.navigation.params
   const href = params?.href ?? ''
   const [attempt, setAttempt] = useState(0)
-  const target = useMemo(() => parseTarget(href), [href])
+  const origin = bridge?.publicOrigin ?? window.location.origin
+  const target = useMemo(() => parseTarget(href, origin), [href, origin])
   if (!target) return <p>{t('viewerNotDocument')}</p>
   return <TextDocument key={JSON.stringify([href, props.revision, attempt])}
     target={target} title={params?.title} revision={props.revision} onReturn={props.onReturn}
@@ -335,7 +342,7 @@ function TextDocument({ target, title, revision, reload, onReturn }: {
   const position = useRef({ width: 0, height: 0, top: 0 })
   const movedWhileLoading = useRef(false)
   const [edgeRetry, setEdgeRetry] = useState(0)
-  const path = documentPath(target.docId) + '/text-window'
+  const path = useDocumentPath(target.docId) + '/text-window'
   const first = parts[0]
   const last = parts.at(-1)
   const focus = initial.current?.focus
@@ -527,7 +534,7 @@ const NO_BOXES: CitationViewResponse['boxes'] = []
 
 const OriginalPage = React.memo(function OriginalPage({ docId, page, revision, onReload, active, boxes, title, onRatio, onSelect, selected }: OriginalPageProps): React.JSX.Element {
   const t = React.useContext(ViewerLocale)
-  const path = documentPath(docId)
+  const path = useDocumentPath(docId)
   const [status, setStatus] = useState<'waiting' | 'loading' | 'ready' | 'error'>('waiting')
   const [attempt, setAttempt] = useState(0)
   const initiallyCited = useRef(active)
@@ -606,9 +613,10 @@ function webFrame(body: string): string {
 
 function CitationDocument({ params }: { params: OriginalParams }): React.JSX.Element {
   const t = React.useContext(ViewerLocale)
-  const target = params.href === undefined ? undefined : parseTarget(params.href)
+  const bridge = React.useContext(ViewerBridge)
+  const target = params.href === undefined ? undefined : parseTarget(params.href, bridge?.publicOrigin ?? window.location.origin)
   const docId = target?.docId
-  const path = documentPath(docId ?? '')
+  const path = useDocumentPath(docId ?? '')
   const requestedPage = params.page ?? target?.page
   const chunkId = params.chunkId ?? target?.chunkId
   const [view, setView] = useState<CitationViewResponse | undefined>(undefined)
@@ -834,6 +842,14 @@ function CitationDocument({ params }: { params: OriginalParams }): React.JSX.Ele
   if (!showText && target && view.publication && (view.original?.kind === 'html-file' || web?.text?.trim())) {
     const externalUrl = new URL(publishedOriginal(target, view.publication))
     externalUrl.searchParams.set('inline', '1')
+    const relayHtml = !web && bridge && bridge.publicOrigin !== window.location.origin && !bridge.chatReaders
+    const frameUrl = relayHtml
+      ? new URL(`/api/knowledge/viewer/documents/${encodeURIComponent(target.docId)}/raw`, window.location.origin)
+      : externalUrl
+    if (relayHtml) {
+      frameUrl.searchParams.set('publication', view.publication)
+      frameUrl.searchParams.set('inline', '1')
+    }
     const destination = web ? website : externalUrl.href
     return (
       <section style={{ height: '100%', display: 'flex', flexDirection: 'column', minHeight: 0 }}>
@@ -847,12 +863,12 @@ function CitationDocument({ params }: { params: OriginalParams }): React.JSX.Ele
           ? <pre style={{ overflow: 'auto', whiteSpace: 'pre-wrap', padding: 18 }}>{web.text}</pre>
           : <iframe title={t('viewerOriginal')} sandbox="" referrerPolicy="no-referrer"
               style={{ border: 0, flex: 1, width: '100%', background: '#fff' }}
-              src={web ? undefined : externalUrl.href} srcDoc={web ? webFrame(web.text!) : undefined} />}
+              src={web ? undefined : frameUrl.href} srcDoc={web ? webFrame(web.text!) : undefined} />}
       </section>
     )
   }
   if (view.kind === 'unsupported' || view.imageUrl === undefined || !view.revision || showText) {
-    const url = new URL(params.href!, window.location.origin)
+    const url = new URL(params.href!, bridge?.publicOrigin ?? window.location.origin)
     const readingAnotherPage = showText && view.kind !== 'unsupported' && view.kind !== 'original' && displayPage !== view.page
     if (readingAnotherPage) {
       for (const key of ['chunk', 'quote', 'quoteHint', 'excerpt']) url.searchParams.delete(key)
@@ -946,8 +962,8 @@ function CitationDocument({ params }: { params: OriginalParams }): React.JSX.Ele
   )
 }
 
-export function installKnowledgeSource(ctx: Context, t: Translate = english): void {
-  const parseLink = (href: string) => parseTarget(href)
+export function installKnowledgeSource(ctx: Context, t: Translate = english, bridge?: ClientMode['bridge']): void {
+  const parseLink = (href: string) => parseTarget(href, bridge?.publicOrigin ?? (typeof window !== 'undefined' ? window.location.origin : undefined))
   ctx.inject?.(['sidebarRight', 'sidebarRightTabs'], scope => {
     const sidebar = (scope as unknown as { sidebarRight: { active?(): { id: string } | undefined; openTab(kind: string, options: { params: { href: string; title: string } }): void } }).sidebarRight
     const tabs = (scope as unknown as { sidebarRightTabs: { register(value: unknown): () => void } }).sidebarRightTabs
@@ -963,7 +979,11 @@ export function installKnowledgeSource(ctx: Context, t: Translate = english): vo
             return listenForDismiss(document, foreground => !foreground && sidebar.active?.()?.id === tab.id,
               () => tab.actions!.close())
           }, [tab.visible, tab.id, tab.actions])
-          return <ViewerLocale.Provider value={t}><Viewer useTabInfo={() => info} /></ViewerLocale.Provider>
+          return (
+            <ViewerBridge.Provider value={bridge}>
+              <ViewerLocale.Provider value={t}><Viewer useTabInfo={() => info} /></ViewerLocale.Provider>
+            </ViewerBridge.Provider>
+          )
         }))
     }
     registerViewer(TAB_ID, () => t('viewerSource'), KnowledgeSource)

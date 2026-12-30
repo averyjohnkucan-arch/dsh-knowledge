@@ -1,7 +1,9 @@
 import type { KnowledgeService } from '../knowledge/index.js'
+import type { SessionUser } from '../knowledge/auth/session.js'
 import { untilAbort } from '../knowledge/shared-work.js'
 import { ensureWellFormed, snapSliceEnd } from '../knowledge/text-safety.js'
 import type { SearchHit } from '../knowledge/types.js'
+import { readerSearchPolicy } from './reader-policy.js'
 import { citationOf, clipRange, searchDiagnostics } from './render.js'
 import type { ResearchCheckpoint } from './research-checkpoint.js'
 import { passageOnPage, researchRead, ResearchReadTimeout } from './research-read.js'
@@ -239,6 +241,7 @@ export function researchRequest(service: KnowledgeService, input: { question: st
 export async function runResearch(service: KnowledgeService, input: {
   question: string; baseIds?: string[]; maxSteps?: number; agentId?: string; signal: AbortSignal
   placement?: 'indexer' | 'harness'
+  reader?: SessionUser
   checkpoint?: { deadline: number; state?: ResearchCheckpoint; save(state: ResearchCheckpoint): void }
   retainDeliveryCheck?: (check: () => Promise<void>) => void
   progress?: (preview: string, step?: ResearchStep) => void
@@ -247,7 +250,7 @@ export async function runResearch(service: KnowledgeService, input: {
     authorize: (active: AbortSignal) => Promise<void>) => Promise<T>
   presence?: { decide<T>(signal: AbortSignal, call: (active: AbortSignal) => Promise<T>): Promise<T> }
 }, decide?: Decide): Promise<ResearchReport> {
-  const { question, limit, scope, bases } = researchRequest(service, input)
+  const { question, limit, scope } = researchRequest(service, input)
   const lifetime = AbortSignal.any([input.signal, service.serviceSignal])
   lifetime.throwIfAborted()
   const resume = input.checkpoint?.state
@@ -257,6 +260,15 @@ export async function runResearch(service: KnowledgeService, input: {
   const budget = input.checkpoint?.deadline ? Math.max(0, input.checkpoint.deadline - Date.now()) : 300_000
   const signal = scheduled ? lifetime : AbortSignal.any([lifetime, AbortSignal.timeout(Math.min(300_000, budget))])
   if (budget <= 0 || (resume && resume.step > limit)) throw new Error('Research deadline expired.')
+  const authorizedBases = async (active: AbortSignal): Promise<string[]> => {
+    const ids = scope()
+    if (!input.reader || typeof service.canAccessBase !== 'function') return ids
+    const checks = await Promise.all(ids.map(async id => (
+      await service.canAccessBase(input.reader, id, active, true) ? id : undefined
+    )))
+    return checks.filter((id): id is string => id !== undefined)
+  }
+  const bases = await authorizedBases(signal)
   const steps = [...(resume?.steps ?? [])]
   const plan = [...(resume?.plan ?? [])]
   const sources = new Map<string, Source>()
@@ -278,14 +290,36 @@ export async function runResearch(service: KnowledgeService, input: {
   const check = () => {
     lifetime.throwIfAborted()
     const omitted = service.omittedFor(input.agentId)
-    if (!service.isEnabled() || JSON.stringify(scope()) !== JSON.stringify(bases) ||
+    if (!service.isEnabled() || (!input.reader && JSON.stringify(scope()) !== JSON.stringify(bases)) ||
       [...sources.values()].some(s => !s.current() || omitted.has(s.hit.chunkId))) {
       throw new Error('Research stopped because the selected sources or their access changed. Start a new search.')
     }
   }
-  const recheck = async (_current = signal) => { check() }
+  const recheck = async (current = signal) => {
+    check()
+    if (!input.reader) return
+    current.throwIfAborted()
+    const visibleBases = await authorizedBases(current)
+    if (JSON.stringify(visibleBases) !== JSON.stringify(bases)) {
+      throw new Error('Research stopped because the selected sources or their access changed. Start a new search.')
+    }
+    if (sources.size && typeof service.filterDocumentIds === 'function') {
+      const docIds = [...new Set([...sources.values()].map(s => s.hit.docId))]
+      const allowed = await service.filterDocumentIds(input.reader, docIds, current, true)
+      if (docIds.some(docId => !allowed.has(docId))) {
+        throw new Error('Research stopped because the selected sources or their access changed. Start a new search.')
+      }
+    }
+  }
   input.retainDeliveryCheck?.(recheck)
   if (resume?.sources.length) {
+    if (input.reader && typeof service.filterDocumentIds === 'function') {
+      const resumedIds = [...new Set(resume.sources.map(source => source.documentId))]
+      const allowed = await service.filterDocumentIds(input.reader, resumedIds, signal, true)
+      if (resumedIds.some(docId => !allowed.has(docId))) {
+        throw new Error('Research source access changed.')
+      }
+    }
     for (const source of resume.sources) {
       if (service.researchEvidenceStamp(source.documentId) !== source.stamp) {
         throw new Error('Research source access changed.')
@@ -622,20 +656,31 @@ export async function runResearch(service: KnowledgeService, input: {
       const searches = await Promise.allSettled(queries.map(async query => {
         seen.add(query)
         const guards = new Map<string, () => boolean>()
-        const result = await researchRead(signal, (active, deadlineAt) => service.search({ query, baseIds: bases, topK: 6, mode: 'auto' }, {
-          focus: false, deadlineAt,
-          onVectorScan: count => {
-            if (active.aborted) return
+        const searchOpts = {
+          ...(input.reader ? readerSearchPolicy(input.reader) : {}),
+          focus: false,
+          onVectorScan: (count: number) => {
+            if (signal.aborted) return
             scans.set(query, count)
             const checked = [...scans.values()].reduce((n, value) => n + value, 0)
             status(`Searching “${query}” · ${checked.toLocaleString('en')} vector comparisons across ${queries.length === 1 ? 'this search' : 'these searches'}`)
           },
-          signal: active, omitted: service.omittedFor(input.agentId),
-          accepts: id => {
+          omitted: service.omittedFor(input.agentId),
+          accepts: (id: string) => {
             if (!guards.has(id)) guards.set(id, service.documentReadGuard(id))
             return guards.get(id)!()
           },
-        }))
+        }
+        const raw = await researchRead(signal, (active, deadlineAt) => (
+          input.reader && typeof service.searchAuthorized === 'function'
+            ? service.searchAuthorized(input.reader, { query, baseIds: bases, topK: 6, mode: 'auto' }, { ...searchOpts, deadlineAt, signal: active })
+            : service.search({ query, baseIds: bases, topK: 6, mode: 'auto' }, { ...searchOpts, deadlineAt, signal: active })
+        ))
+        let result = raw
+        if (input.reader && typeof service.filterDocumentIds === 'function' && raw.hits.length) {
+          const allowed = await service.filterDocumentIds(input.reader, raw.hits.map(hit => hit.docId), signal, true)
+          result = { ...raw, hits: raw.hits.filter(hit => allowed.has(hit.docId)) }
+        }
         return { result, guards }
       }))
       await recheck()
@@ -698,8 +743,15 @@ export async function runResearch(service: KnowledgeService, input: {
       }
       const focus = text(args.focus, 200) ?? question
       input.progress?.('Reading ' + shortTitle(source.hit.documentTitle))
+      let readPermitted = true
+      if (input.reader && typeof service.filterDocumentIds === 'function') {
+        const allowed = await service.filterDocumentIds(input.reader, [source.hit.docId], signal, true)
+        readPermitted = allowed.has(source.hit.docId)
+        if (!readPermitted) await recheck()
+      }
       const relative = source.hit.index + offset
-      const chunk = page !== undefined ? passageOnPage(service, source.hit.docId, page)
+      const chunk = !readPermitted ? undefined
+        : page !== undefined ? passageOnPage(service, source.hit.docId, page)
         : relative >= 0 ? service.chunkAtIndex(source.hit.docId, relative) : undefined
       const index = page === undefined ? relative : chunk?.index
       const previous = chunk && [...sources.values()].find(entry => entry.hit.chunkId === chunk.id)
