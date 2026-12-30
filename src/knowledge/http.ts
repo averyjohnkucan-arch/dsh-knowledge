@@ -427,7 +427,14 @@ async function route(
   }
 
   if (segments[0] === 'usage' && segments[1] === 'research' && segments.length === 2 && method === 'GET') {
-    const userId = query.get('userId')
+    const requestedUserId = query.get('userId')
+    const isAdmin = user?.permissions.includes('policy') === true || user?.permissions.includes('settings') === true
+    const userId = authMode !== 'none' && !isAdmin
+      ? (requestedUserId === null || requestedUserId === '' ? user?.id ?? null : requestedUserId)
+      : requestedUserId
+    if (authMode !== 'none' && !isAdmin && userId !== user?.id) {
+      throw new AuthError(403, 'forbidden', 'You may only view your own research usage')
+    }
     const before = query.get('before') ?? undefined
     if (!userId || userId.length > 512 || (before !== undefined && !/^[a-f0-9]{64}$/.test(before))) {
       throw new InvalidRequestError('Provide a user ID and a valid research cursor.')
@@ -436,7 +443,7 @@ async function route(
   }
 
   if (segments[0] === 'chat-view' && segments.length === 1 && method === 'POST') {
-    await service.chatPresence.observe(body, null, searchSignal ?? new AbortController().signal)
+    await service.chatPresence.observe(body, user?.id ?? null, searchSignal ?? new AbortController().signal)
     return { ok: true }
   }
 
@@ -586,9 +593,11 @@ async function route(
     return service.modelSuggestions()
   }
 
+  const receiptOwner = (kind: string): string => JSON.stringify([kind, user?.id ?? 'public'])
+
   // /maintenance/:id and /operations/:id — caller-scoped receipt polling.
   if ((segments[0] === 'maintenance' || segments[0] === 'operations') && segments.length === 2 && method === 'GET') {
-    return service.maintenance.get(segments[0], segments[1]!) ?? { state: 'unknown' }
+    return service.maintenance.get(receiptOwner(segments[0]), segments[1]!) ?? { state: 'unknown' }
   }
 
   // /processing (status, pause, resume)
@@ -603,14 +612,38 @@ async function route(
   if (segments[0] === 'pipeline' && segments.length === 1 && method === 'GET') {
     const baseId = query.get('baseId')
     if (baseId === null || baseId === '') throw new InvalidRequestError('pipeline requires a baseId query parameter')
-    return service.pipelineSnapshot(baseId)
+    if (authMode !== 'none' && service.canAccessBase && !await service.canAccessBase(user, baseId, searchSignal)) {
+      throw new NotFoundError(`knowledge base not found: ${baseId}`)
+    }
+    const snapshot = service.pipelineSnapshot(baseId)
+    if (authMode === 'none') return snapshot
+    const canSync = user?.permissions.includes('sync') === true || user?.permissions.includes('settings') === true
+    let active = snapshot.active
+    if (active.length > 0 && service.filterDocumentIds) {
+      const allowed = await service.filterDocumentIds(user, active.map(item => item.documentId), searchSignal)
+      active = active.filter(item => allowed.has(item.documentId))
+    }
+    if (canSync) return { ...snapshot, active }
+    const redactJob = <T extends { current: string; errors: unknown[]; warnings?: unknown; jobId?: string }>(job: T | null) => {
+      if (job === null) return null
+      const { warnings: _w, jobId: _id, ...rest } = job
+      return { ...rest, current: '', errors: [] }
+    }
+    return {
+      ...snapshot,
+      import: redactJob(snapshot.import),
+      reindex: redactJob(snapshot.reindex),
+      embedding: { ...snapshot.embedding, canRepair: false },
+      active,
+    }
   }
 
   // /notifications and /notifications/:id/read
   if (segments[0] === 'notifications') {
-    if (segments.length === 1 && method === 'GET') return service.notifications()
+    const noticeOwner = user?.id ?? 'public'
+    if (segments.length === 1 && method === 'GET') return service.notifications(noticeOwner)
     if (segments.length === 3 && segments[2] === 'read' && method === 'POST') {
-      service.markNotificationRead(segments[1]!)
+      service.markNotificationRead(segments[1]!, noticeOwner)
       return { read: true }
     }
     return undefined
@@ -618,13 +651,33 @@ async function route(
 
   // /indexing-status
   if (segments[0] === 'indexing-status' && method === 'GET') {
-    return service.indexingStatus()
+    const entries = service.indexingStatus()
+    if (authMode === 'none' || entries.length === 0) return entries
+    const baseAccess = new Map<string, boolean>()
+    const inAllowedBase: typeof entries = []
+    for (const entry of entries) {
+      let ok = baseAccess.get(entry.baseId)
+      if (ok === undefined) {
+        ok = service.canAccessBase ? await service.canAccessBase(user, entry.baseId, searchSignal) : true
+        baseAccess.set(entry.baseId, ok)
+      }
+      if (ok) inAllowedBase.push(entry)
+    }
+    if (inAllowedBase.length === 0 || !service.filterDocumentIds) return inAllowedBase
+    const allowedDocs = await service.filterDocumentIds(user, inAllowedBase.map(entry => entry.docId), searchSignal)
+    return inAllowedBase.filter(entry => allowedDocs.has(entry.docId))
   }
 
   // /import-directory/:jobId (status) and /import-directory/:jobId/cancel
   if (segments[0] === 'import-directory' && segments.length >= 2) {
     const jobId = segments[1]
-    if (method === 'GET') return service.directoryImportStatus(jobId)
+    const job = service.directoryImportStatus(jobId)
+    if (authMode !== 'none') {
+      if (!job || (service.canAccessBase && !await service.canAccessBase(user, job.baseId, searchSignal))) {
+        throw new NotFoundError(`import job not found: ${jobId}`)
+      }
+    }
+    if (method === 'GET') return job
     if (segments[2] === 'cancel' && method === 'POST') {
       service.cancelDirectoryImport(jobId)
       return { cancelled: true }
@@ -635,7 +688,13 @@ async function route(
   // /reindex/:jobId (status) and /reindex/:jobId/cancel
   if (segments[0] === 'reindex' && segments.length >= 2) {
     const jobId = segments[1]
-    if (method === 'GET') return service.reindexJobStatus(jobId)
+    const job = service.reindexJobStatus(jobId)
+    if (authMode !== 'none') {
+      if (!job || (service.canAccessBase && !await service.canAccessBase(user, job.baseId, searchSignal))) {
+        throw new NotFoundError(`reindex job not found: ${jobId}`)
+      }
+    }
+    if (method === 'GET') return job
     if (segments[2] === 'cancel' && method === 'POST') {
       service.cancelReindexJob(jobId)
       return { cancelled: true }
@@ -668,7 +727,14 @@ async function route(
       if (authMode !== 'none' && service.canAccessBase && !await service.canAccessBase(user, baseId, searchSignal)) {
         throw new NotFoundError(`knowledge base not found: ${baseId}`)
       }
-      if (segments[3] === 'status' && method === 'GET') return service.sharePointStatus(baseId)
+      if (segments[3] === 'status' && method === 'GET') {
+        const status = service.sharePointStatus(baseId)
+        if (authMode !== 'none' && !user?.permissions.includes('settings') && status.source) {
+          const { deltaToken: _dt, deltaLink: _dl, continuation: _c, reconciliation: _r, ...safeSource } = status.source
+          return { ...status, source: safeSource }
+        }
+        return status
+      }
       if (segments[3] === 'sync' && method === 'POST') return service.syncSharePointBase(baseId)
       return undefined
     }
@@ -698,8 +764,9 @@ async function route(
         const runExport = () => service.exportBase(baseId, body.directory as string, searchSignal, exportId)
         if (typeof body.operationId === 'string') {
           if (!/^[a-zA-Z0-9_-]{16,80}$/.test(body.operationId)) throw new InvalidRequestError('Invalid operation ID')
-          if (service.maintenance.get('operations', body.operationId)) throw new ConflictError('Operation ID already in use')
-          return service.maintenance.run('operations', body.operationId, runExport, 'export')
+          const owner = receiptOwner('operations')
+          if (service.maintenance.get(owner, body.operationId)) throw new ConflictError('Operation ID already in use')
+          return service.maintenance.run(owner, body.operationId, runExport, 'export')
         }
         return runExport()
       }
@@ -1105,7 +1172,7 @@ function requiredPermission(method: string, segments: string[]): Permission | un
   if (root === 'admin') return 'policy'
   if (root === 'config' || root === 'processors' || root === 'sharepoint') return 'settings'
   if (root === 'import-directory' || root === 'reindex' || root === 'indexing-status') return 'sync'
-  if (root === 'local-models' || root === 'local-ocr' || root === 'local-ollama'
+  if (root === 'ocr' || root === 'local-models' || root === 'local-ocr' || root === 'local-ollama'
     || root === 'local-model-status' || root === 'probe-embedding-dimensions') {
     return method === 'GET' ? 'read' : 'models'
   }

@@ -86,20 +86,32 @@ test('ChatView enforces rapid watch backoff floor, notifies session on 401, and 
   const rootApi = createRoot(mount)
   t.after(() => rootApi.unmount())
 
-  const renderState = (pendingSubmissions) => {
+  const renderState = (pendingSubmissions, chatReaders = false) => {
     const snapshot = { sessionId: 'sess-1', running: true, pendingSubmissions }
     rootApi.render(
       React.createElement(ChatView, {
+        chatReaders,
         useSession: (select) => select(snapshot),
         useInput: (select) => select({ phase: 'idle' }),
       }),
     )
   }
 
-  // Render twice with the same requestId: must deduplicate and send only once.
-  renderState([{ requestId: 'req-1' }])
+  // Render with chatReaders=true while /knowledge/auth/chat-reader returns 200 OK (JSON envelope):
+  // ChatView must treat any 2xx response (200 or 204) as success and post /api/session/prompt/research-reader.
+  renderState([{ requestId: 'req-1' }], true)
   await new Promise((r) => setTimeout(r, 80))
-  renderState([{ requestId: 'req-1' }, { requestId: 'req-2' }])
+  assert.ok(
+    calls.some((c) => c.url === '/knowledge/auth/chat-reader'),
+    'expected ChatView to call /knowledge/auth/chat-reader',
+  )
+  assert.ok(
+    calls.some((c) => c.url === '/api/session/prompt/research-reader'),
+    'expected ChatView to renew prompt reader on 200 OK from /knowledge/auth/chat-reader',
+  )
+
+  // Render again with req-1 + req-2: must deduplicate req-1 and send only req-2.
+  renderState([{ requestId: 'req-1' }, { requestId: 'req-2' }], true)
   await new Promise((r) => setTimeout(r, 80))
 
   const submits = calls.filter((c) => c.body?.action === 'submit').map((c) => c.body.rpcId)

@@ -35,7 +35,12 @@ try {
       './cordis.patch.yml': './cordis.patch.yml',
       './package.json': './package.json',
     },
-    peerDependencies: { ...peerDependencies, '@deepseek-ai/dsh-tools': toolsVersion },
+    peerDependencies: {
+      ...peerDependencies,
+      '@deepseek-ai/dsh-tools': toolsVersion,
+      '@deepseek-ai/dsh-llm': toolsVersion,
+      '@deepseek-ai/dsh-storage-domain': toolsVersion,
+    },
     peerDependenciesMeta,
   }
   await Promise.all(

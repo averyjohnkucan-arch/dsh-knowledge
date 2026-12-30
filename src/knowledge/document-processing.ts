@@ -4,6 +4,7 @@ import type { ProcessingGate } from './processing-gate.js'
 import type { KnowledgeConfig } from './types.js'
 import type { DocumentProcessingInfo, ParsedDocument, ProcessingOutput, ProcessingProgress, ProcessingWarning } from './processing-types.js'
 import { extensionOf, parseDocumentBuffer } from './parse.js'
+import { releaseMarkedPageTokens } from './page-markers.js'
 import { extractPdfWithMineru } from './mineru.js'
 import { extractWithMineruLocal } from './mineru-local.js'
 import { parsedTextDocument } from './parsed-document.js'
@@ -131,8 +132,12 @@ export async function processDocumentFile(input: ProcessFileInput): Promise<Proc
         const text = input.gate
           ? await input.gate.parse(baseId, input.signal, attempt => parseDocumentBuffer(bytes, input.fileName, input.mimeType, attempt, { markPages: true }))
           : await parseDocumentBuffer(bytes, input.fileName, input.mimeType, input.signal, { markPages: true })
-        input.signal?.throwIfAborted()
-        output = parsedTextDocument(text, bytes, 'builtin', fingerprint, warnings)
+        try {
+          input.signal?.throwIfAborted()
+          output = parsedTextDocument(text, bytes, 'builtin', fingerprint, warnings)
+        } finally {
+          releaseMarkedPageTokens(text)
+        }
       } catch (error) {
         input.signal?.throwIfAborted()
         if (remoteFailure !== undefined) throw Object.assign(new Error(`MinerU extraction failed (${processorErrorCode(remoteFailure)}); local parsing failed (${processorErrorCode(error)})`), { code: 'parse_failed' })

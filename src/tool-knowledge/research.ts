@@ -264,7 +264,8 @@ export async function runResearch(service: KnowledgeService, input: {
   const passage = (source: Source, verifiedQuote?: string) => {
     const excerpt = verifiedQuote ?? source.excerpt
     const { hit } = source
-    return { title: shortTitle(hit.documentTitle), text: excerpt }
+    const href = service.citationFor?.(hit)?.href ?? service.citationPathFor?.(hit)
+    return { title: shortTitle(hit.documentTitle), text: excerpt, ...(href ? { href } : {}) }
   }
   const log = (kind: ResearchStep['kind'], request: string, response: string, passages: ResearchStep['passages'] = []) => {
     input.progress?.(response || request, { kind, request, response, passages, ...(input.placement && { placement: input.placement }) })

@@ -897,11 +897,22 @@ export class KnowledgeService extends Service {
 
   async filterDocumentIds(user: SessionUser | undefined, documentIds: readonly string[], signal?: AbortSignal, fresh = false): Promise<Set<string>> {
     const store = this.requireStore()
-    const headers = documentIds
+    const docs = documentIds
       .map(id => store.getDocument(id))
       .filter((doc): doc is KnowledgeDocument => doc !== undefined)
-      .map(documentHeader)
-    return this.access.allowedRows(user, headers, signal, fresh)
+    if (docs.length === 0) return new Set()
+    const baseAllowed = new Map<string, boolean>()
+    const visibleHeaders: DocumentHeader[] = []
+    for (const doc of docs) {
+      let permitted = baseAllowed.get(doc.baseId)
+      if (permitted === undefined) {
+        permitted = await this.canAccessBase(user, doc.baseId, signal, fresh)
+        baseAllowed.set(doc.baseId, permitted)
+      }
+      if (permitted) visibleHeaders.push(documentHeader(doc))
+    }
+    if (visibleHeaders.length === 0) return new Set()
+    return this.access.allowedRows(user, visibleHeaders, signal, fresh)
   }
 
   searchAuthorized(user: SessionUser | undefined, request: SearchRequest, options: SearchExecutionOptions = {}): Promise<SearchResult> {

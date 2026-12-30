@@ -179,6 +179,17 @@ export interface AutoRetrieveBackground {
   commit(): void
 }
 
+export interface AutoRetrieveAccessOptions {
+  /** Restrict auto-retrieve scope to bases the signed-in reader may access. */
+  readonly allowedBaseIds?: ReadonlySet<string>
+  /** Reader-scoped search implementation (replaces direct `knowledge.search`). */
+  readonly search?: KnowledgeService['search']
+  /** Fresh post-search document ACL filter before evidence scoring/reranking. */
+  readonly filterHitIds?: (docIds: readonly string[], signal: AbortSignal) => Promise<ReadonlySet<string>>
+  /** Never invoke remote rerankers for signed-in reader requests. */
+  readonly localOnlyRerank?: boolean
+}
+
 /** Search the bases for `text` and build the background message to fold into
  *  the triggering pre-step batch. Returns undefined when nothing clears the
  *  gates (best-effort; never throws). State is committed separately, after a
@@ -189,8 +200,9 @@ export function buildAutoRetrieveMessage(
   text: string,
   signal?: AbortSignal,
   contextText?: string | readonly string[],
+  access?: AutoRetrieveAccessOptions,
 ): Promise<AutoRetrieveBackground | undefined> {
-  return prepareBackground(knowledge, agent, text, signal, contextText)
+  return prepareBackground(knowledge, agent, text, signal, contextText, undefined, access)
 }
 
 async function prepareBackground(
@@ -200,6 +212,7 @@ async function prepareBackground(
   signal?: AbortSignal,
   contextText?: string | readonly string[],
   turn?: AdmittedTurn,
+  access?: AutoRetrieveAccessOptions,
 ): Promise<AutoRetrieveBackground | undefined> {
   try {
     if (signal?.aborted) return undefined
@@ -211,7 +224,14 @@ async function prepareBackground(
     // Resolve an explicit base against the complete registry BEFORE enabled
     // scope and auto-retrieve switches/weights. Naming an inaccessible or
     // opted-out base must fail closed instead of searching other bases.
-    const scope = knowledge.resolveInvocationScope()
+    const rawScope = knowledge.resolveInvocationScope()
+    const allowedBases = access?.allowedBaseIds
+    const scope = allowedBases !== undefined
+      ? {
+          all: rawScope.all.filter(base => allowedBases.has(base.id)),
+          enabled: rawScope.enabled.filter(base => allowedBases.has(base.id)),
+        }
+      : rawScope
     const namedBase = findNamedBase(scope.all, text)
     const bases = scope.enabled.filter(base => {
       if (namedBase && base.id !== namedBase.id) return false
@@ -308,10 +328,11 @@ async function prepareBackground(
       }
       const omitted = knowledge.omittedFor?.(agent.id)
       const options = { rerank: 'skip' as const, signal: executionSignal, deadlineAt, ...(omitted?.size ? { omitted } : {}), ...(warmLocalModel || verify ? { invocation: true } : {}) }
-      const lexical = () => awaitWithSignal(knowledge.search(searchRequest, options), executionSignal)
+      const runSearch = access?.search ?? knowledge.search.bind(knowledge)
+      const lexical = () => awaitWithSignal(runSearch(searchRequest, options), executionSignal)
       if (warmLocalModel) {
         try {
-          searchResult = await awaitWithSignal(knowledge.search({ ...searchRequest, mode: 'hybrid' },
+          searchResult = await awaitWithSignal(runSearch({ ...searchRequest, mode: 'hybrid' },
             { ...options, warmLocalModel }), executionSignal)
         } catch {
           // The worker can be evicted between the status probe and dispatch.
@@ -322,6 +343,13 @@ async function prepareBackground(
         if (!currentPlan()) return undefined
       } else {
         searchResult = await lexical()
+      }
+      if (access?.filterHitIds && searchResult.hits.length > 0) {
+        const permitted = await awaitWithSignal(
+          access.filterHitIds(searchResult.hits.map(hit => hit.docId), executionSignal),
+          executionSignal,
+        )
+        searchResult = { ...searchResult, hits: searchResult.hits.filter(hit => permitted.has(hit.docId)) }
       }
       clearAutoRetrieveFailure(knowledge, 'search')
       clearAutoRetrieveFailure(knowledge, 'planner')
@@ -410,7 +438,11 @@ async function prepareBackground(
     function stillEnabled(): boolean {
       if (signal?.aborted || retrievalHistories.get(knowledge)?.get(agent.id) !== history
         || !knowledge.isEnabled() || !knowledge.getConfig().autoRetrieve) return false
-      const current = new Set(knowledge.resolveInvocationScope().enabled.map(base => base.id))
+      const current = new Set(
+        knowledge.resolveInvocationScope().enabled
+          .filter(base => allowedBases === undefined || allowedBases.has(base.id))
+          .map(base => base.id),
+      )
       return participating.every(({ id }) => {
         if (!current.has(id)) return false
         const config = knowledge.getConfigFor(id)
@@ -425,7 +457,7 @@ async function prepareBackground(
     const rerank = warmLocalModel ? undefined : commonReranker()
     let ranked = scored
     let scoreKind: EvidenceGate = localGate ?? 'lexical'
-    const remote = rerank !== undefined && !rerank.model.startsWith('local:') && scored.length > 1
+    const remote = !access?.localOnlyRerank && rerank !== undefined && !rerank.model.startsWith('local:') && scored.length > 1
     const localModel = 'local:Xenova/bge-reranker-base'
     const permitsLocalScoring = () => knowledge.getConfig().rerankModel?.trim() === localModel
       && participating.every(({ id }) => knowledge.getConfigFor(id).rerankModel?.trim() === localModel)

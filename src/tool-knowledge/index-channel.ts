@@ -8,16 +8,8 @@ import { connect as connectTLS } from 'node:tls'
 /** Maximum buffered timeline events per channel before backpressure disconnects. */
 export const MAX_INDEX_EVENTS = 128
 
-/** Race a promise against an optional AbortSignal, cleaning up the listener. */
-export function untilAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise
-  if (signal.aborted) return Promise.reject(signal.reason)
-  return new Promise((resolve, reject) => {
-    const abort = () => reject(signal.reason)
-    signal.addEventListener('abort', abort, { once: true })
-    void promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort))
-  })
-}
+import { untilAbort } from '../knowledge/shared-work.js'
+export { untilAbort }
 
 // One conversation per stream. There is intentionally no public TCP listener.
 // On separate machines the operator forwards the private socket over a

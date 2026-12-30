@@ -301,11 +301,11 @@ async function extractTextWithLayout(bytes: Uint8Array, markPages = false): Prom
 }
 
 /** OCR fallback shared by the empty-text and corrupt-text-layer paths. */
-async function ocrFallback(bytes: Uint8Array, signal?: AbortSignal): Promise<string> {
+async function ocrFallback(bytes: Uint8Array, signal?: AbortSignal, markPages = false): Promise<string> {
   signal?.throwIfAborted()
   const { isOcrReady, ocrPdfText } = await import('./ocr.js')
   if (!isOcrReady()) return ''
-  return await ocrPdfText(bytes, signal)
+  return await ocrPdfText(bytes, signal, undefined, undefined, { includePageMarkers: markPages })
 }
 
 async function parsePdf(buffer: Uint8Array, signal: AbortSignal, markPages = false): Promise<string> {
@@ -351,7 +351,7 @@ async function parsePdf(buffer: Uint8Array, signal: AbortSignal, markPages = fal
     }
     signal.throwIfAborted()
     if (averageLineLength(reassembled) >= 12 && reassembled.trim().length > 0) return reassembled
-    const recognized = await ocrFallback(buffer, signal)
+    const recognized = await ocrFallback(buffer, signal, markPages)
     signal.throwIfAborted()
     if (recognized.trim().length > 0) return recognized
     // anydoc as the last resort before the fragmented original.
@@ -397,7 +397,7 @@ async function parsePdf(buffer: Uint8Array, signal: AbortSignal, markPages = fal
     const { isOcrReady, ocrPdfText } = await import('./ocr.js')
     ocrReady = isOcrReady()
     if (ocrReady) {
-      const recognized = await ocrPdfText(buffer, signal)
+      const recognized = await ocrPdfText(buffer, signal, undefined, undefined, { includePageMarkers: markPages })
       signal.throwIfAborted()
       if (recognized.trim().length > 0) return recognized
     }

@@ -7,6 +7,7 @@ import { ensureWellFormed } from '../knowledge/text-safety.js'
 import { buildAutoRetrieveMessage } from './auto-retrieve.js'
 import { chatReaderPattern, splitChatReaderEnabled, splitChatReaderRequired } from './chat-reader-admission.js'
 import { MAX_INDEX_EVENTS, serveIndex, untilAbort, type Channel } from './index-channel.js'
+import { readerSearchPolicy } from './reader-policy.js'
 import { renderKnowledgeDocumentPage, renderKnowledgeSearchResult, SEARCH_RENDER_MAX_TOKENS } from './render.js'
 import { requireDocumentEnabled } from './tool-access.js'
 
@@ -119,6 +120,10 @@ class Capacity {
   private used = 0
   private readonly waiting: Array<{ start(): void }> = []
   constructor(private readonly limit: number) {}
+
+  hasCapacity(): boolean {
+    return this.waiting.length === 0 && this.used < this.limit
+  }
 
   async acquire(signal?: AbortSignal): Promise<() => void> {
     signal?.throwIfAborted()
@@ -238,7 +243,7 @@ async function executeSearchOrRead(
     : service.search.bind(service)
   const result = await searchFn(
     { query: req.query, baseIds: bases, topK: req.topK ?? 4 },
-    { signal: AbortSignal.any([signal, AbortSignal.timeout(SEARCH_TIMEOUT_MS)]) },
+    { ...readerSearchPolicy(reader), signal: AbortSignal.any([signal, AbortSignal.timeout(SEARCH_TIMEOUT_MS)]) },
   )
   let hits = result.hits
   if (reader && ext.filterDocumentIds && hits.length) {
@@ -351,7 +356,7 @@ async function runPlannerResearch(
       const searchFn = reader && ext.searchAuthorized
         ? ext.searchAuthorized.bind(ext, reader)
         : service.search.bind(service)
-      const result = await searchFn({ query, baseIds, topK: 5 }, { signal })
+      const result = await searchFn({ query, baseIds, topK: 5 }, { ...readerSearchPolicy(reader), signal })
       let hits = result.hits
       if (reader && ext.filterDocumentIds && hits.length) {
         const allowed = await ext.filterDocumentIds(reader, hits.map(hit => hit.docId), signal, true)
@@ -485,8 +490,33 @@ export function indexHandler(ctx: Context) {
       if (req.baseId !== undefined) {
         if (!visible.some(base => base.id === req.baseId)) throw new Error('No visible library.')
         const outline = service.listBaseOutline(req.baseId)
-        const nodes = outline.nodes.slice(offset, offset + limit)
-        return send({ baseId: req.baseId, totalItems: outline.nodes.length, offset, limit, nodes })
+        let allNodes = outline.nodes
+        if (reader && ext.filterDocumentIds && allNodes.length) {
+          const allowed = await ext.filterDocumentIds(reader, allNodes.map(node => node.docId), signal, true)
+          check()
+          const filtered: typeof allNodes = []
+          const pendingDirs: Array<(typeof allNodes)[number]> = []
+          for (const node of allNodes) {
+            while (pendingDirs.length && pendingDirs[pendingDirs.length - 1]!.depth >= node.depth) pendingDirs.pop()
+            if (node.type === 'directory') {
+              if (allowed.has(node.docId)) {
+                filtered.push(node)
+                pendingDirs.length = 0
+              } else {
+                pendingDirs.push(node)
+              }
+            } else if (allowed.has(node.docId)) {
+              if (pendingDirs.length) {
+                filtered.push(...pendingDirs)
+                pendingDirs.length = 0
+              }
+              filtered.push(node)
+            }
+          }
+          allNodes = filtered
+        }
+        const nodes = allNodes.slice(offset, offset + limit)
+        return send({ baseId: req.baseId, totalItems: allNodes.length, offset, limit, nodes })
       }
       const summaries = new Map(service.listBases().map(base => [base.id, base]))
       const items = visible.slice(offset, offset + limit).map(base => {
@@ -534,11 +564,32 @@ export function indexHandler(ctx: Context) {
 
     if (req.kind === 'context') {
       const historyId = req.lifetime ? JSON.stringify([req.session, req.lifetime, reader?.id]) : req.session
+      let access: Parameters<typeof buildAutoRetrieveMessage>[5]
+      if (reader) {
+        const visible = await resolveScopeBases(service, ext, undefined, reader, signal)
+        check()
+        const allowedBaseIds = new Set(visible.map(base => base.id))
+        const searchFn = ext.searchAuthorized
+          ? (searchReq: Parameters<KnowledgeService['search']>[0], opts?: Parameters<KnowledgeService['search']>[1]) =>
+              ext.searchAuthorized!(reader, searchReq, { ...opts, ...readerSearchPolicy(reader) })
+          : (searchReq: Parameters<KnowledgeService['search']>[0], opts?: Parameters<KnowledgeService['search']>[1]) =>
+              service.search(searchReq, { ...opts, ...readerSearchPolicy(reader) })
+        access = {
+          allowedBaseIds,
+          localOnlyRerank: true,
+          search: searchFn,
+          ...(ext.filterDocumentIds
+            ? { filterHitIds: (ids: readonly string[], sig: AbortSignal) => ext.filterDocumentIds!(reader, [...ids], sig, true) }
+            : {}),
+        }
+      }
       const background = await buildAutoRetrieveMessage(
         service,
         { id: historyId, inject() {} },
         req.text,
         signal,
+        undefined,
+        access,
       )
       check()
       if (!background) return send(null)
@@ -565,23 +616,27 @@ export function indexHandler(ctx: Context) {
     const stopController = new AbortController()
     const key = `${req.session}:${stopId}`
     activeResearch.set(key, { session: req.session, stop: stopController })
-    connection.send({ kind: 'approve', durable: true, stopId, jobId, harness: false })
+    const jobSignal = AbortSignal.any([signal, stopController.signal])
     try {
-      const approved = await untilAbort(connection.read(), AbortSignal.any([signal, stopController.signal, AbortSignal.timeout(185_000)]))
-      if (approved.kind !== 'confirm') {
-        if (approved.kind === 'decline') connection.send({ kind: 'declined' })
-        return
-      }
-      check()
-      const jobSignal = AbortSignal.any([signal, stopController.signal])
+      // Acquire a planner slot BEFORE sending `approve` so users are never
+      // prompted to spend a credit while all investigation slots are full,
+      // while preserving FIFO queueing and clean cancellation for waiting turns.
       const release = await slots.acquire(jobSignal)
-      let progressSeq = 0
-      const principal = createHash('sha256')
-        .update(reader
-          ? JSON.stringify([reader.kind ?? 'local', reader.directory?.userSid ?? reader.id])
-          : JSON.stringify(['session', req.session]))
-        .digest('hex')
       try {
+        check()
+        connection.send({ kind: 'approve', durable: true, stopId, jobId, harness: false })
+        const approved = await untilAbort(connection.read(), AbortSignal.any([jobSignal, AbortSignal.timeout(185_000)]))
+        if (approved.kind !== 'confirm') {
+          if (approved.kind === 'decline') connection.send({ kind: 'declined' })
+          return
+        }
+        check()
+        let progressSeq = 0
+        const principal = createHash('sha256')
+          .update(reader
+            ? JSON.stringify([reader.kind ?? 'local', reader.directory?.userSid ?? reader.id])
+            : JSON.stringify(['session', req.session]))
+          .digest('hex')
         const report = await runPlannerResearch(
           service, ext, llm, researchModel, researchProvider,
           req, bases.map(base => base.id), reader, principal, jobSignal,

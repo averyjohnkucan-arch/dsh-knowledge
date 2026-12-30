@@ -392,7 +392,15 @@ export async function ocrPdfText(
   if (!isPaddleOcrReady()) return ''
   try {
     const pages = await ocrProcess.recognizePdf(bytes, ocrCacheDir(), Date.now() + MAX_OCR_TOTAL_MS, signal)
-    return pages.map(postprocessOcrText).join('\n\n')
+    const processed = pages.map(postprocessOcrText)
+    if (options.includePageMarkers && processed.some(text => text.trim().length > 0)) {
+      const token = createPageToken()
+      return processed
+        .map((text, index) => text.trim().length > 0 ? `${pageMarker(index + 1, token)}\n${text}` : '')
+        .filter(Boolean)
+        .join('\n\n')
+    }
+    return processed.join('\n\n')
   } catch (error) {
     signal?.throwIfAborted()
     const message = error instanceof Error ? error.message : String(error)

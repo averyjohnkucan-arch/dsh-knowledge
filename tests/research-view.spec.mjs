@@ -144,5 +144,34 @@ it('omits stray dot before waiting for confirmation and omits 0:00 on declined/e
     })))
     expect(container.querySelector('.kb-research-dot')).not.toBeNull()
     expect(container.querySelector('.kb-research-time')?.textContent).toBe('1:05')
+
+    // 4. Passage links accept both ?chunk= (PR 1 citation URLs) and ?chunkId= while rejecting non-document URLs.
+    flushSync(() => root.render(createElement(ResearchRow, {
+      callId: 'c4', phase: 'result',
+      block: {
+        meta: {
+          status: 'complete',
+          elapsedMs: 12_000,
+          timeline: [{
+            kind: 'search',
+            request: 'deadline',
+            response: '2 passages',
+            passages: [
+              { title: 'Policy.pdf', text: 'May 10', href: 'https://kb.example/knowledge/documents/doc-1?chunk=c1&page=1' },
+              { title: 'Legacy.pdf', text: 'May 11', href: '/knowledge/documents/doc-2?chunkId=c2' },
+              { title: 'Evil.pdf', text: 'Nope', href: 'javascript:alert(1)' },
+            ],
+          }],
+        },
+      },
+      useProjection: () => null,
+      useDisclosure: () => ({ expanded: true, toggle: () => {} }),
+      t,
+    })))
+    const links = [...container.querySelectorAll('.kb-research-passage a')].map(a => a.getAttribute('href'))
+    expect(links).toEqual([
+      'https://kb.example/knowledge/documents/doc-1?chunk=c1&page=1',
+      '/knowledge/documents/doc-2?chunkId=c2',
+    ])
   } finally { root.unmount() }
 })

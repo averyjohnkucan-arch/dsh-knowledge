@@ -7,6 +7,10 @@ import { foldBackground, userTextOf, type AutoRetrieveBackground } from './tool-
 import { registerPublicViewer } from './tool-knowledge/bridge-viewer.js'
 import { observeChatReader, splitChatReaderEnabled, splitChatReaderRequired } from './tool-knowledge/chat-reader-admission.js'
 import { exchange, untilAbort, type IndexEndpoint } from './tool-knowledge/index-channel.js'
+import { activityFor } from './tool-knowledge/research-activity.js'
+import { confirmResearch, render as renderResearch } from './tool-knowledge/research-tool.js'
+import { toolOutput } from './tool-knowledge/tool-schemas.js'
+import type { ResearchReport as FullResearchReport } from './tool-knowledge/research.js'
 
 const SEARCH_RESPONSE_MS = 65_000
 const LOCAL_INTERACTIVE_PROVIDERS = new Set(['ollama', 'local', 'lmstudio', 'llama.cpp', 'llamacpp', 'vllm'])
@@ -305,6 +309,7 @@ export class IndexClient implements ResearchBridge {
               if (ack.kind === 'disabled') return unavailable('No enabled knowledge base is available for this question.')
               if (ack.kind === 'duplicate') return unavailable(notConfirmed)
               if (ack.kind === 'unconfigured') return unavailable('Ask an administrator to configure an indexing server research model.')
+              if (ack.kind === 'busy') return unavailable('Two investigations are already active. Try again later.')
               if (ack.kind === 'storage-required') return unavailable('The indexing server needs persistent storage for research.')
               if (ack.kind === 'conflict') return unavailable('A different investigation was already approved for this chat turn.')
               if (ack.kind !== 'approve' && ack.kind !== 'attached') throw new Error('Indexer unavailable.')
@@ -597,22 +602,68 @@ export function registerBridge(ctx: Context, socket: IndexEndpoint, origin: stri
       baseIds: { type: 'array', items: { type: 'string' } },
       maxSteps: { type: 'number' },
     },
-    output,
+    output: {
+      schema: { type: 'object', additionalProperties: false, properties: {
+        status: { type: 'string', required: true, enum: ['complete', 'partial', 'unavailable'] },
+        answer: { type: 'string' },
+        plan: { type: 'array', items: { type: 'string' }, required: true },
+        steps: { type: 'array', items: { type: 'string' }, required: true },
+        gaps: { type: 'array', items: { type: 'string' }, required: true },
+        plannerGapCount: { type: 'number' },
+        elapsedMs: { type: 'number' },
+        usageRecorded: { type: 'boolean' },
+        timeline: { type: 'array', items: { type: 'object', additionalProperties: false, properties: {
+          placement: { type: 'string', enum: ['indexer', 'harness'] },
+          kind: { type: 'string', required: true, enum: ['plan', 'search', 'read', 'verify', 'review', 'retry'] },
+          request: { type: 'string', required: true },
+          response: { type: 'string', required: true },
+          passages: { type: 'array', required: true, items: { type: 'object', additionalProperties: false, properties: {
+            title: { type: 'string', required: true },
+            text: { type: 'string', required: true },
+            href: { type: 'string' },
+          } } },
+        } } },
+        findings: { type: 'array', required: true, items: { type: 'object', additionalProperties: false, properties: {
+          claim: { type: 'string', required: true },
+          source: { type: 'string', required: true },
+          baseId: { type: 'string', required: true },
+          documentId: { type: 'string', required: true },
+          chunkId: { type: 'string', required: true },
+          quote: { type: 'string', required: true },
+          tableHeading: { type: 'string' },
+          citation: { type: 'string', required: true },
+        } } },
+      } },
+      presentationMeta: (_args, report: FullResearchReport) => ({
+        status: report.status,
+        timeline: report.timeline ?? [],
+        elapsedMs: report.elapsedMs ?? 0,
+        ...(report.gaps?.[0] === notConfirmed ? { unconfirmed: true }
+          : report.status === 'unavailable' && !report.timeline?.length ? { gaps: report.gaps } : {}),
+      }),
+      render: (_args, report: FullResearchReport) => [{ type: 'text', text: renderResearch(report) }],
+    },
     async execute(args, exec) {
+      const activity = activityFor(exec.agent?.session, exec.callId)
+      let report: FullResearchReport | undefined
       try {
-        const report = await client.execute(
+        const raw = await client.execute(
           args,
           exec.agent?.id ?? '',
           exec.signal,
-          async () => true,
+          () => confirmResearch(ctx, exec.agent, args.question, exec.signal),
           undefined,
-          () => {},
+          (preview, step) => activity.progress(preview, step as never),
         )
-        return { text: JSON.stringify(report) }
+        report = activity.result(raw as unknown as FullResearchReport)
+        return toolOutput(report)
       } catch (error) {
         const notice = failureNotice(error, exec.signal)
         if (!notice) throw error
-        return { text: JSON.stringify(unavailable(notice)) }
+        report = activity.result(unavailable(notice) as unknown as FullResearchReport)
+        return toolOutput(report)
+      } finally {
+        activity.end(report)
       }
     },
   }))

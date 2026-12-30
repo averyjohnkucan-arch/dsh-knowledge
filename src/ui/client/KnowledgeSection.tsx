@@ -214,6 +214,18 @@ function PanelBody(props: { api: KnowledgeApi; t: Translate; onClose: () => void
   // open.
   const [sidePanelWidth, setSidePanelWidth] = useState(460)
   const [dragOver, setDragOver] = useState(false)
+  const [pipelinePaused, setPipelinePaused] = useState(false)
+  const [canManagePipeline, setCanManagePipeline] = useState(true)
+  useEffect(() => {
+    if (typeof api.authStatus !== 'function') return
+    let active = true
+    void api.authStatus().then(status => {
+      if (!active) return
+      if (status.mode === 'none') setCanManagePipeline(true)
+      else setCanManagePipeline(Boolean(status.user?.permissions.includes('sync') || status.user?.permissions.includes('settings')))
+    }).catch(() => {})
+    return () => { active = false }
+  }, [api])
   const dragDepth = useRef(0)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const dirInputRef = useRef<HTMLInputElement>(null)
@@ -1321,7 +1333,7 @@ function PanelBody(props: { api: KnowledgeApi; t: Translate; onClose: () => void
           <OneDriveControls
             api={api}
             t={t}
-            paused={false}
+            paused={pipelinePaused}
             refresh={refreshBases}
             select={async (baseId) => { selectBase(baseId) }}
           />
@@ -1413,7 +1425,8 @@ function PanelBody(props: { api: KnowledgeApi; t: Translate; onClose: () => void
                 <BasePipelinePanel
                   t={t}
                   baseId={selectedBase.id}
-                  canManage
+                  canManage={canManagePipeline}
+                  onPauseChange={setPipelinePaused}
                   compact={selectedDoc !== null}
                   onReindexChange={() => { void reloadDocuments() }}
                 />

@@ -67,6 +67,15 @@ export function releasePageToken(token: string): void {
   liveTokens.delete(token)
 }
 
+/** Release every live marker token referenced by `text` after consumption. */
+export function releaseMarkedPageTokens(text: string): void {
+  if (!liveTokens.size || !text.includes('dsh-page:')) return
+  for (const match of text.matchAll(MARKER)) {
+    const token = match[1]
+    if (token !== undefined) liveTokens.delete(token)
+  }
+}
+
 /** Test/cleanup hook: forget every live token. */
 export function clearPageTokens(): void {
   liveTokens.clear()

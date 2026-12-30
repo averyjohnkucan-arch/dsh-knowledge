@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { createElement, useEffect, useRef, useState } from 'react'
 import { watchSession, checkSession } from './session-events.js'
 
 interface Snapshot {
@@ -65,7 +65,7 @@ export function ChatView({ useSession, useInput, chatReaders }: ChatViewProps) {
       pending = undefined
       if (response?.status === 401 && response.headers?.get?.('x-knowledge-gateway') === '1') checkSession(response)
       unsupported = response?.status === 404
-      if (response?.status === 204) {
+      if (response?.ok) {
         // The existing scoped HttpOnly cookie goes directly to the bridge.
         // Never copy credentials into chat state or the session log.
         if (visible.current) void fetch('/api/session/prompt/research-reader', {
@@ -81,10 +81,10 @@ export function ChatView({ useSession, useInput, chatReaders }: ChatViewProps) {
       }
     }
     const stop = watchSession(change => { if (change === 'refresh') void refresh(); else clear() })
-    const wake = () => { if (document.visibilityState === 'visible') void refresh() }
-    document.addEventListener('visibilitychange', wake)
+    const wake = () => { if (typeof document !== 'undefined' && document?.visibilityState === 'visible') void refresh() }
+    document?.addEventListener?.('visibilitychange', wake)
     void refresh()
-    return () => { document.removeEventListener('visibilitychange', wake); stop(); clear() }
+    return () => { document?.removeEventListener?.('visibilitychange', wake); stop(); clear() }
   }, [chatReaders])
 
   useEffect(() => {
@@ -174,4 +174,22 @@ export function ChatView({ useSession, useInput, chatReaders }: ChatViewProps) {
   }, [session, submissions])
 
   return null
+}
+
+/** Auto-detect bridge reader-renewal support once on mount, then mount ChatView. */
+export function ChatViewHost(props: Omit<ChatViewProps, 'chatReaders'>) {
+  const [chatReaders, setChatReaders] = useState(false)
+  useEffect(() => {
+    if (typeof fetch !== 'function') return
+    let active = true
+    void fetch('/api/knowledge/research-mode', { credentials: 'same-origin', cache: 'no-store' })
+      .then(res => (res.ok ? res.json() : undefined))
+      .then((data: { chatReaders?: boolean; bridge?: { chatReaders?: boolean } } | undefined) => {
+        if (!active || !data) return
+        if (data.chatReaders === true || data.bridge?.chatReaders === true) setChatReaders(true)
+      })
+      .catch(() => {})
+    return () => { active = false }
+  }, [])
+  return createElement(ChatView, { ...props, chatReaders })
 }
