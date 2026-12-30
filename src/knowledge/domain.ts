@@ -64,6 +64,15 @@ export const baseConfigSchema = z.object({
   autoRetrieve: z.boolean().optional(),
   injectUsagePrompt: z.boolean().optional(),
   notificationWebhookUrl: z.string().optional(),
+  localEmbeddingDevice: z.enum(['auto', 'npu', 'igpu', 'cpu']).optional(),
+  localEmbeddingLanes: z.string().optional(),
+  localEmbeddingCpuInstances: z.number().int().min(1).max(16).optional(),
+  localEmbeddingCpuThreads: z.number().int().min(1).max(256).optional(),
+  localEmbeddingCpuReserve: z.number().int().min(0).max(64).optional(),
+  localEmbeddingMainGpu: z.boolean().optional(),
+  localEmbeddingMainGpuMinFreeMiB: z.number().int().min(0).max(65536).optional(),
+  ovModelDir: z.string().optional(),
+  ovPython: z.string().optional(),
 })
 
 const baseSchema = z.object({
@@ -184,6 +193,22 @@ export const configOverridesSchema = z.object({
   localModelCacheDir: z.string().optional(),
   localWorkerIdleTimeoutMs: z.number().int().gte(0).optional(),
   notificationWebhookUrl: z.string().optional(),
+  ocrInstallDir: z.string().optional(),
+  ocrCpuFallback: z.boolean().optional(),
+  ocrCpuLanguage: z.string().refine(
+    value => value.trim() === '' || /^[A-Za-z][A-Za-z0-9_]*(?:\+[A-Za-z][A-Za-z0-9_]*)*$/.test(value.trim()),
+    { message: 'Invalid CPU OCR language specification' },
+  ).optional(),
+  ocrMinFreeGpuMiB: z.number().int().min(0).max(1048576).optional(),
+  localEmbeddingDevice: z.enum(['auto', 'npu', 'igpu', 'cpu']).optional(),
+  localEmbeddingLanes: z.string().optional(),
+  localEmbeddingCpuInstances: z.number().int().min(1).max(16).optional(),
+  localEmbeddingCpuThreads: z.number().int().min(1).max(256).optional(),
+  localEmbeddingCpuReserve: z.number().int().min(0).max(64).optional(),
+  localEmbeddingMainGpu: z.boolean().optional(),
+  localEmbeddingMainGpuMinFreeMiB: z.number().int().min(0).max(65536).optional(),
+  ovModelDir: z.string().optional(),
+  ovPython: z.string().optional(),
 })
 
 /** Partial runtime config stored in the domain global slot. */
@@ -235,6 +260,19 @@ export interface ConfigOverrides {
   localModelCacheDir?: string
   localWorkerIdleTimeoutMs?: number
   notificationWebhookUrl?: string
+  ocrInstallDir?: string
+  ocrCpuFallback?: boolean
+  ocrCpuLanguage?: string
+  ocrMinFreeGpuMiB?: number
+  localEmbeddingDevice?: 'auto' | 'npu' | 'igpu' | 'cpu'
+  localEmbeddingLanes?: string
+  localEmbeddingCpuInstances?: number
+  localEmbeddingCpuThreads?: number
+  localEmbeddingCpuReserve?: number
+  localEmbeddingMainGpu?: boolean
+  localEmbeddingMainGpuMinFreeMiB?: number
+  ovModelDir?: string
+  ovPython?: string
 }
 
 export const knowledgeDomainSpec = defineDomain({

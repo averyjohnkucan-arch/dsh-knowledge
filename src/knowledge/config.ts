@@ -117,6 +117,24 @@ export interface Config {
   localWorkerIdleTimeoutMs: number
   /** Optional webhook URL to forward operation notifications as JSON POSTs. */
   notificationWebhookUrl?: string
+  /** Managed OvisOCR3 install root; empty = `<DSH_HOME>/storages/knowledge-ocr3/ocr3`. */
+  ocrInstallDir?: string
+  /** Opt-in CPU OCR fallback (`pdftoppm` + `tesseract`, off by default). */
+  ocrCpuFallback?: boolean
+  /** Configurable Tesseract `-l` language spec for CPU OCR fallback (default `'eng'`). */
+  ocrCpuLanguage?: string
+  /** Minimum free GPU memory (MiB) before cold-starting OvisOCR3 (default 4096). */
+  ocrMinFreeGpuMiB?: number
+  /** Optional multi-lane local embedding settings (opt-in). */
+  localEmbeddingDevice?: 'auto' | 'npu' | 'igpu' | 'cpu'
+  localEmbeddingLanes?: string
+  localEmbeddingCpuInstances?: number
+  localEmbeddingCpuThreads?: number
+  localEmbeddingCpuReserve?: number
+  localEmbeddingMainGpu?: boolean
+  localEmbeddingMainGpuMinFreeMiB?: number
+  ovModelDir?: string
+  ovPython?: string
 }
 
 export const Config: Schema<Config> = Schema.object({
@@ -174,6 +192,19 @@ export const Config: Schema<Config> = Schema.object({
   autoRetrieveWeight: Schema.number().default(3),
   localWorkerIdleTimeoutMs: Schema.number().default(60000),
   notificationWebhookUrl: Schema.string(),
+  ocrInstallDir: Schema.string().default(''),
+  ocrCpuFallback: Schema.boolean().default(false),
+  ocrCpuLanguage: Schema.string().default('eng'),
+  ocrMinFreeGpuMiB: Schema.number().default(4096),
+  localEmbeddingDevice: Schema.union(['auto', 'npu', 'igpu', 'cpu']).default('cpu'),
+  localEmbeddingLanes: Schema.string().default(''),
+  localEmbeddingCpuInstances: Schema.number().default(1),
+  localEmbeddingCpuThreads: Schema.number().default(4),
+  localEmbeddingCpuReserve: Schema.number().default(4),
+  localEmbeddingMainGpu: Schema.boolean().default(false),
+  localEmbeddingMainGpuMinFreeMiB: Schema.number().default(2048),
+  ovModelDir: Schema.string().default(''),
+  ovPython: Schema.string().default(''),
 })
 
 /** Resolve a full config from deployment defaults plus runtime overrides. */
@@ -241,6 +272,22 @@ export function resolveConfig(config: Config, overrides: ConfigOverrides): Knowl
     ...((overrides.notificationWebhookUrl ?? config.notificationWebhookUrl) !== undefined
       ? { notificationWebhookUrl: overrides.notificationWebhookUrl ?? config.notificationWebhookUrl }
       : {}),
+    ocrInstallDir: overrides.ocrInstallDir ?? config.ocrInstallDir ?? '',
+    ocrCpuFallback: overrides.ocrCpuFallback ?? config.ocrCpuFallback ?? false,
+    ocrCpuLanguage: (overrides.ocrCpuLanguage ?? config.ocrCpuLanguage ?? '').trim() || 'eng',
+    ocrMinFreeGpuMiB: clampInt(overrides.ocrMinFreeGpuMiB ?? config.ocrMinFreeGpuMiB ?? 4096, 0, 1048576, 4096),
+    localEmbeddingDevice: overrides.localEmbeddingDevice ?? config.localEmbeddingDevice ?? 'cpu',
+    localEmbeddingLanes: overrides.localEmbeddingLanes ?? config.localEmbeddingLanes ?? '',
+    ...((overrides.localEmbeddingCpuInstances ?? config.localEmbeddingCpuInstances) !== undefined
+      ? { localEmbeddingCpuInstances: overrides.localEmbeddingCpuInstances ?? config.localEmbeddingCpuInstances } : {}),
+    ...((overrides.localEmbeddingCpuThreads ?? config.localEmbeddingCpuThreads) !== undefined
+      ? { localEmbeddingCpuThreads: overrides.localEmbeddingCpuThreads ?? config.localEmbeddingCpuThreads } : {}),
+    localEmbeddingCpuReserve: clampInt(overrides.localEmbeddingCpuReserve ?? config.localEmbeddingCpuReserve ?? 4, 0, 64, 4),
+    ...((overrides.localEmbeddingMainGpu ?? config.localEmbeddingMainGpu) !== undefined
+      ? { localEmbeddingMainGpu: overrides.localEmbeddingMainGpu ?? config.localEmbeddingMainGpu } : {}),
+    localEmbeddingMainGpuMinFreeMiB: clampInt(overrides.localEmbeddingMainGpuMinFreeMiB ?? config.localEmbeddingMainGpuMinFreeMiB ?? 2048, 0, 65536, 2048),
+    ovModelDir: overrides.ovModelDir ?? config.ovModelDir ?? '',
+    ovPython: overrides.ovPython ?? config.ovPython ?? '',
   }
 }
 
@@ -301,6 +348,15 @@ export function resolveConfigFor(config: Config, overrides: ConfigOverrides, bas
     ...((baseConfig.notificationWebhookUrl ?? resolved.notificationWebhookUrl) !== undefined
       ? { notificationWebhookUrl: baseConfig.notificationWebhookUrl ?? resolved.notificationWebhookUrl }
       : {}),
+    localEmbeddingDevice: baseConfig.localEmbeddingDevice ?? resolved.localEmbeddingDevice,
+    localEmbeddingLanes: baseConfig.localEmbeddingLanes ?? resolved.localEmbeddingLanes,
+    localEmbeddingCpuInstances: baseConfig.localEmbeddingCpuInstances ?? resolved.localEmbeddingCpuInstances,
+    localEmbeddingCpuThreads: baseConfig.localEmbeddingCpuThreads ?? resolved.localEmbeddingCpuThreads,
+    localEmbeddingCpuReserve: baseConfig.localEmbeddingCpuReserve ?? resolved.localEmbeddingCpuReserve,
+    localEmbeddingMainGpu: baseConfig.localEmbeddingMainGpu ?? resolved.localEmbeddingMainGpu,
+    localEmbeddingMainGpuMinFreeMiB: baseConfig.localEmbeddingMainGpuMinFreeMiB ?? resolved.localEmbeddingMainGpuMinFreeMiB,
+    ovModelDir: baseConfig.ovModelDir ?? resolved.ovModelDir,
+    ovPython: baseConfig.ovPython ?? resolved.ovPython,
   }
 }
 

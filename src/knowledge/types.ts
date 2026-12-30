@@ -97,6 +97,16 @@ export interface BaseConfig {
   readonly resumeInterruptedOnStartup?: boolean
   /** Optional webhook URL to forward operation notifications as JSON POSTs. */
   readonly notificationWebhookUrl?: string
+  /** Optional multi-lane local embedding settings (opt-in; default leaves upstream embedder untouched). */
+  readonly localEmbeddingDevice?: 'auto' | 'npu' | 'igpu' | 'cpu'
+  readonly localEmbeddingLanes?: string
+  readonly localEmbeddingCpuInstances?: number
+  readonly localEmbeddingCpuThreads?: number
+  readonly localEmbeddingCpuReserve?: number
+  readonly localEmbeddingMainGpu?: boolean
+  readonly localEmbeddingMainGpuMinFreeMiB?: number
+  readonly ovModelDir?: string
+  readonly ovPython?: string
 }
 
 /** One knowledge base (a namespace of documents). */
@@ -406,6 +416,24 @@ export interface KnowledgeConfig {
   readonly localWorkerIdleTimeoutMs: number
   /** Optional webhook URL for outbound operation notifications. */
   readonly notificationWebhookUrl?: string
+  /** Managed OvisOCR3 install root (empty = `<DSH_HOME>/storages/knowledge-ocr3/ocr3`). */
+  readonly ocrInstallDir: string
+  /** Opt-in CPU OCR fallback (`pdftoppm` + `tesseract`, default false). */
+  readonly ocrCpuFallback: boolean
+  /** Configurable Tesseract `-l` language spec for CPU OCR fallback (default `'eng'`). */
+  readonly ocrCpuLanguage: string
+  /** Minimum free GPU memory (MiB) required before cold-starting OvisOCR3. */
+  readonly ocrMinFreeGpuMiB: number
+  /** Optional multi-lane local embedding settings (opt-in). */
+  readonly localEmbeddingDevice?: 'auto' | 'npu' | 'igpu' | 'cpu'
+  readonly localEmbeddingLanes?: string
+  readonly localEmbeddingCpuInstances?: number
+  readonly localEmbeddingCpuThreads?: number
+  readonly localEmbeddingCpuReserve?: number
+  readonly localEmbeddingMainGpu?: boolean
+  readonly localEmbeddingMainGpuMinFreeMiB?: number
+  readonly ovModelDir?: string
+  readonly ovPython?: string
 }
 
 export interface ProcessingState {

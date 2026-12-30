@@ -24,6 +24,7 @@ import { isValidDocumentId, MAX_CITATION_PAGE_INDEX } from './citations.js'
 import { OcrCapacityError } from './citation-ocr.js'
 import { PdfViewBusyError } from './pdf-view-workers.js'
 import { documentRevision } from './publication.js'
+import { OcrInstallError } from './ocr3-release.js'
 import type {
   AddFileDocumentRequest,
   AddFilesItem,
@@ -139,6 +140,10 @@ async function handleRequest(service: KnowledgeService, req: IncomingMessage, re
       return
     }
     if (error instanceof DeploymentError) {
+      writeJson(res, error.status, { ok: false, error: { code: error.code, message: error.message } })
+      return
+    }
+    if (error instanceof OcrInstallError) {
       writeJson(res, error.status, { ok: false, error: { code: error.code, message: error.message } })
       return
     }
@@ -330,6 +335,22 @@ async function route(
     }
     if (segments[1] === 'migrate' && method === 'POST') {
       return service.migrateLocalModels(typeof body.to === 'string' ? body.to : '')
+    }
+    return undefined
+  }
+
+  // /ocr/install-status, /ocr/install, /ocr/install/cancel, /ocr/remove —
+  // managed OvisOCR3 installation (strictly opt-in alongside /local-ocr).
+  if (segments[0] === 'ocr') {
+    if (segments.length === 2 && segments[1] === 'install-status' && method === 'GET') return service.getOcrInstallStatus()
+    if (segments.length === 2 && segments[1] === 'install' && method === 'POST') return service.startOcrInstall()
+    if (segments.length === 3 && segments[1] === 'install' && segments[2] === 'cancel' && method === 'POST') return service.cancelOcrInstall()
+    if (segments.length === 2 && segments[1] === 'remove' && method === 'DELETE') {
+      const { root, revision } = body
+      if (typeof root !== 'string' || !root || typeof revision !== 'string' || !/^[a-f0-9]{64}$/.test(revision)) {
+        throw new InvalidRequestError('Provide the root and revision from the reviewed OCR installation status')
+      }
+      return service.removeOcrInstall({ root, revision })
     }
     return undefined
   }
