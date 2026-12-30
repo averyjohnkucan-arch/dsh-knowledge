@@ -28,7 +28,9 @@ import { buildAutoRetrieveMessage } from '../src/tool-knowledge/auto-retrieve.js
 import { runResearch } from '../src/tool-knowledge/research.js'
 import { render as renderResearch } from '../src/tool-knowledge/research-tool.js'
 import { ollamaBase } from '../src/knowledge/ollama.js'
-import { InvalidRequestError } from '../src/knowledge/service-errors.js'
+import { ConflictError, InvalidRequestError } from '../src/knowledge/service-errors.js'
+import { MemoryStore } from '../src/knowledge/memory-store.js'
+import { GraphClient } from '../src/knowledge/sharepoint.js'
 import { clearPageTokens, createPageToken, pageMarker, releaseMarkedPageTokens, splitMarkedPages } from '../src/knowledge/page-markers.js'
 import { FakeTable } from './helpers/memory-kv-table.js'
 
@@ -2310,5 +2312,320 @@ describe('Audit #8A regressions: restoreBase SMB/SharePoint ACL preservation & e
     } finally {
       graphSpy.mockRestore()
     }
+  })
+})
+
+describe('Audit #9A regressions: SharePoint reconciliation, externalOriginal durability, damagedOnly reindex & listBasesFor sourceInfo (#1-#4)', () => {
+  it('purges stale docs on multi-pass SharePoint reconciliation, preserves reconciliation & withholds on delete failure, and blocks restoreBase while reconciliation is pending (#1)', async () => {
+    const { service, login } = await startAdFixture()
+    const store = (service as unknown as { store: import('../src/knowledge/store.js').Store }).store
+    const driveId = 'drive-recon-9a'
+    const base = await service.createBase({
+      name: 'SP-Recon-9A',
+      config: {
+        sharepoint: {
+          target: 'https://contoso.sharepoint.com/sites/eng/Shared Documents',
+          siteId: 'site-9a',
+          driveId,
+          reconciliation: 'epoch-9a',
+          continuation: {
+            path: `/drives/${driveId}/root/delta?pass=2`,
+            offset: 0,
+            cycle: { anchor: 'a', distance: 0, span: 1 },
+            retry: false,
+            directorySids: false,
+            folderCheck: 'empty',
+          },
+        },
+      },
+    })
+
+    const keepDoc = await service.addTextDocument({ baseId: base.id, title: 'keep.txt', content: 'Keep content' })
+    const staleDoc = await service.addTextDocument({ baseId: base.id, title: 'stale.txt', content: 'Stale content' })
+    await store.putDocument({
+      ...store.getDocument(keepDoc.id)!,
+      sourceType: 'file',
+      fileName: 'keep.txt',
+      sharePointDriveId: driveId,
+      sharePointItemId: 'item-keep',
+      sharePointPath: '/keep.txt',
+      sharePointReconciliation: 'epoch-9a',
+      acl: [{ kind: 'group', principal: 'KB-Readers', permission: 'read' }],
+    })
+    await store.putDocument({
+      ...store.getDocument(staleDoc.id)!,
+      sourceType: 'file',
+      fileName: 'stale.txt',
+      sharePointDriveId: driveId,
+      sharePointItemId: 'item-stale',
+      sharePointPath: '/stale.txt',
+      sharePointReconciliation: 'old-epoch',
+      acl: [{ kind: 'group', principal: 'KB-Readers', permission: 'read' }],
+    })
+
+    // #1b: restoreBase MUST reject while reconciliation is active and docs are pending publication:
+    // - in AD mode, assertFullBaseAccess rejects pending docs (403 AuthError)
+    const bob = await login('bob', 'bob-password')
+    const bobUser = service.auth.authenticate({ headers: { cookie: bob.cookie } })!
+    await expect(service.restoreBase(base.id, 'Blocked Restore AD', undefined, bobUser)).rejects.toThrow(/Full access/)
+    // - in single-user mode (authMode='none'), restoreBaseContents rejects with ConflictError (409)
+    const singleCtx = new Context()
+    singleCtx.provide('webServer', { host: '127.0.0.1', register: () => () => {} })
+    singleCtx.provide('storageDomain', { open: async () => fakeDomain() })
+    const singleFiber = await singleCtx.plugin(KnowledgeService, {
+      ...Config({} as Config),
+      authMode: 'none',
+      embeddingProvider: 'none',
+      embeddingModel: '',
+    })
+    cleanups.push(async () => { await singleFiber.dispose() })
+    const singleService = singleCtx.get('knowledge') as KnowledgeService
+    await singleService.whenReady()
+    const singleStore = (singleService as unknown as { store: import('../src/knowledge/store.js').Store }).store
+    const singleBase = await singleService.createBase({
+      name: 'SP-Recon-Single',
+      config: { sharepoint: { target: 'https://contoso.sharepoint.com/sites/eng/Docs', siteId: 's', driveId, reconciliation: 'epoch-single' } },
+    })
+    const singleDoc = await singleService.addTextDocument({ baseId: singleBase.id, title: 'p.txt', content: 'Pending' })
+    await singleStore.putDocument({
+      ...singleStore.getDocument(singleDoc.id)!,
+      sourceType: 'file',
+      fileName: 'p.txt',
+      sharePointDriveId: driveId,
+      sharePointItemId: 'item-p',
+      sharePointReconciliation: 'epoch-single',
+    })
+    await expect(singleService.restoreBase(singleBase.id, 'Blocked Restore Single')).rejects.toThrow(ConflictError)
+
+    // Stub GraphClient returning an empty delta page with @odata.deltaLink (completing pass #2 with deltaCommitted=true):
+    const stubClient = new GraphClient(
+      {
+        tenantId: 't',
+        clientId: 'c',
+        clientSecret: 's',
+        baseUrl: 'https://graph.microsoft.com/v1.0',
+        tokenUrl: 'https://login.microsoftonline.com/t/oauth2/v2.0/token',
+      },
+      vi.fn(async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+        if (url.includes('/oauth2/v2.0/token')) {
+          return new Response(JSON.stringify({ access_token: 'tok', expires_in: 3600 }), { status: 200 })
+        }
+        return new Response(JSON.stringify({
+          value: [],
+          '@odata.deltaLink': `https://graph.microsoft.com/v1.0/drives/${driveId}/root/delta?token=final-9a`,
+        }), { status: 200 })
+      }) as unknown as typeof fetch,
+    )
+    const graphSpy = vi.spyOn(service as unknown as { createGraphClient: () => GraphClient }, 'createGraphClient')
+      .mockReturnValue(stubClient)
+
+    try {
+      // #1a-fail: If deleteDocument throws while purging staleDoc, sync MUST throw, withhold staleDoc,
+      //           and keep reconciliation active (NOT clear reconciliation or commit deltaToken):
+      const delSpy = vi.spyOn(service, 'deleteDocument').mockRejectedValueOnce(new Error('disk busy'))
+      await expect(service.syncSharePointBase(base.id)).rejects.toThrow('disk busy')
+      delSpy.mockRestore()
+
+      const afterFailBase = store.getBase(base.id)!
+      expect(afterFailBase.config?.sharepoint?.reconciliation).toBe('epoch-9a')
+      expect(afterFailBase.config?.sharepoint?.deltaToken).toBeUndefined()
+      expect(store.getDocument(staleDoc.id)?.sharePointWithheld).toBe(true)
+
+      // #1a-success: Retry pass #2 succeeds -> staleDoc is purged, keepDoc remains, reconciliation cleared & deltaToken committed:
+      await service.syncSharePointBase(base.id)
+      const afterSuccessBase = store.getBase(base.id)!
+      expect(afterSuccessBase.config?.sharepoint?.reconciliation).toBeUndefined()
+      expect(afterSuccessBase.config?.sharepoint?.deltaToken).toBe('final-9a')
+      expect(store.getDocument(staleDoc.id)).toBeUndefined()
+      expect(store.getDocument(keepDoc.id)).toBeDefined()
+    } finally {
+      graphSpy.mockRestore()
+    }
+  })
+
+  it('recognizes externalOriginal documents in pipelineSnapshot, checkEmbeddingModelChange, and recoverInterruptedImports (Store + MemoryStore) (#2)', async () => {
+    const { service } = await startAdFixture()
+    const store = (service as unknown as { store: import('../src/knowledge/store.js').Store }).store
+    const base = await service.createBase({ name: 'ExtOrigDurability', config: { shared: true, embeddingProvider: 'none' } })
+
+    const extDocId = 'ext-orig-doc-9a'
+    const oldTime = Date.now() - 60_000
+    await store.putDocument({
+      id: extDocId,
+      baseId: base.id,
+      title: 'external.pdf',
+      sourceType: 'file',
+      fileName: 'external.pdf',
+      mimeType: 'application/pdf',
+      externalOriginal: true,
+      sharePointDriveId: 'drive-9a',
+      sharePointItemId: 'item-ext-9a',
+      charCount: 0,
+      chunkCount: 0,
+      createdAt: oldTime,
+      updatedAt: oldTime,
+      incomplete: false,
+    })
+
+    // pipelineSnapshot must count externalOriginal chunkless doc as repairable:
+    const snap = service.pipelineSnapshot(base.id)
+    expect(snap.embedding.chunkless).toBe(1)
+    expect(snap.embedding.repairable).toBe(1)
+
+    // checkEmbeddingModelChange must allow enabling embeddings when docs are externalOriginal or sourcePath-bound:
+    const boundDocId = 'bound-doc-9a'
+    await store.putDocument({
+      id: boundDocId,
+      baseId: base.id,
+      title: 'bound.md',
+      sourceType: 'file',
+      fileName: 'bound.md',
+      sourcePath: '/srv/kb/bound.md',
+      charCount: 0,
+      chunkCount: 0,
+      createdAt: oldTime,
+      updatedAt: oldTime,
+      incomplete: false,
+    })
+    const check = (service as unknown as {
+      checkEmbeddingModelChange: (b: unknown, before: unknown, after: unknown) => boolean
+    }).checkEmbeddingModelChange.bind(service)
+    const before = { ...service.getConfig(), embeddingProvider: 'none', embeddingModel: '' }
+    const after = { ...service.getConfig(), embeddingProvider: 'local', embeddingModel: 'bge-small' }
+    expect(check(store.getBase(base.id)!, before, after)).toBe(true)
+
+    // SQLite Store.recoverInterruptedImports must resume (NOT remove) externalOriginal docs (both incomplete and stale-chunkless):
+    const recoveredSqlite = await store.recoverInterruptedImports(Date.now())
+    expect(recoveredSqlite.resume).toContain(extDocId)
+    expect(store.getDocument(extDocId)).toBeDefined()
+
+    // MemoryStore.recoverInterruptedImports must also resume (NOT remove) externalOriginal docs:
+    const mem = new MemoryStore()
+    await mem.putBase(store.getBase(base.id)!)
+    await mem.putDocument({
+      id: 'mem-ext-incomplete',
+      baseId: base.id,
+      title: 'inc.pdf',
+      sourceType: 'file',
+      externalOriginal: true,
+      charCount: 0,
+      chunkCount: 0,
+      createdAt: oldTime,
+      updatedAt: oldTime,
+      incomplete: true,
+    })
+    await mem.putDocument({
+      id: 'mem-ext-stale',
+      baseId: base.id,
+      title: 'stale.pdf',
+      sourceType: 'file',
+      externalOriginal: true,
+      charCount: 0,
+      chunkCount: 0,
+      createdAt: oldTime,
+      updatedAt: oldTime,
+      incomplete: false,
+    })
+    const recoveredMem = await mem.recoverInterruptedImports(Date.now())
+    expect(recoveredMem.removed).toBe(0)
+    expect(recoveredMem.resume).toContain('mem-ext-incomplete')
+    expect(recoveredMem.resume).toContain('mem-ext-stale')
+    expect(mem.getDocument('mem-ext-incomplete')).toBeDefined()
+    expect(mem.getDocument('mem-ext-stale')).toBeDefined()
+  })
+
+  it('honors damagedOnly: true on POST /bases/:id/reindex for nested folder leaves and narrows host-source permission check to damaged targets (#3)', async () => {
+    const { service, call, login } = await startAdFixture()
+    const store = (service as unknown as { store: import('../src/knowledge/store.js').Store }).store
+    const base = await service.createBase({ name: 'DamagedOnlyBase', config: { shared: true } })
+
+    const folder = await service.createDirectory(base.id, 'ManualFolder')
+    const healthy = await service.addTextDocument({
+      baseId: base.id,
+      title: 'healthy.txt',
+      content: 'Healthy nested document content.',
+      parentDirectoryId: folder.id,
+    })
+    const damaged = await service.addTextDocument({
+      baseId: base.id,
+      title: 'damaged.txt',
+      content: 'Damaged nested leaf that needs chunk rebuild.',
+      parentDirectoryId: folder.id,
+    })
+    const healthyBound = await service.addTextDocument({
+      baseId: base.id,
+      title: 'bound-healthy.txt',
+      content: 'Healthy host-bound file.',
+    })
+    // Simulate damaged leaf (0 chunks, rawText retained) and healthy host-bound file:
+    await store.deleteChunks(damaged.id)
+    await store.putDocument({ ...store.getDocument(damaged.id)!, chunkCount: 0 })
+    await store.putDocument({ ...store.getDocument(healthyBound.id)!, sourcePath: '/srv/kb/bound-healthy.txt' })
+
+    const syncer = await login('syncer', 'syncer-password')
+
+    // Invalid damagedOnly type must return 400:
+    const badRes = await call('POST', `/bases/${base.id}/reindex`, {
+      cookie: syncer.cookie,
+      body: { damagedOnly: 'yes' },
+    })
+    expect(badRes.status).toBe(400)
+
+    // Full base reindex without mode still 403s for syncer because healthyBound has sourcePath:
+    const fullRes = await call('POST', `/bases/${base.id}/reindex`, {
+      cookie: syncer.cookie,
+      body: {},
+    })
+    expect(fullRes.status).toBe(403)
+
+    // damagedOnly: true succeeds (200) for syncer because ONLY damaged (no sourcePath) is targeted,
+    // targets total=1, and repairs the nested leaf inside ManualFolder without skipping it:
+    const damagedRes = await call<{ jobId: string; total: number }>('POST', `/bases/${base.id}/reindex`, {
+      cookie: syncer.cookie,
+      body: { damagedOnly: true },
+    })
+    expect(damagedRes.status).toBe(200)
+    const job = damagedRes.data!.value!
+    expect(job.total).toBe(1)
+
+    // Wait for background reindex job to finish:
+    for (let i = 0; i < 60; i += 1) {
+      const status = service.reindexJobStatus(job.jobId)
+      if (status?.done) break
+      await new Promise(resolve => setTimeout(resolve, 25))
+    }
+    const finalStatus = service.reindexJobStatus(job.jobId)!
+    expect(finalStatus.done).toBe(true)
+    expect(finalStatus.imported).toBe(1)
+    expect(finalStatus.skipped).toBe(0)
+    expect(store.getDocument(damaged.id)!.chunkCount).toBeGreaterThan(0)
+    expect(store.getDocument(healthy.id)!.chunkCount).toBeGreaterThan(0)
+  })
+
+  it('preserves { kind: "sharepoint" } in listBasesFor sourceInfo under AD mode and omits sourceInfo when empty (#4)', async () => {
+    const { service, login } = await startAdFixture()
+    const target = 'https://contoso.sharepoint.com/sites/eng/Shared Documents'
+    const driveId = 'drive-info-9a'
+    const spBase = await service.createBase({
+      name: 'SP-SourceInfo',
+      config: {
+        sharepoint: { target, siteId: 'site-info', driveId },
+      },
+    })
+    const emptyBase = await service.createBase({ name: 'Empty-SourceInfo', config: { shared: true } })
+
+    const alice = await login('alice', 'alice-password')
+    const aliceUser = service.auth.authenticate({ headers: { cookie: alice.cookie } })!
+
+    const listed = await service.listBasesFor(aliceUser)
+    const spEntry = listed.find(b => b.id === spBase.id)!
+    expect(spEntry.sourceInfo).toBeDefined()
+    expect(spEntry.sourceInfo).toEqual(expect.arrayContaining([
+      expect.objectContaining({ sourceId: driveId, kind: 'sharepoint', text: target }),
+    ]))
+
+    const emptyEntry = listed.find(b => b.id === emptyBase.id)!
+    expect(emptyEntry.sourceInfo).toBeUndefined()
   })
 })

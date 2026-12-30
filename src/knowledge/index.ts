@@ -984,11 +984,24 @@ export class KnowledgeService extends Service {
           charCount += doc.charCount
           tokenCount += doc.tokenCount ?? 0
         }
-        const rawSourceInfo = store.catalog.sourceInfoFor(summary.id, allowed)
+        const catalogSourceInfo = store.catalog.sourceInfoFor(summary.id, allowed)
+        const sharepoint = base?.config?.sharepoint
+        const rawSourceInfo = sharepoint
+          ? [{ sourceId: sharepoint.driveId, kind: 'sharepoint' as const, text: sharepoint.target }, ...catalogSourceInfo]
+          : catalogSourceInfo
         const sourceInfo = this.authMode !== 'none' && !privileged
           ? redactBaseSourceInfo(rawSourceInfo)
           : rawSourceInfo
-        entry = { ...summary, documentCount, storedDocCount, chunkCount, charCount, tokenCount, sourceInfo }
+        const { sourceInfo: _prevSourceInfo, ...summaryWithoutSource } = summary
+        entry = {
+          ...summaryWithoutSource,
+          documentCount,
+          storedDocCount,
+          chunkCount,
+          charCount,
+          tokenCount,
+          ...(sourceInfo.length > 0 ? { sourceInfo } : {}),
+        }
       } else if (this.authMode !== 'none' && !privileged && summary.sourceInfo) {
         entry = { ...summary, sourceInfo: redactBaseSourceInfo(summary.sourceInfo) }
       }
@@ -1260,28 +1273,38 @@ export class KnowledgeService extends Service {
         },
       })
 
+      let currentSource = source
+      let activeEpoch = source.reconciliation
+      if (
+        activeEpoch === undefined
+        && source.deltaToken === undefined
+        && source.deltaLink === undefined
+        && store.listDocuments(baseId).some(doc => doc.sharePointDriveId === driveId)
+      ) {
+        activeEpoch = crypto.randomUUID()
+        currentSource = {
+          ...source,
+          reconciliation: activeEpoch,
+          continuation: undefined,
+        }
+        await this.updateSharePointSource(baseId, driveId, () => currentSource)
+      }
+
       let outcome
       try {
-        outcome = await runSync(source)
+        outcome = await runSync(currentSource)
       } catch (error) {
         if (error instanceof GraphDeltaExpired) {
-          const epoch = crypto.randomUUID()
+          activeEpoch = crypto.randomUUID()
           const resetSource: SharePointSource = {
-            ...source,
-            reconciliation: epoch,
+            ...currentSource,
+            reconciliation: activeEpoch,
             deltaToken: undefined,
             deltaLink: undefined,
             continuation: undefined,
           }
           await this.updateSharePointSource(baseId, driveId, () => resetSource)
           outcome = await runSync(resetSource)
-          if (outcome.deltaCommitted) {
-            for (const doc of store.listDocuments(baseId)) {
-              if (doc.sharePointDriveId === driveId && doc.sharePointReconciliation !== epoch) {
-                await this.deleteDocument(doc.id).catch(() => {})
-              }
-            }
-          }
         } else {
           const failedRun: SharePointSyncRun = {
             startedAt: Date.now(),
@@ -1296,6 +1319,43 @@ export class KnowledgeService extends Service {
           }
           await this.updateSharePointSource(baseId, driveId, current => ({ ...current, lastSync: failedRun })).catch(() => {})
           throw error
+        }
+      }
+
+      if (activeEpoch !== undefined && outcome.deltaCommitted) {
+        let purgeError: unknown
+        for (const doc of store.listDocuments(baseId)) {
+          if (doc.sharePointDriveId === driveId && doc.sharePointReconciliation !== activeEpoch) {
+            try {
+              await this.deleteDocument(doc.id)
+            } catch (error) {
+              purgeError ??= error
+              if (doc.sharePointItemId !== undefined) {
+                await this.restrictGraphItem(baseId, driveId, doc.sharePointItemId).catch(() => {})
+              } else {
+                await store.putDocument({ ...doc, sharePointWithheld: true, updatedAt: Date.now() }).catch(() => {})
+              }
+            }
+          }
+        }
+        if (purgeError !== undefined) {
+          const failedRun: SharePointSyncRun = {
+            startedAt: outcome.startedAt,
+            finishedAt: Date.now(),
+            status: 'failed',
+            created: outcome.created,
+            updated: outcome.updated,
+            unchanged: outcome.unchanged,
+            deleted: outcome.deleted,
+            failed: outcome.failed + 1,
+            error: purgeError instanceof Error ? purgeError.message : String(purgeError),
+          }
+          await this.updateSharePointSource(baseId, driveId, current => ({
+            ...current,
+            reconciliation: activeEpoch,
+            lastSync: failedRun,
+          })).catch(() => {})
+          throw purgeError
         }
       }
 
@@ -1636,7 +1696,7 @@ export class KnowledgeService extends Service {
       if (doc.sourceType === 'directory') continue
       if (doc.chunkCount === 0 && !hasCompletedEmptyIndex(doc)) {
         chunkless += 1
-        if (doc.rawFilePath !== undefined || doc.rawText !== undefined || doc.sourcePath !== undefined) repairable += 1
+        if (doc.rawFilePath !== undefined || doc.rawText !== undefined || doc.sourcePath !== undefined || doc.externalOriginal === true) repairable += 1
       }
     }
     const vectors = Math.max(0, stats.count - [...coverage.missingEmbedding].reduce((sum, id) => {
@@ -2240,7 +2300,7 @@ export class KnowledgeService extends Service {
     if (this.indexing.size > 0) {
       throw new Error('有文档正在处理中——请等待导入/重建完成后再启用嵌入模型（Cherry Studio 语义）')
     }
-    if (documents.some(doc => doc.sourceType !== 'directory' && doc.rawText === undefined && doc.rawFilePath === undefined)) {
+    if (documents.some(doc => doc.sourceType !== 'directory' && doc.rawText === undefined && doc.rawFilePath === undefined && doc.externalOriginal !== true && doc.sourcePath === undefined)) {
       throw new Error(`知识库「${base.name}」存在无源文本的文档，无法回填向量——请删除后重新添加（Cherry Studio 语义）`)
     }
     return true
@@ -2400,6 +2460,9 @@ export class KnowledgeService extends Service {
       const current = store.getBase(sourceBaseId)
       if (current === undefined) throw new NotFoundError(`knowledge base not found: ${sourceBaseId}`)
       const docs = restoreOrder(store.listDocuments(sourceBaseId))
+      if (current.config?.sharepoint?.reconciliation !== undefined && docs.some(doc => graphPublicationPending(current, doc))) {
+        throw new ConflictError('source SharePoint reconciliation is still in progress; retry after synchronization completes')
+      }
       if (docs.some(doc => this.indexing.has(doc.id) || this.processingControllers.has(doc.id))) {
         throw new ConflictError('source is still being indexed; retry after processing completes')
       }
@@ -4780,6 +4843,7 @@ export class KnowledgeService extends Service {
     signal?: AbortSignal,
     mode?: 'reparse' | 'rechunk',
     allowHostSource = true,
+    damagedOnly = false,
   ): Promise<{ jobId: string; total: number; documentTotal: number }> {
     this.assertProcessingAdmitted()
     const store = this.requireStore()
@@ -4789,10 +4853,20 @@ export class KnowledgeService extends Service {
     }
     const documents = store.listDocuments(baseId)
     const effectiveAllowHostSource = allowHostSource && (this.authMode === 'none' || actor === undefined || actor?.permissions.includes('settings') === true)
-    if (!effectiveAllowHostSource && mode === undefined && documents.some(doc => doc.sourcePath !== undefined)) {
+    const damagedTargets = damagedOnly
+      ? documents.filter(doc =>
+        doc.sourceType !== 'directory'
+        && doc.chunkCount === 0
+        && !hasCompletedEmptyIndex(doc)
+        && (doc.rawFilePath !== undefined || doc.rawText !== undefined || doc.sourcePath !== undefined || doc.externalOriginal === true))
+      : undefined
+    const hostCheckDocs = damagedTargets ?? documents
+    if (!effectiveAllowHostSource && mode === undefined && hostCheckDocs.some(doc => doc.sourcePath !== undefined)) {
       throw new AuthError(403, 'forbidden', 'Host filesystem rescan requires the settings permission')
     }
-    const roots = this.outermostSelectedIds(documents.map(document => document.id))
+    const targetIds = damagedTargets
+      ? damagedTargets.map(doc => doc.id)
+      : this.outermostSelectedIds(documents.map(document => document.id))
     const jobId = crypto.randomUUID()
     const now = Date.now()
     this.pruneJobs()
@@ -4803,15 +4877,15 @@ export class KnowledgeService extends Service {
       cancelled: false,
       imported: 0,
       skipped: 0,
-      total: roots.length,
+      total: targetIds.length,
       current: '',
       errors: [],
       done: false,
       startedAt: now,
       attemptStartedAt: now,
     })
-    this.background.run('reindex job', this.runReindexJob(jobId, baseId, mode, effectiveAllowHostSource))
-    return { jobId, total: roots.length, documentTotal: documents.length }
+    this.background.run('reindex job', this.runReindexJob(jobId, baseId, mode, effectiveAllowHostSource, damagedOnly, damagedTargets ? targetIds : undefined))
+    return { jobId, total: targetIds.length, documentTotal: documents.length }
   }
 
   /** Progress snapshot of an active (or just-finished) reindex job. */
@@ -4832,11 +4906,13 @@ export class KnowledgeService extends Service {
     baseId: string,
     mode?: 'reparse' | 'rechunk',
     allowHostSource = true,
+    damagedOnly = false,
+    explicitTargetIds?: readonly string[],
   ): Promise<void> {
     const job = this.jobs.get(jobId)
     if (job === undefined) return
     const store = this.requireStore()
-    const roots = this.outermostSelectedIds(store.listDocuments(baseId).map(document => document.id))
+    const roots = explicitTargetIds ?? this.outermostSelectedIds(store.listDocuments(baseId).map(document => document.id))
     await this.processingGate.withJob(job, async () => {
       try {
         for (const id of roots) {
@@ -4852,7 +4928,7 @@ export class KnowledgeService extends Service {
           job.current = doc.title
           // Manually-created folders have no live source identity. They remain
           // organizational containers, not background-sync roots.
-          if (doc.sourceType === 'directory' && doc.sourcePath === undefined) {
+          if (!damagedOnly && doc.sourceType === 'directory' && doc.sourcePath === undefined) {
             job.skipped += 1
             continue
           }

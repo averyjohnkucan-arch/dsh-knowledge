@@ -855,6 +855,9 @@ async function route(
         if (body.mode !== undefined && body.mode !== 'reparse' && body.mode !== 'rechunk') {
           throw new InvalidRequestError('mode must be reparse or rechunk')
         }
+        if (body.damagedOnly !== undefined && typeof body.damagedOnly !== 'boolean') {
+          throw new InvalidRequestError('damagedOnly must be a boolean')
+        }
         const allowHostSource = authMode === 'none' || user?.permissions.includes('settings') === true
         return service.startReindexBase(
           baseId,
@@ -862,6 +865,7 @@ async function route(
           searchSignal,
           body.mode as 'reparse' | 'rechunk' | undefined,
           allowHostSource,
+          body.damagedOnly === true,
         )
       }
       if (segments[2] === 'files-batch' && method === 'POST') {
