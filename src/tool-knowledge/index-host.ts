@@ -11,8 +11,9 @@ import { chatReaderPattern, splitChatReaderEnabled, splitChatReaderRequired } fr
 import { MAX_INDEX_EVENTS, serveIndex, untilAbort, type Channel } from './index-channel.js'
 import { readerSearchPolicy } from './reader-policy.js'
 import { renderKnowledgeDocumentPage, renderKnowledgeSearchResult, SEARCH_RENDER_MAX_TOKENS } from './render.js'
-import { runResearch, type ResearchStep } from './research.js'
-import { modelDecisions } from './research-tool.js'
+import { IndexResearchJobs } from './index-research-jobs.js'
+import { ResearchOutputLimit, runResearch, type Decide, type ResearchStep } from './research.js'
+import { indexerRoute, modelDecisions } from './research-tool.js'
 import { requireDocumentEnabled } from './tool-access.js'
 
 const SEARCH_TIMEOUT_MS = 60_000
@@ -269,13 +270,45 @@ async function executeSearchOrRead(
   )
 }
 
+function harnessDecisions(connection: Channel): Decide {
+  let seq = 0
+  // Keep exactly one outstanding read even when a viewer leaves mid-step.
+  // An interrupted response cannot be used for a later attempt.
+  let pending: Promise<Record<string, unknown>> | undefined
+  return async (state, signal) => {
+    const attempt = ++seq
+    connection.send({ kind: 'decide', attempt, state })
+    const pause = () => {
+      if (!connection.signal.aborted) connection.send({ kind: 'pause', attempt })
+    }
+    signal.addEventListener('abort', pause, { once: true })
+    try {
+      for (;;) {
+        pending ??= connection.read() as Promise<Record<string, unknown>>
+        const next = await untilAbort(pending, signal)
+        pending = undefined
+        if (next.kind !== 'decision') throw new Error('Unexpected research response.')
+        if (next.attempt !== attempt) continue
+        if (next.truncated) throw new ResearchOutputLimit()
+        if (next.failed) throw new Error('Harness model unavailable.')
+        return next.action as Awaited<ReturnType<Decide>>
+      }
+    } finally {
+      signal.removeEventListener('abort', pause)
+    }
+  }
+}
+
 export function indexHandler(ctx: Context) {
   const service = ctx.knowledge
   const ext = service as KnowledgeService & IndexHostServiceExtension
+  const presence = service.chatPresence
+  const durable = new IndexResearchJobs(service)
   const configuredSlots = Number(process.env.DSH_KNOWLEDGE_PLANNER_SLOTS)
   const slots = new Capacity(Number.isSafeInteger(configuredSlots) && configuredSlots > 0 ? configuredSlots : 2)
   const watchers = new Map<string, {
     run: string
+    presenceRun: string | undefined
     signal: AbortSignal
     reader?: IndexChatReader
     supersede: () => void
@@ -296,6 +329,8 @@ export function indexHandler(ctx: Context) {
 
     if (req.kind === 'health') return connection.send({ kind: 'health', version: 1 })
     if (req.kind === 'stopResearch') {
+      const durableOutcome = await durable.cancel(req.session, req.stopId)
+      if (durableOutcome !== 'unknown') return connection.send({ kind: durableOutcome })
       const key = `${req.session}:${req.stopId}`
       const running = activeResearch.get(key)
       if (running) {
@@ -330,9 +365,26 @@ export function indexHandler(ctx: Context) {
       const run = randomBytes(32).toString('hex')
       const sharedHardware = process.env.DSH_KNOWLEDGE_SHARED_HARDWARE === '1'
       let reservation: string | undefined
-      const entry = { run, signal, reader, supersede: () => own.abort() }
-      watchers.set(req.session, entry)
+      let presenceRun: string | undefined
+      let entry: {
+        run: string
+        presenceRun: string | undefined
+        signal: AbortSignal
+        reader?: IndexChatReader
+        supersede: () => void
+      } | undefined
       try {
+        if (presence) {
+          presence.begin(req.session, req.message, req.rpc, () => {
+            if (!connection.signal.aborted && !own.signal.aborted) connection.send({ kind: 'cancel' })
+          }, reader?.user.id)
+          presenceRun = presence.currentRun(req.session)
+        }
+        if (req.resumeJob && (!reader || !presenceRun || !durable.canResume(req.resumeJob, presenceRun, reader))) {
+          return connection.send({ kind: 'error', code: 'resume_denied', message: 'Cannot resume research job.' })
+        }
+        entry = { run, presenceRun, signal, reader, supersede: () => own.abort() }
+        watchers.set(req.session, entry)
         connection.send({ kind: 'watching', run, sharedHardware })
         for (;;) {
           // Client sends keepalive pings every 60s; reclaim half-open sockets after 150s of silence.
@@ -356,7 +408,14 @@ export function indexHandler(ctx: Context) {
         throw error
       } finally {
         if (reservation) ext.endInteractiveEmbedding?.(reservation)
-        if (watchers.get(req.session) === entry) watchers.delete(req.session)
+        if (entry && watchers.get(req.session) === entry) {
+          watchers.delete(req.session)
+          if (presence && presenceRun !== undefined && presence.currentRun(req.session) === presenceRun) {
+            presence.end(req.session)
+          }
+        } else if (!entry && presence && presenceRun !== undefined && presence.currentRun(req.session) === presenceRun) {
+          presence.end(req.session)
+        }
       }
     }
 
@@ -369,6 +428,7 @@ export function indexHandler(ctx: Context) {
       if (
         (!reader && splitChatReaderRequired()) ||
         watchers.get(req.session) !== watch ||
+        (presence && watch.presenceRun !== undefined && presence.currentRun(req.session) !== watch.presenceRun) ||
         (reader && ext.auth?.sessionActive && !ext.auth.sessionActive(reader))
       ) {
         throw new Error('Expired research turn.')
@@ -512,11 +572,51 @@ export function indexHandler(ctx: Context) {
     // req.kind === 'research'
     const bases = await resolveScopeBases(service, ext, req.baseIds, reader, signal)
     check()
-    if (!bases.length) return connection.send({ kind: 'disabled' })
+    const indexerOnly = process.env.DSH_KNOWLEDGE_INDEXER_ONLY === '1'
+    const durableReader = indexerOnly ? watch.reader : undefined
+    if (!bases.length && !durableReader) return connection.send({ kind: 'disabled' })
+    const config = typeof service.getConfig === 'function' ? service.getConfig() : undefined
+    const harness = !indexerOnly && config?.researchPlacement === 'harness'
+    let route: { provider: string; model: string } | undefined
+    if (!harness) {
+      try {
+        route = indexerRoute()
+      } catch {
+        return connection.send({ kind: 'unconfigured' })
+      }
+    }
     const llm = ctx.get('llm' as never) as Pick<LlmRuntime, 'stream'> | undefined
-    const researchModel = process.env.DSH_KNOWLEDGE_RESEARCH_MODEL?.trim()
-    const researchProvider = process.env.DSH_KNOWLEDGE_RESEARCH_PROVIDER?.trim() || 'private-router'
-    if (!llm || !researchModel) return connection.send({ kind: 'unconfigured' })
+    if (!harness && (!llm || !route)) return connection.send({ kind: 'unconfigured' })
+
+    if (durableReader && watch.presenceRun) {
+      const { user } = durableReader
+      const principal = createHash('sha256')
+        .update(JSON.stringify([user.kind ?? 'local', user.directory?.userSid ?? user.id]))
+        .digest('hex')
+      await durable.handle(
+        connection,
+        {
+          ...req,
+          turnId: watch.presenceRun,
+          reader: durableReader,
+          allowedBases: bases.map(base => base.id),
+          markRunning: () => { presence?.research(req.session) },
+        },
+        signal,
+        check,
+        modelDecisions(llm!, route!, principal),
+      )
+      return
+    }
+
+    if (presence && !presence.claim(req.session)) return connection.send({ kind: 'duplicate' })
+    let claimed = Boolean(presence)
+    const releaseClaim = () => {
+      if (claimed) {
+        presence?.release(req.session)
+        claimed = false
+      }
+    }
 
     const stopId = randomBytes(32).toString('hex')
     const jobId = randomBytes(32).toString('hex')
@@ -531,14 +631,16 @@ export function indexHandler(ctx: Context) {
       const release = await slots.acquire(jobSignal)
       try {
         check()
-        connection.send({ kind: 'approve', durable: true, stopId, jobId, harness: false })
+        connection.send({ kind: 'approve', harness })
         const approved = await untilAbort(connection.read(), AbortSignal.any([jobSignal, AbortSignal.timeout(185_000)]))
         if (approved.kind !== 'confirm') {
+          releaseClaim()
           if (approved.kind === 'decline') connection.send({ kind: 'declined' })
           return
         }
         check()
-        let progressSeq = 0
+        const presenceRun = presence?.research(req.session, harness ? config?.researchDisconnectSeconds ?? 15 : undefined)
+        claimed = false
         const startedAt = Date.now()
         const timeline: ResearchStep[] = []
         const journal = service.researchJournal
@@ -558,50 +660,58 @@ export function indexHandler(ctx: Context) {
             ? JSON.stringify([reader.kind ?? 'local', reader.directory?.userSid ?? reader.id])
             : JSON.stringify(['session', req.session]))
           .digest('hex')
-        const decide = modelDecisions(llm, { provider: researchProvider, model: researchModel }, principal)
+        const decide = harness
+          ? harnessDecisions(connection)
+          : modelDecisions(llm!, route!, principal)
+        let recheck: (() => Promise<void>) | undefined
         try {
+          connection.send({ kind: 'progress', preview: harness ? 'Planning in Harness…' : 'Planning on the indexing server…' })
           const report = await runResearch(
             service,
             {
               question: req.question,
               baseIds: bases.map(base => base.id),
               maxSteps: req.maxSteps,
-              placement: 'indexer',
+              presence: presenceRun,
+              placement: harness ? 'harness' : 'indexer',
               reader: reader as SessionUser | undefined,
+              agentId: req.session,
               signal: jobSignal,
+              retainDeliveryCheck: verify => { recheck = verify },
               progress: (preview, step) => {
                 check()
-                if (step !== undefined) {
-                  timeline.push(step)
-                  connection.send({ kind: 'progress', seq: ++progressSeq, preview, step })
-                } else {
-                  connection.send({ kind: 'activity', preview })
-                }
+                if (step !== undefined) timeline.push(step)
+                connection.send({ kind: 'progress', preview, step })
               },
               activity: preview => {
                 check()
-                connection.send({ kind: 'activity', preview })
+                connection.send({ kind: 'progress', preview })
               },
             },
-            (turn, active, onOutput, onUsage) => decide(turn, active, onOutput, sample => {
-              onUsage?.(sample)
-              if (journal) {
-                try {
-                  journal.recordResearchCall(jobId, {
-                    queueMs: sample.queueMs ?? 0,
-                    inferenceMs: null,
-                    ...sample,
-                    dispatched: true,
-                  })
-                } catch { /* Telemetry must not interrupt verified research. */ }
-              }
-            }),
+            (turn, active, onOutput, onUsage) => {
+              check()
+              return decide(turn, active, onOutput, sample => {
+                onUsage?.(sample)
+                if (journal) {
+                  try {
+                    journal.recordResearchCall(jobId, {
+                      queueMs: sample.queueMs ?? 0,
+                      inferenceMs: null,
+                      ...sample,
+                      dispatched: true,
+                    })
+                  } catch { /* Telemetry must not interrupt verified research. */ }
+                }
+              })
+            },
           )
+          check()
+          if (reader) await recheck?.()
           check()
           report.timeline = timeline
           report.elapsedMs = Math.max(0, Date.now() - startedAt)
           report.usageRecorded = report.status === 'complete'
-            ? await service.tryRecordResearch(jobId, reader?.id ?? null, jobSignal)
+            ? await service.tryRecordResearch(presenceRun?.runId ?? jobId, presenceRun?.userId() ?? reader?.id ?? null, jobSignal)
             : false
           journal?.saveResearchJob(jobId, JSON.stringify({ timeline, report }), Date.now(), report.status)
           send(report)
@@ -613,6 +723,7 @@ export function indexHandler(ctx: Context) {
         release()
       }
     } finally {
+      releaseClaim()
       activeResearch.delete(key)
     }
   }

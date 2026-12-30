@@ -347,6 +347,7 @@ describe('filterDocumentIds, index-host ACLs & slots-before-approve (Issues #2, 
 
   it('holds approve until a planner slot is available when slots are occupied (Issue #7)', async () => {
     vi.stubEnv('DSH_KNOWLEDGE_PLANNER_SLOTS', '1')
+    vi.stubEnv('DSH_KNOWLEDGE_RESEARCH_PROVIDER', 'private-router')
     vi.stubEnv('DSH_KNOWLEDGE_RESEARCH_MODEL', 'test-model')
     const { ctx, service } = await startAdFixture()
     const base = await service.createBase({ name: 'Public', config: { shared: true } })
@@ -585,6 +586,7 @@ describe('Page-marker token release & research.ts citation href (Issues #10 & #1
 describe('Audit #2A regressions: Thin-bridge research contract, Base ACLs & Ollama SSRF (#2, #5, #6)', () => {
   it('routes thin-bridge knowledge_research through real runResearch with reader ACLs, verified quotes, journal, and schema-valid output (#2)', async () => {
     vi.stubEnv('DSH_KNOWLEDGE_CHAT_READERS', '1')
+    vi.stubEnv('DSH_KNOWLEDGE_RESEARCH_PROVIDER', 'private-router')
     vi.stubEnv('DSH_KNOWLEDGE_RESEARCH_MODEL', 'planner-v1')
     const { ctx, service, login } = await startAdFixture()
 
@@ -683,7 +685,7 @@ describe('Audit #2A regressions: Thin-bridge research contract, Base ACLs & Olla
         client.send({ kind: 'confirm' })
         for (;;) {
           const pkt = await client.read() as { kind: string; value?: any; step?: any }
-          if (pkt.kind === 'progress') {
+          if (pkt.kind === 'progress' && pkt.step) {
             expect(typeof pkt.step?.request).toBe('string')
             expect(typeof pkt.step?.response).toBe('string')
             expect(Array.isArray(pkt.step?.passages)).toBe(true)
@@ -2997,5 +2999,353 @@ describe('Audit #10A regressions: webserver/request hooks, reader delegation, st
     expect(totalsRes.data?.value?.length).toBeGreaterThanOrEqual(1)
     expect(totalsRes.data?.value?.[0]?.completed).toBeGreaterThanOrEqual(1)
     expect(totalsRes.data?.value?.[0]?.calls).toBeGreaterThanOrEqual(2)
+  })
+})
+
+describe('Audit #11A regressions: bridge researchOnly/citeChat/harness/durable jobs, shared-base quota, resumeStore & admin self-lockout (#1-#6)', () => {
+  it('enforces DSH_KNOWLEDGE_RESEARCH_ONLY=1 upload blocking, bridge tool guard, and nosniff header in registerBridge (#1)', async () => {
+    vi.stubEnv('DSH_KNOWLEDGE_RESEARCH_ONLY', '1')
+    const ctx = new Context()
+    const registered: string[] = []
+    const guards: Array<(exec: { name: string }) => string | undefined> = []
+    ctx.provide('tools', {
+      register: (t: { name: string }) => registered.push(t.name),
+      guard: (fn: (exec: { name: string }) => string | undefined) => guards.push(fn),
+      get: () => undefined,
+    } as unknown as never)
+    ctx.provide('systemPrompt', { section: () => {} } as unknown as never)
+    ctx.provide('webServer', { host: '127.0.0.1', register: () => () => {} })
+
+    registerBridge(ctx, { handle: async () => ({ ok: true }) } as unknown as Parameters<typeof registerBridge>[1], 'https://kb.example')
+
+    // 1. /api/knowledge/research-mode returns researchOnly: true with nosniff header:
+    let modeStatus = 0
+    let modeHeaders: Record<string, string> = {}
+    let modeBody = ''
+    await (ctx as unknown as {
+      serial: (event: string, req: unknown, res: unknown, next: () => Promise<void>) => Promise<void>
+    }).serial(
+      'webserver/request',
+      { method: 'GET', url: '/api/knowledge/research-mode', headers: {} },
+      {
+        writeHead: (s: number, h?: Record<string, string>) => { modeStatus = s; modeHeaders = h ?? {} },
+        end: (b?: string) => { modeBody = b ?? '' },
+      },
+      async () => {},
+    )
+    expect(modeStatus).toBe(200)
+    expect(modeHeaders['x-content-type-options']).toBe('nosniff')
+    expect(JSON.parse(modeBody)).toEqual({ researchOnly: true })
+
+    // 2. Upload endpoint blocked with 403 in researchOnly mode on bridge:
+    let uploadStatus = 0
+    await (ctx as unknown as {
+      serial: (event: string, req: unknown, res: unknown, next: () => Promise<void>) => Promise<void>
+    }).serial(
+      'webserver/request',
+      { method: 'POST', url: '/api/session/uploadFile', headers: {} },
+      { writeHead: (s: number) => { uploadStatus = s }, end: () => {} },
+      async () => {},
+    )
+    expect(uploadStatus).toBe(403)
+
+    // 3. Tool guard allows reader bridge tools + knowledge_math, and blocks combined-only knowledge_read_evidence & shell tools:
+    expect(registered).toContain('knowledge_math')
+    expect(guards.some(g => g({ name: 'knowledge_search' }) !== undefined)).toBe(false)
+    expect(guards.some(g => g({ name: 'knowledge_math' }) !== undefined)).toBe(false)
+    expect(guards.some(g => g({ name: 'knowledge_read_evidence' }) !== undefined)).toBe(true)
+    expect(guards.some(g => g({ name: 'bash' }) !== undefined)).toBe(true)
+  })
+
+  it('enforces per-user storageLimitBytes on shared bases and serializes concurrent queued file uploads (#2)', async () => {
+    const { service, call, login } = await startAdFixture()
+    // Shared base with NO ownerId:
+    const sharedBase = await service.createBase({ name: 'SharedQuotaBase', config: { shared: true } })
+    const syncer = await login('syncer', 'syncer-password')
+
+    // Allow ~1 small file (~5 KiB estimated) but NOT 2 files (~10 KiB):
+    service.setManagedUser('syncer', { storageLimitBytes: 6000 })
+    const payload = Buffer.from('Alpha shared quota content').toString('base64')
+
+    const [r1, r2] = await Promise.all([
+      call('POST', `/bases/${sharedBase.id}/documents`, {
+        cookie: syncer.cookie,
+        body: { fileName: 'first.txt', contentBase64: payload },
+      }),
+      call('POST', `/bases/${sharedBase.id}/documents`, {
+        cookie: syncer.cookie,
+        body: { fileName: 'second.txt', contentBase64: payload },
+      }),
+    ])
+    const statuses = [r1.status, r2.status].sort((a, b) => a - b)
+    expect(statuses).toEqual([200, 413])
+    await service.waitForIdle()
+    expect(service.userStorageBytes('syncer')).toBeGreaterThan(0)
+  })
+
+  it('supports durable IndexResearchJobs (approve/attach/stop) and harness-placed research over bridge + index-host (#3)', async () => {
+    const { ctx, service, login } = await startAdFixture()
+    const base = await service.createBase({ name: 'Research11A', config: { shared: true } })
+    await service.setInvocationSettings({ enabled: true, enabledBaseIds: [base.id] })
+    await service.addTextDocument({ baseId: base.id, title: 'apollo.txt', content: 'Project Apollo budget is 77M USD.' })
+
+    // Part A: Harness-placed research (researchPlacement: 'harness') with NO indexer research model env vars:
+    await service.setConfig({ researchPlacement: 'harness' })
+    vi.stubEnv('DSH_KNOWLEDGE_PUBLIC_ORIGIN', 'https://kb.example')
+    vi.stubEnv('DSH_KNOWLEDGE_RESEARCH_PROVIDER', '')
+    vi.stubEnv('DSH_KNOWLEDGE_RESEARCH_MODEL', '')
+    vi.stubEnv('DSH_KNOWLEDGE_INDEXER_ONLY', '')
+
+    let harnessStep = 0
+    ctx.provide('llm' as never, {
+      stream: async function* () {
+        harnessStep += 1
+        if (harnessStep === 1) {
+          yield {
+            type: 'block-end',
+            block: {
+              type: 'tool-call',
+              name: 'search_library',
+              arguments: JSON.stringify({ query: 'Project Apollo budget', plan: ['What is the Project Apollo budget?'] }),
+            },
+          }
+          yield { type: 'finish', finish: { kind: 'tool-calls' } }
+          return
+        }
+        yield {
+          type: 'block-end',
+          block: {
+            type: 'tool-call',
+            name: 'finish_research',
+            arguments: JSON.stringify({
+              findings: [{ source: 'S1', claim: 'Project Apollo budget is 77M USD.', quote: 'Project Apollo budget is 77M USD.' }],
+              gaps: [],
+            }),
+          },
+        }
+        yield { type: 'finish', finish: { kind: 'tool-calls' } }
+      },
+    } as unknown as never)
+    ctx.provide('userQuestions' as never, {
+      ask: async () => ({ answers: [{ id: 'knowledge.research.credit', selected: ['Confirm'] }] }),
+    } as unknown as never)
+
+    const bridgeTools = new Map<string, { execute: (args: Record<string, unknown>, exec: Record<string, unknown>) => Promise<unknown> }>()
+    const bridgeCtx = new Context()
+    bridgeCtx.provide('tools', {
+      register: (t: { name: string; execute: (args: Record<string, unknown>, exec: Record<string, unknown>) => Promise<unknown> }) => bridgeTools.set(t.name, t),
+      guard: () => {},
+      get: () => undefined,
+    } as unknown as never)
+    bridgeCtx.provide('systemPrompt', { section: () => {} } as unknown as never)
+    bridgeCtx.provide('webServer', { host: '127.0.0.1', register: () => () => {} })
+    bridgeCtx.provide('llm' as never, ctx.get('llm' as never))
+    bridgeCtx.provide('userQuestions' as never, ctx.get('userQuestions' as never))
+
+    const handler = indexHandler(ctx)
+    registerBridge(bridgeCtx, handler, 'https://kb.example')
+
+    // Start watch via agent/pre-step, then call knowledge_research:
+    const agent = {
+      id: 'agent-harness-11a',
+      session: {},
+      model: { current: () => ({ provider: 'harness-test', model: 'harness-v1' }) },
+    }
+    await (bridgeCtx as unknown as {
+      serial: (event: string, input: unknown, next: () => Promise<unknown>) => Promise<unknown>
+    }).serial(
+      'agent/pre-step',
+      {
+        agent,
+        messages: [{ id: 'm1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'check apollo' }] }],
+        signal: new AbortController().signal,
+      },
+      async () => ({
+        kind: 'enter',
+        messages: [{ id: 'm1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'check apollo' }] }],
+      }),
+    )
+
+    const researchTool = bridgeTools.get('knowledge_research')!
+    const harnessResult = await researchTool.execute(
+      { question: 'What is the Project Apollo budget?' },
+      { agent, callId: 'call-harness-11a', signal: new AbortController().signal },
+    ) as { status: string; findings: Array<{ claim: string }> }
+    expect(harnessResult.status).toBe('complete')
+    expect(harnessResult.findings[0]?.claim).toContain('77M USD')
+
+    // Part B: Durable IndexResearchJobs under DSH_KNOWLEDGE_INDEXER_ONLY=1 with authenticated reader:
+    await service.setConfig({ researchPlacement: 'indexer' })
+    vi.stubEnv('DSH_KNOWLEDGE_INDEXER_ONLY', '1')
+    vi.stubEnv('DSH_KNOWLEDGE_CHAT_READERS', '1')
+    vi.stubEnv('DSH_KNOWLEDGE_RESEARCH_PROVIDER', 'private-router')
+    vi.stubEnv('DSH_KNOWLEDGE_RESEARCH_MODEL', 'planner-11a')
+    harnessStep = 0
+
+    const alice = await login('alice', 'alice-password')
+    const readerTicket = alice.readerToken!
+
+    const durableHandler = indexHandler(ctx)
+    const watchController = new AbortController()
+    let watchRun = ''
+    const watchDone = exchange(durableHandler, watchController.signal, async peer => {
+      peer.send({ kind: 'watch', session: 'sess-durable-11a', origin: 'https://kb.example', message: 'msg-d1', reader: readerTicket })
+      const ack = await peer.read()
+      expect(ack.kind).toBe('watching')
+      watchRun = String(ack.run)
+      await new Promise<void>(resolve => watchController.signal.addEventListener('abort', () => resolve(), { once: true }))
+    })
+    await vi.waitFor(() => expect(watchRun).not.toBe(''))
+
+    let durableJobId = ''
+    let durableStopId = ''
+    const firstRun = await exchange(durableHandler, new AbortController().signal, async peer => {
+      peer.send({ kind: 'research', session: 'sess-durable-11a', run: watchRun, question: 'What is the Project Apollo budget?' })
+      const approve = await peer.read()
+      expect(approve.kind).toBe('approve')
+      expect(approve.durable).toBe(true)
+      expect(approve.harness).toBe(false)
+      durableJobId = String(approve.jobId)
+      durableStopId = String(approve.stopId)
+      peer.send({ kind: 'confirm' })
+      for (;;) {
+        const frame = await peer.read()
+        if (frame.kind === 'result') return frame.value as { status: string; findings: unknown[] }
+      }
+    })
+    expect(firstRun.status).toBe('complete')
+    expect(durableJobId).toMatch(/^[a-f0-9]{64}$/)
+    expect(service.researchJournal?.researchJob(durableJobId)?.finished).toBe(true)
+
+    // Re-attaching with same turn replays saved result with { kind: 'attached', durable: true }:
+    const reattached = await exchange(durableHandler, new AbortController().signal, async peer => {
+      peer.send({ kind: 'research', session: 'sess-durable-11a', run: watchRun, question: 'What is the Project Apollo budget?' })
+      const ack = await peer.read()
+      expect(ack.kind).toBe('attached')
+      expect(ack.durable).toBe(true)
+      for (;;) {
+        const frame = await peer.read()
+        if (frame.kind === 'result') return frame.value as { status: string }
+      }
+    })
+    expect(reattached.status).toBe('complete')
+
+    // stopResearch on finished durable job reports 'finished':
+    const stopRes = await exchange(durableHandler, new AbortController().signal, async peer => {
+      peer.send({ kind: 'stopResearch', session: 'sess-durable-11a', stopId: durableStopId })
+      return peer.read()
+    })
+    expect(stopRes.kind).toBe('finished')
+
+    watchController.abort()
+    await watchDone.catch(() => {})
+  })
+
+  it('wires citeChat, turnReferences, registerActivity, and inline handle instructions in registerBridge (#4)', async () => {
+    vi.stubEnv('DSH_KNOWLEDGE_GROUNDED', '1')
+    const ctx = new Context()
+    const sections: Array<{ name: string; text: string }> = []
+    ctx.provide('tools', { register: () => {}, guard: () => {}, get: () => undefined } as unknown as never)
+    ctx.provide('systemPrompt', { section: (s: { name: string; text: string }) => sections.push(s) } as unknown as never)
+    ctx.provide('webServer', { host: '127.0.0.1', register: () => () => {} })
+
+    registerBridge(ctx, { handle: async () => ({ ok: true }) } as unknown as Parameters<typeof registerBridge>[1], 'https://kb.example')
+
+    // Grounded instructions include [K1] / [S1] inline citation guidance:
+    const usage = sections.find(s => s.name === 'knowledge:usage')
+    expect(usage?.text).toContain('[K1]')
+    expect(usage?.text).toContain('[S1]')
+
+    // agent/pre-step on follow-up step (!prompt) injects turnReferences from agent.session.deriveMessages():
+    const { originalSourceUrl } = await import('../src/knowledge/citations.js')
+    const { portableEvidence } = await import('../src/tool-knowledge/render.js')
+    const validHref = originalSourceUrl('https://kb.example', 'doc-1', 0, 'chunk-1', 'rev-1')!
+    const toolText = portableEvidence(
+      '[source: demo; docId=doc-1; chunkId=chunk-1; chunkIndex=0; title=Vega]',
+      'Project Vega shipped in Q1.',
+      { start: 0, end: 27 },
+      { href: validHref, label: 'Vega.txt' },
+    )
+    const derivedMessages = [
+      { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'q' }] },
+      { id: 'a1', role: 'assistant', content: [{ type: 'tool-call', id: 'tc1', name: 'knowledge_search', arguments: '{}' }] },
+      { id: 't1', role: 'tool', toolCallId: 'tc1', content: [{ type: 'text', text: toolText }] },
+    ]
+    const preStepResult = await (ctx as unknown as {
+      bail: (event: string, input: unknown, next: () => Promise<unknown>) => Promise<{ messages: Array<{ content: Array<{ text?: string }> }> }>
+    }).bail(
+      'agent/pre-step',
+      {
+        agent: { id: 'agent-cite-11a', session: { deriveMessages: () => derivedMessages } },
+        messages: [],
+        signal: new AbortController().signal,
+      },
+      async () => ({ kind: 'enter', messages: [] }),
+    )
+    expect(preStepResult.messages.some(m => m.content.some(b => b.text?.includes('[K1]')))).toBe(true)
+
+    // llm/stream hook runs citeChat to expand [K1] into a verified link:
+    async function* rawStream() {
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: 'Project Vega shipped in Q1 [K1].' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'Project Vega shipped in Q1 [K1].' } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+    const citedStream = (ctx as unknown as {
+      bail: (event: string, opts: unknown, next: () => AsyncIterable<{ type: string; text?: string }>) => AsyncIterable<{ type: string; text?: string }>
+    }).bail('llm/stream', { provider: 'test', model: 'm', messages: derivedMessages }, rawStream)
+    let rendered = ''
+    for await (const chunk of citedStream) {
+      if (chunk.type === 'text-delta' && chunk.text) rendered += chunk.text
+    }
+    expect(rendered).toContain('https://kb.example/knowledge/documents/doc-1')
+  })
+
+  it('persists and retires resumeStore records for reindex jobs and respects empty roots: [] in runResumedRecord (#5)', async () => {
+    const { service } = await startAdFixture()
+    const base = await service.createBase({ name: 'Resume11A', config: { shared: true } })
+    await service.addTextDocument({ baseId: base.id, title: 'keep.txt', content: 'Healthy doc.' })
+
+    // Empty roots: [] MUST pass explicitTargetIds = [] (NOT undefined, which would reindex the whole base):
+    const runReindexSpy = vi.spyOn(
+      service as unknown as { runReindexJob: (...args: unknown[]) => Promise<void> },
+      'runReindexJob',
+    ).mockResolvedValue(undefined)
+    await (service as unknown as { runResumedRecord: (r: Record<string, unknown>) => Promise<void> }).runResumedRecord({
+      jobId: 'job-empty-roots-11a',
+      kind: 'reindex',
+      baseId: base.id,
+      path: '',
+      startedAt: Date.now(),
+      attempts: 1,
+      plan: { mode: 'damaged', roots: [] },
+    })
+    expect(runReindexSpy).toHaveBeenCalledWith('job-empty-roots-11a', base.id, undefined, true, true, [])
+    runReindexSpy.mockRestore()
+  })
+
+  it('prevents admin self-lockout, local-admin/service modification, and empty patches on PUT /admin/users/:userId (#6)', async () => {
+    const { call, login } = await startAdFixture()
+    const bob = await login('bob', 'bob-password')
+
+    // Self-disable blocked with 409:
+    const selfRes = await call('PUT', '/admin/users/bob', { cookie: bob.cookie, body: { disabled: true } })
+    expect(selfRes.status).toBe(409)
+
+    // local-admin disable blocked with 409:
+    const localAdminRes = await call('PUT', '/admin/users/local-admin', { cookie: bob.cookie, body: { disabled: true } })
+    expect(localAdminRes.status).toBe(409)
+
+    // service account modification blocked with 409:
+    const serviceRes = await call('PUT', '/admin/users/service', { cookie: bob.cookie, body: { storageLimitBytes: 1000 } })
+    expect(serviceRes.status).toBe(409)
+
+    // Empty patch rejected with 400:
+    const emptyRes = await call('PUT', '/admin/users/alice', { cookie: bob.cookie, body: {} })
+    expect(emptyRes.status).toBe(400)
+
+    // Disabling another non-admin user still succeeds (200):
+    const aliceRes = await call('PUT', '/admin/users/alice', { cookie: bob.cookie, body: { disabled: true } })
+    expect(aliceRes.status).toBe(200)
   })
 })

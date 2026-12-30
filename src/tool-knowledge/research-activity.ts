@@ -56,7 +56,7 @@ interface Projections {
 }
 
 export function registerActivity(ctx: Context) {
-  ctx.inject(['sessionProjections'], async child => {
+  ctx.inject?.(['sessionProjections'], async child => {
     const projections = child.get('sessionProjections') as Projections
     await projections.register({
       key: 'knowledgeResearch', init: () => null, stateVersion: 3, stateSchema: snapshot,

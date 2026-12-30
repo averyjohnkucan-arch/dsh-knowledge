@@ -255,6 +255,8 @@ interface RebuiltSource {
   bindPath?: string
   processed?: ProcessedFile
   title?: string
+  fileSize?: number
+  quotaUserId?: string
   upload?: { mimeType?: string }
   urlCheckedAt?: number
   rawFilePath?: string
@@ -343,6 +345,7 @@ export class KnowledgeService extends Service {
   private readonly baseWrites = new KeyedSerial(this.shutdown.signal)
   private readonly directorySyncs = new KeyedSerial(this.shutdown.signal)
   private readonly sharepointSyncs = new KeyedSerial(this.shutdown.signal)
+  private readonly userQuotaLocks = new KeyedSerial(this.shutdown.signal)
   private readonly authService: AuthService
   private readonly access: AccessController
   readonly oneDrive: OneDriveConnector
@@ -889,7 +892,25 @@ export class KnowledgeService extends Service {
     return this.requireStore().listManagedUsers()
   }
 
-  setManagedUser(userId: string, patch: { disabled?: boolean; storageLimitBytes?: number | null }) {
+  setManagedUser(
+    userId: string,
+    patch: { disabled?: boolean; storageLimitBytes?: number | null },
+    actor?: SessionUser | null,
+  ) {
+    if (patch.disabled === undefined && patch.storageLimitBytes === undefined) {
+      throw new InvalidRequestError('At least one of disabled or storageLimitBytes must be provided')
+    }
+    if (userId === 'service') {
+      throw new ConflictError('The internal service account cannot be modified')
+    }
+    if (patch.disabled === true) {
+      if (userId === 'local-admin' || userId === 'public') {
+        throw new ConflictError('The built-in local administrator cannot be disabled')
+      }
+      if (actor?.id === userId) {
+        throw new ConflictError('An administrator cannot disable their own account')
+      }
+    }
     const updated = this.requireStore().setManagedUser(userId, patch)
     if (updated.disabled) this.authService.revokeUser(userId)
     return updated
@@ -914,14 +935,21 @@ export class KnowledgeService extends Service {
     return this.oneDrive.sync(user, signal)
   }
 
-  /** Sum stored document bytes across all bases owned by `userId`. */
+  /** Serialize quota check + reservation/write per non-admin user so concurrent uploads cannot race the limit. */
+  private withUserQuotaLock<T>(actor: SessionUser | null | undefined, fn: () => Promise<T>): Promise<T> {
+    if (this.authMode === 'none' || !actor || actor.permissions.includes('settings')) return fn()
+    return this.userQuotaLocks.run(actor.id, fn)
+  }
+
+  /** Sum stored (or queued-reserved) document bytes attributed to `userId` across all bases. */
   userStorageBytes(userId: string): number {
     const store = this.requireStore()
     let total = 0
     for (const base of store.listBases()) {
-      if (base.config?.ownerId !== userId) continue
+      const ownerId = base.config?.ownerId
       for (const doc of store.catalog.iterate(base.id)) {
-        total += storedDocumentBytes(doc.fileSize, doc.charCount, doc.chunkCount)
+        if ((doc.quotaUserId ?? ownerId) !== userId) continue
+        total += Math.max(storedDocumentBytes(doc.fileSize, doc.charCount, doc.chunkCount), doc.quotaReservedBytes ?? 0)
       }
     }
     return total
@@ -2310,7 +2338,7 @@ export class KnowledgeService extends Service {
         undefined,
         record.requiresAD !== true,
         record.plan?.mode === 'damaged',
-        roots.length > 0 ? roots : undefined,
+        record.plan?.roots,
       )
     }
   }
@@ -2734,60 +2762,62 @@ export class KnowledgeService extends Service {
       }
     }
     const store = this.requireStore()
-    const { source, ordered } = await this.withBaseWriteLock(sourceBaseId, async () => {
-      await this.assertFullBaseAccess(actor, sourceBaseId, signal, { rejectDelegated: true })
-      const current = store.getBase(sourceBaseId)
-      if (current === undefined) throw new NotFoundError(`knowledge base not found: ${sourceBaseId}`)
-      const docs = restoreOrder(store.listDocuments(sourceBaseId))
-      if (current.config?.sharepoint?.reconciliation !== undefined && docs.some(doc => graphPublicationPending(current, doc))) {
-        throw new ConflictError('source SharePoint reconciliation is still in progress; retry after synchronization completes')
-      }
-      if (docs.some(doc => this.indexing.has(doc.id) || this.processingControllers.has(doc.id))) {
-        throw new ConflictError('source is still being indexed; retry after processing completes')
-      }
-      const restoreBytes = docs.reduce((sum, doc) => sum + storedDocumentBytes(doc.fileSize, doc.charCount, doc.chunkCount), 0)
-      this.checkUserStorageQuota(actor, restoreBytes)
-      return { source: current, ordered: docs }
-    })
-    // A model change overrides only the selected fields, including an
-    // explicit opt-out of inherited reranking. No disk watcher is cloned.
-    let restoredConfig = config ? mergeBaseConfig(source.config, config) : source.config
-    if (restoredConfig?.sharepoint !== undefined) {
-      const { reconciliation: _reconciliation, continuation: _continuation, ...cleanSharepoint } = restoredConfig.sharepoint
-      restoredConfig = { ...restoredConfig, sharepoint: cleanSharepoint }
-    }
-    const base = await this.createBase({
-      name: name.trim() || `${source.name} (恢复)`,
-      description: source.description,
-      group: source.group,
-      config: restoredConfig,
-    })
-    const written = new Map<string, KnowledgeDocument>()
-    try {
-      await this.restoreDocuments(base, ordered, written)
-      if (!store.getBase(base.id) || written.size !== ordered.length
-        || [...written.keys()].some(id => !store.getDocument(id))) {
-        throw new ConflictError('restore destination changed during processing')
-      }
-      return base
-    } catch (error) {
-      // A missing file or corrupt revision must not publish a partial copy.
-      // Never remove a concurrent edit made to the new base through the UI.
-      await this.directorySyncs.rollback(base.id, () => this.baseWrites.rollback(base.id, async () => {
-        const current = store.getBase(base.id)
-        if (!current) return
-        if (!isDeepStrictEqual({ ...current, updatedAt: base.updatedAt }, base)
-          || store.listDocuments(base.id).some(doc => !isDeepStrictEqual(written.get(doc.id), doc))) {
-          throw new ConflictError('restore incomplete; destination was edited and has been left in place')
+    return this.withUserQuotaLock(actor, async () => {
+      const { source, ordered } = await this.withBaseWriteLock(sourceBaseId, async () => {
+        await this.assertFullBaseAccess(actor, sourceBaseId, signal, { rejectDelegated: true })
+        const current = store.getBase(sourceBaseId)
+        if (current === undefined) throw new NotFoundError(`knowledge base not found: ${sourceBaseId}`)
+        const docs = restoreOrder(store.listDocuments(sourceBaseId))
+        if (current.config?.sharepoint?.reconciliation !== undefined && docs.some(doc => graphPublicationPending(current, doc))) {
+          throw new ConflictError('source SharePoint reconciliation is still in progress; retry after synchronization completes')
         }
-        await this.deleteBaseUnlocked(base.id)
-      }))
-      throw error
-    }
+        if (docs.some(doc => this.indexing.has(doc.id) || this.processingControllers.has(doc.id))) {
+          throw new ConflictError('source is still being indexed; retry after processing completes')
+        }
+        const restoreBytes = docs.reduce((sum, doc) => sum + storedDocumentBytes(doc.fileSize, doc.charCount, doc.chunkCount), 0)
+        this.checkUserStorageQuota(actor, restoreBytes)
+        return { source: current, ordered: docs }
+      })
+      // A model change overrides only the selected fields, including an
+      // explicit opt-out of inherited reranking. No disk watcher is cloned.
+      let restoredConfig = config ? mergeBaseConfig(source.config, config) : source.config
+      if (restoredConfig?.sharepoint !== undefined) {
+        const { reconciliation: _reconciliation, continuation: _continuation, ...cleanSharepoint } = restoredConfig.sharepoint
+        restoredConfig = { ...restoredConfig, sharepoint: cleanSharepoint }
+      }
+      const base = await this.createBase({
+        name: name.trim() || `${source.name} (恢复)`,
+        description: source.description,
+        group: source.group,
+        config: restoredConfig,
+      })
+      const written = new Map<string, KnowledgeDocument>()
+      try {
+        await this.restoreDocuments(base, ordered, written, this.authMode !== 'none' ? actor?.id : undefined)
+        if (!store.getBase(base.id) || written.size !== ordered.length
+          || [...written.keys()].some(id => !store.getDocument(id))) {
+          throw new ConflictError('restore destination changed during processing')
+        }
+        return base
+      } catch (error) {
+        // A missing file or corrupt revision must not publish a partial copy.
+        // Never remove a concurrent edit made to the new base through the UI.
+        await this.directorySyncs.rollback(base.id, () => this.baseWrites.rollback(base.id, async () => {
+          const current = store.getBase(base.id)
+          if (!current) return
+          if (!isDeepStrictEqual({ ...current, updatedAt: base.updatedAt }, base)
+            || store.listDocuments(base.id).some(doc => !isDeepStrictEqual(written.get(doc.id), doc))) {
+            throw new ConflictError('restore incomplete; destination was edited and has been left in place')
+          }
+          await this.deleteBaseUnlocked(base.id)
+        }))
+        throw error
+      }
+    })
   }
 
   private async restoreDocuments(
-    base: KnowledgeBase, ordered: KnowledgeDocument[], written: Map<string, KnowledgeDocument>,
+    base: KnowledgeBase, ordered: KnowledgeDocument[], written: Map<string, KnowledgeDocument>, actorUserId?: string,
   ): Promise<void> {
     const store = this.requireStore()
     const copied = new Map<string, string>()
@@ -2797,6 +2827,7 @@ export class KnowledgeService extends Service {
       ...(preserveSmb && doc.sourcePath !== undefined ? { sourcePath: doc.sourcePath } : {}),
       ...(doc.sourceHash !== undefined ? { sourceHash: doc.sourceHash } : {}),
       ...(doc.fileSize !== undefined ? { fileSize: doc.fileSize } : {}),
+      ...((doc.quotaUserId ?? actorUserId) !== undefined ? { quotaUserId: doc.quotaUserId ?? actorUserId } : {}),
       ...(preserveSharePoint && doc.externalOriginal !== undefined ? { externalOriginal: doc.externalOriginal } : {}),
       ...(preserveSharePoint && doc.acl !== undefined ? { acl: doc.acl } : {}),
       ...(preserveSharePoint && doc.sharePointDriveId !== undefined ? { sharePointDriveId: doc.sharePointDriveId } : {}),
@@ -2931,6 +2962,13 @@ export class KnowledgeService extends Service {
       () => store.raw?.deleteBase(id),
       () => this.originalCache.purge(id),
       () => this.artifacts.deleteBase(id),
+      async () => {
+        if (store.materialDirectory === undefined) return
+        const records = await this.resumeStore.list().catch(() => [])
+        for (const record of records) {
+          if (record.baseId === id) await this.resumeStore.forget(record.jobId).catch(() => {})
+        }
+      },
       () => this.reconcileAfterDelete(),
     ]) {
       try { await cleanup() }
@@ -3181,13 +3219,17 @@ export class KnowledgeService extends Service {
     if (store.getBase(request.baseId) === undefined) throw new Error(`knowledge base not found: ${request.baseId}`)
     if (request.content.trim().length === 0) throw new Error('document content is empty')
     const delta = estimateFileStorageBytes(Buffer.byteLength(request.content, 'utf8'), this.getConfigFor(request.baseId).chunkSize)
-    this.checkUserStorageQuota(actor, delta)
-    return this.trackImport(() => this.ingestDocument({
-      baseId: request.baseId,
-      title: request.title.trim(),
-      sourceType: 'text',
-      ...(request.parentDirectoryId !== undefined ? { parentDirectoryId: request.parentDirectoryId } : {}),
-      text: request.content,
+    const quotaUserId = this.authMode !== 'none' ? actor?.id : undefined
+    return this.trackImport(() => this.withUserQuotaLock(actor, () => {
+      this.checkUserStorageQuota(actor, delta)
+      return this.ingestDocument({
+        baseId: request.baseId,
+        title: request.title.trim(),
+        sourceType: 'text',
+        ...(request.parentDirectoryId !== undefined ? { parentDirectoryId: request.parentDirectoryId } : {}),
+        ...(quotaUserId !== undefined ? { quotaUserId } : {}),
+        text: request.content,
+      })
     }))
   }
 
@@ -3225,7 +3267,8 @@ export class KnowledgeService extends Service {
     // run under the per-base write lock: two concurrent imports of the same
     // file name must not both pass the "taken" check and end up with the same
     // fileName (the rename strategy would silently degrade to keep).
-    const lockResult = await this.withBaseWriteLock(request.baseId, async () => {
+    const quotaUserId = this.authMode !== 'none' ? actor?.id : undefined
+    const lockResult = await this.withUserQuotaLock(actor, () => this.withBaseWriteLock(request.baseId, async () => {
       // Re-run the conflict check against the freshest document list (a
       // concurrent add may have landed since the first pass above).
       this.assertDestination(request.baseId, request.parentDirectoryId)
@@ -3260,8 +3303,9 @@ export class KnowledgeService extends Service {
       if (replacing && !request.contentBase64.trim()) throw new Error('replacement file content is required')
       const incomingBytes = decodeBase64(request.contentBase64)
       const incomingEstimate = estimateFileStorageBytes(incomingBytes.byteLength, this.getConfigFor(request.baseId).chunkSize)
-      const replacedBytes = replacing && store.getBase(request.baseId)?.config?.ownerId === actor?.id
-        ? storedDocumentBytes(replacing.fileSize, replacing.charCount, replacing.chunkCount)
+      const replacingOwner = replacing?.quotaUserId ?? store.getBase(request.baseId)?.config?.ownerId
+      const replacedBytes = replacing && replacingOwner === actor?.id
+        ? Math.max(storedDocumentBytes(replacing.fileSize, replacing.charCount, replacing.chunkCount), replacing.quotaReservedBytes ?? 0)
         : 0
       this.checkUserStorageQuota(actor, Math.max(0, incomingEstimate - replacedBytes))
       let resolvedFileName = request.fileName
@@ -3283,12 +3327,16 @@ export class KnowledgeService extends Service {
       }
       const newDocId = crypto.randomUUID()
       const manual = request.parentDirectoryId !== undefined && store.getDocument(request.parentDirectoryId)?.sourcePath !== undefined
+      const reserveBytes = this.authMode !== 'none' && actor && !actor.permissions.includes('settings') ? incomingEstimate : undefined
       const placeholder: KnowledgeDocument = {
         id: newDocId,
         baseId: request.baseId,
         title: resolvedTitle,
         sourceType: 'file',
         fileName: resolvedFileName,
+        fileSize: incomingBytes.byteLength,
+        ...(quotaUserId !== undefined ? { quotaUserId } : {}),
+        ...(reserveBytes !== undefined ? { quotaReservedBytes: reserveBytes } : {}),
         ...(manual ? { sourceDetached: true } : {}),
         ...(mimeType !== undefined ? { mimeType } : {}),
         ...(request.parentDirectoryId !== undefined ? { parentDirectoryId: request.parentDirectoryId } : {}),
@@ -3312,7 +3360,15 @@ export class KnowledgeService extends Service {
         const previous = replacing && store.getDocument(replacing.id)
         if (previous && (previous.rawFilePath !== undefined || previous.chunkCount > 0 || hasCompletedEmptyIndex(previous))) {
           if (this.indexing.has(previous.id)) throw new ConflictError('file is still being indexed')
+          if (reserveBytes !== undefined) {
+            await store.putDocument({
+              ...previous,
+              ...(quotaUserId !== undefined ? { quotaUserId } : {}),
+              quotaReservedBytes: Math.max(previous.quotaReservedBytes ?? 0, reserveBytes),
+            })
+          }
           return { fileName: resolvedFileName, title: resolvedTitle, docId: previous.id,
+            fileSize: incomingBytes.byteLength, quotaUserId,
             rawFilePath: newRawFilePath, stored: previous, previous }
         }
         const stored = { ...placeholder, ...(newRawFilePath !== undefined ? { rawFilePath: newRawFilePath } : {}) }
@@ -3328,12 +3384,13 @@ export class KnowledgeService extends Service {
           }
         }
         return { fileName: resolvedFileName, title: resolvedTitle, docId: newDocId,
+          fileSize: incomingBytes.byteLength, quotaUserId,
           rawFilePath: newRawFilePath, stored, previous: undefined }
       } catch (error) {
         if (newRawFilePath && !store.getDocument(newDocId)) await store.raw?.delete(newRawFilePath)
         throw error
       }
-    })
+    }))
     // keep-strategy skip: the duplicate already exists — report it instead of
     // creating a row (the caller surfaces it as "skipped", not as a failure).
     if (lockResult.skippedDoc) return { ...lockResult.skippedDoc, skipped: true }
@@ -3348,10 +3405,10 @@ export class KnowledgeService extends Service {
    * separate scope, so durable imports can release the entire request. */
   private queueFileImport(input: {
     baseId: string; parentDirectoryId?: string; mimeType?: string; fileName: string
-    title: string; docId: string; rawFilePath?: string; previous?: KnowledgeDocument; fallbackPayload?: string
+    title: string; docId: string; fileSize?: number; quotaUserId?: string; rawFilePath?: string; previous?: KnowledgeDocument; fallbackPayload?: string
   }): void {
     const store = this.requireStore()
-    const { baseId, parentDirectoryId, mimeType, fileName, title, docId, rawFilePath, previous, fallbackPayload } = input
+    const { baseId, parentDirectoryId, mimeType, fileName, title, docId, fileSize, quotaUserId, rawFilePath, previous, fallbackPayload } = input
     // The task's abort controller: a delete of the row or base aborts the
     // in-flight MinerU batch and embedding requests (Cherry's job cancel).
     const taskController = new AbortController()
@@ -3399,6 +3456,8 @@ export class KnowledgeService extends Service {
           await this.commitRebuiltDocument(previous, {
             text, title, upload: { mimeType }, processed: extracted, rawFilePath,
             candidateRawFilePath: rawFilePath, previousRawFilePath: previous.rawFilePath,
+            ...(fileSize !== undefined ? { fileSize } : {}),
+            ...(quotaUserId !== undefined ? { quotaUserId } : {}),
           }, taskController.signal)
           return
         }
@@ -3407,6 +3466,8 @@ export class KnowledgeService extends Service {
           title,
           sourceType: 'file',
           fileName,
+          ...(fileSize !== undefined ? { fileSize } : {}),
+          ...(quotaUserId !== undefined ? { quotaUserId } : {}),
           ...(mimeType !== undefined ? { mimeType } : {}),
           ...(parentDirectoryId !== undefined ? { parentDirectoryId } : {}),
           placeholderId: docId,
@@ -3441,9 +3502,16 @@ export class KnowledgeService extends Service {
           message: safeIndexingErrorMessage(message),
           expireAt: Date.now() + FAILURE_LINGER_TTL_MS,
         })
-        if (previous) return
+        if (previous) {
+          if (current.quotaReservedBytes !== undefined) {
+            const { quotaReservedBytes: _cleared, ...withoutReserve } = current
+            await store.putDocument(withoutReserve).catch(() => {})
+          }
+          return
+        }
         try {
-          await store.putDocument({ ...current, embeddingError: message, errorCode: 'parse_failed', updatedAt: Date.now() })
+          const { quotaReservedBytes: _cleared, ...withoutReserve } = current
+          await store.putDocument({ ...withoutReserve, embeddingError: message, errorCode: 'parse_failed', updatedAt: Date.now() })
         } catch {
           // best-effort: the row already exists; the status flip is cosmetic
         }
@@ -3663,6 +3731,7 @@ export class KnowledgeService extends Service {
     actor?: SessionUser | null,
   ): Promise<DirectoryImportResult> {
     this.assertProcessingAdmitted()
+    const store = this.requireStore()
     if (actor && this.authMode !== 'none' && !actor.permissions.includes('settings')) {
       const files = await scanDirectory(path).catch(() => [])
       if (files.length > 0) {
@@ -3672,9 +3741,37 @@ export class KnowledgeService extends Service {
         this.checkUserStorageQuota(actor, estimate)
       }
     }
-    return this.processingGate.withDirectory(baseId, () =>
-      this.withDirectorySyncLock(baseId, () => this.importDirectoryTreeUnlocked(baseId, path, parentDirectoryId)),
-    )
+    const jobId = store.materialDirectory !== undefined && isAbsolute(path) ? crypto.randomUUID() : undefined
+    const now = Date.now()
+    if (jobId !== undefined) {
+      await this.resumeStore.remember({
+        jobId,
+        kind: 'tree',
+        baseId,
+        path,
+        ...(parentDirectoryId !== undefined ? { parentDirectoryId } : {}),
+        ...(actor?.id ? { importedBy: actor.id } : {}),
+        ...(this.authMode === 'ad' ? { requiresAD: true } : {}),
+        ...(actor?.permissions.includes('settings') ? { processingAsAdmin: true } : {}),
+        startedAt: now,
+      })
+    }
+    try {
+      const result = await this.processingGate.withDirectory(baseId, () =>
+        this.withDirectorySyncLock(baseId, () => this.importDirectoryTreeUnlocked(baseId, path, parentDirectoryId)),
+      )
+      if (jobId !== undefined && !this.shutdown.signal.aborted) {
+        await this.resumeStore.forget(jobId).catch(() => {})
+      }
+      return result
+    } catch (error) {
+      if (jobId !== undefined && error instanceof AuthError && error.code === 'storage_quota_exceeded') {
+        await this.resumeStore.markFailed(jobId, error.message, 'quota').catch(() => {})
+      } else if (jobId !== undefined && !this.shutdown.signal.aborted) {
+        await this.resumeStore.forget(jobId).catch(() => {})
+      }
+      throw error
+    }
   }
 
   private async importDirectoryTreeUnlocked(baseId: string, path: string, parentDirectoryId?: string): Promise<DirectoryImportResult> {
@@ -3995,17 +4092,22 @@ export class KnowledgeService extends Service {
     this.assertProcessingAdmitted()
     this.assertDestination(request.baseId, request.parentDirectoryId)
     const docId = crypto.randomUUID()
+    const quotaUserId = this.authMode !== 'none' ? actor?.id : undefined
     const result = await this.runUrlTask(docId, request.baseId, request.title ?? request.url, async taskSignal => {
       const active = signal ? AbortSignal.any([taskSignal, signal]) : taskSignal
       const extracted = await fetchUrlDocument(request.url, active)
       const delta = estimateFileStorageBytes(Buffer.byteLength(extracted.text, 'utf8'), this.getConfigFor(request.baseId).chunkSize)
-      this.checkUserStorageQuota(actor, delta)
-      const document = await this.ingestDocument({
-        documentId: docId, baseId: request.baseId, sourceType: 'url', url: request.url,
-        title: request.title?.trim() || extracted.title || request.url,
-        urlTitleOverride: Boolean(request.title?.trim()),
-        parentDirectoryId: request.parentDirectoryId, text: extracted.text,
-      }, active)
+      const document = await this.withUserQuotaLock(actor, () => {
+        this.checkUserStorageQuota(actor, delta)
+        return this.ingestDocument({
+          documentId: docId, baseId: request.baseId, sourceType: 'url', url: request.url,
+          title: request.title?.trim() || extracted.title || request.url,
+          urlTitleOverride: Boolean(request.title?.trim()),
+          parentDirectoryId: request.parentDirectoryId,
+          ...(quotaUserId !== undefined ? { quotaUserId } : {}),
+          text: extracted.text,
+        }, active)
+      })
       return { document, changed: true }
     })
     return result.document
@@ -4363,7 +4465,7 @@ export class KnowledgeService extends Service {
         await store.putDocument({ ...document, incomplete: true, updatedAt: Date.now() })
         generationStarted = true
       }
-      const { processing: _staleProcessing, ...documentWithoutProcessing } = document
+      const { processing: _staleProcessing, quotaReservedBytes: _staleReserved, ...documentWithoutProcessing } = document
       if (rebuilt.upload) {
         // Uploading a replacement detaches a prior filesystem source. Do
         // not silently re-read the stale path on the next manual rebuild.
@@ -4377,6 +4479,8 @@ export class KnowledgeService extends Service {
         contentHash, charCount: rebuilt.text.length, tokenCount: estimateTokens(rebuilt.text),
         ...(rebuilt.bindPath ? { sourcePath: rebuilt.bindPath } : {}),
         ...(rebuilt.title !== undefined ? { title: rebuilt.title } : {}),
+        ...(rebuilt.fileSize !== undefined ? { fileSize: rebuilt.fileSize } : {}),
+        ...(rebuilt.quotaUserId !== undefined ? { quotaUserId: rebuilt.quotaUserId } : {}),
         ...(rebuilt.upload?.mimeType ? { mimeType: rebuilt.upload.mimeType } : {}),
         ...(rebuilt.urlCheckedAt !== undefined ? { urlCheckedAt: rebuilt.urlCheckedAt } : {}),
         ...(rebuilt.rawFilePath !== undefined ? { rawFilePath: rebuilt.rawFilePath } : {}),
@@ -5205,6 +5309,19 @@ export class KnowledgeService extends Service {
       : this.outermostSelectedIds(documents.map(document => document.id))
     const jobId = crypto.randomUUID()
     const now = Date.now()
+    if (store.materialDirectory !== undefined) {
+      await this.resumeStore.remember({
+        jobId,
+        kind: 'reindex',
+        baseId,
+        path: store.materialDirectory,
+        plan: { mode: damagedOnly ? 'damaged' : 'full', roots: targetIds },
+        ...(actor?.id ? { importedBy: actor.id } : {}),
+        ...(this.authMode === 'ad' ? { requiresAD: true } : {}),
+        ...(actor?.permissions.includes('settings') ? { processingAsAdmin: true } : {}),
+        startedAt: now,
+      })
+    }
     this.pruneJobs()
     this.jobs.set(jobId, {
       jobId,
@@ -5234,6 +5351,9 @@ export class KnowledgeService extends Service {
     if (job !== undefined && !job.done) {
       job.cancelled = true
       this.processingGate.wake()
+      if (this.store?.materialDirectory !== undefined) {
+        void this.resumeStore.forget(jobId).catch(() => {})
+      }
     }
   }
 
@@ -5279,6 +5399,9 @@ export class KnowledgeService extends Service {
             if (job.cancelled || this.shutdown.signal.aborted || this.deletingBases.has(baseId)) break
             job.errors.push({ file: doc.title, error: error instanceof Error ? error.message : String(error) })
           }
+        }
+        if (this.store?.materialDirectory !== undefined && !this.shutdown.signal.aborted) {
+          await this.resumeStore.forget(jobId).catch(() => {})
         }
       } finally {
         job.done = true
@@ -6229,6 +6352,7 @@ export class KnowledgeService extends Service {
     sourcePath?: string
     sourceHash?: string
     fileSize?: number
+    quotaUserId?: string
     externalOriginal?: boolean
     acl?: readonly SharePointAclEntry[]
     sharePointDriveId?: string
@@ -6286,7 +6410,8 @@ export class KnowledgeService extends Service {
         ...(rawFilePath !== undefined ? { rawFilePath } : {}),
         ...(input.sourcePath !== undefined ? { sourcePath: input.sourcePath } : {}),
         ...(input.sourceHash !== undefined ? { sourceHash: input.sourceHash } : {}),
-        ...(input.fileSize !== undefined ? { fileSize: input.fileSize } : {}),
+        ...(input.fileSize !== undefined ? { fileSize: input.fileSize } : prior?.fileSize !== undefined ? { fileSize: prior.fileSize } : {}),
+        ...((input.quotaUserId ?? prior?.quotaUserId) !== undefined ? { quotaUserId: input.quotaUserId ?? prior?.quotaUserId } : {}),
         ...(input.externalOriginal !== undefined ? { externalOriginal: input.externalOriginal } : {}),
         ...(input.acl !== undefined ? { acl: input.acl } : {}),
         ...(input.sharePointDriveId !== undefined ? { sharePointDriveId: input.sharePointDriveId } : {}),

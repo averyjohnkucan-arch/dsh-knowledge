@@ -375,7 +375,7 @@ async function route(
         return service.setManagedUser(userId, {
           ...(body.disabled !== undefined ? { disabled: body.disabled as boolean } : {}),
           ...(body.storageLimitBytes !== undefined ? { storageLimitBytes: body.storageLimitBytes as number | null } : {}),
-        })
+        }, user)
       }
     }
     if (segments[1] === 'auth-events' && segments.length === 2 && method === 'GET') {
@@ -1450,6 +1450,8 @@ const INTERNAL_DOC_RESPONSE_KEYS = new Set([
   'sharePointPath',
   'sharePointContentUpdatedAt',
   'graphPublicationPending',
+  'quotaUserId',
+  'quotaReservedBytes',
   'rawText',
 ])
 

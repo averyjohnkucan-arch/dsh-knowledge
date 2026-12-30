@@ -32,13 +32,26 @@ const researchRole = [
   'Greet people naturally and offer library search or Deep Research. For unrelated requests, including writing code, redirect to those services. You can look up technical documentation and calculate results from evidence.',
 ].join(' ')
 
-export function registerResearchMode(ctx: Context) {
+export interface ResearchModeOptions {
+  readonly bridge?: { readonly publicOrigin: string; readonly chatReaders: boolean }
+  readonly bridgeSurface?: boolean
+}
+
+export function registerResearchMode(ctx: Context, options?: ResearchModeOptions) {
   const researchOnly = process.env.DSH_KNOWLEDGE_RESEARCH_ONLY === '1'
+  const bridge = options?.bridge
   ctx.on('webserver/request', async (req, res, next) => {
     const path = req.url?.split('?')[0]
     if (req.method === 'GET' && path === '/api/knowledge/research-mode') {
-      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
-      res.end(JSON.stringify({ researchOnly, ...(splitChatReaderEnabled() ? { chatReaders: true } : {}) }))
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+      })
+      res.end(JSON.stringify({
+        researchOnly,
+        ...(bridge ? { bridge, chatReaders: bridge.chatReaders } : splitChatReaderEnabled() ? { chatReaders: true } : {}),
+      }))
       return
     }
     if (!researchOnly || !path || !/^\/api\/session\/upload(?:File(?:Binary)?|Image(?:Stream)?)$/.test(path)) return next()
@@ -46,7 +59,7 @@ export function registerResearchMode(ctx: Context) {
     res.end(JSON.stringify({ error: 'File uploads are disabled in research mode.' }))
   })
   if (!researchOnly) return
-  const readerTools = readerToolSet(true)
+  const readerTools = readerToolSet(!options?.bridgeSurface && !bridge)
   registerMath(ctx)
   ctx.systemPrompt.section({ name: 'knowledge:role', order: 5, text: researchRole, interpolate: false })
   ctx.on('agent/created', async ({ agent }) => {

@@ -363,6 +363,10 @@ export interface KnowledgeDocument {
   readonly embeddingProgress?: EmbeddingProgress
   readonly processing?: DocumentProcessingInfo
   readonly id: string
+  /** Authenticated account responsible for storage quota attribution. */
+  readonly quotaUserId?: string
+  /** Estimated bytes reserved while a queued upload is still parsing/embedding. */
+  readonly quotaReservedBytes?: number
   readonly baseId: string
   readonly title: string
   readonly sourceType: DocumentSourceType
