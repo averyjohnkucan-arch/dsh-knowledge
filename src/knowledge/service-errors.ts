@@ -48,7 +48,6 @@ export class InvalidRequestError extends Error {
     this.name = 'InvalidRequestError'
   }
 }
-
 export class ExportCancelledError extends Error {
   readonly status = 409
   readonly code = 'export_cancelled'

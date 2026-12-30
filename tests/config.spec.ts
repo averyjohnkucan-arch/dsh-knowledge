@@ -71,6 +71,9 @@ describe('resolveConfig', () => {
       localEmbeddingMainGpuMinFreeMiB: 2048,
       ovModelDir: '',
       ovPython: '',
+      researchPlacement: 'indexer',
+      researchDisconnectSeconds: 15,
+      collapseWorking: false,
     })
   })
   it('opts into a global vector index only on an explicit, valid setting', () => {

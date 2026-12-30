@@ -5,6 +5,11 @@ export class Capacity {
   constructor(readonly limit: number, private readonly maxQueue = Infinity,
     private readonly overflow = () => new Error('Too much work is queued')) {}
 
+  /** Whether a request of `cost` can be admitted immediately without queueing. */
+  hasCapacity(cost = 1): boolean {
+    return Number.isSafeInteger(cost) && cost >= 1 && cost <= this.limit
+      && this.waiting.length === 0 && this.used + cost <= this.limit
+  }
   async acquire(cost: number, signal?: AbortSignal): Promise<() => void> {
     signal?.throwIfAborted()
     if (!Number.isSafeInteger(cost) || cost < 1 || cost > this.limit) throw new Error('Request exceeds the available resource budget')

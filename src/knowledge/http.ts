@@ -84,7 +84,7 @@ async function handleRequest(service: KnowledgeService, req: IncomingMessage, re
     const body = method === 'GET' ? undefined : await readJson(req)
     // A completed POST body closes the request stream even on success.
     // Watch the response instead. Never cancel a write on client disconnect.
-    if ((method === 'POST' && segments[0] === 'search')
+    if ((method === 'POST' && (segments[0] === 'search' || segments[0] === 'chat-view'))
       || (method === 'GET' && segments[0] === 'documents' && segments.length === 3
         && (segments[2] === 'citation-view' || segments[2] === 'text-window' || segments[2] === 'page-image'))) {
       if (res.destroyed) return
@@ -252,9 +252,33 @@ async function route(
       if (body.vectorIndex !== undefined && body.vectorIndex !== 'exact' && body.vectorIndex !== 'int8' && body.vectorIndex !== 'compact') {
         throw new InvalidRequestError('vectorIndex must be exact, compact or int8')
       }
+      if (body.researchPlacement !== undefined && body.researchPlacement !== 'indexer' && body.researchPlacement !== 'harness') {
+        throw new InvalidRequestError('researchPlacement must be indexer or harness')
+      }
+      if (body.researchDisconnectSeconds !== undefined && (typeof body.researchDisconnectSeconds !== 'number'
+        || !Number.isInteger(body.researchDisconnectSeconds) || body.researchDisconnectSeconds < 0 || body.researchDisconnectSeconds > 300)) {
+        throw new InvalidRequestError('researchDisconnectSeconds must be an integer from 0 to 300')
+      }
+      if (body.collapseWorking !== undefined && typeof body.collapseWorking !== 'boolean') {
+        throw new InvalidRequestError('collapseWorking must be a boolean')
+      }
       return service.setConfig(body as ConfigOverrides)
     }
     return undefined
+  }
+
+  if (segments[0] === 'usage' && segments[1] === 'research' && segments.length === 2 && method === 'GET') {
+    const userId = query.get('userId')
+    const before = query.get('before') ?? undefined
+    if (!userId || userId.length > 512 || (before !== undefined && !/^[a-f0-9]{64}$/.test(before))) {
+      throw new InvalidRequestError('Provide a user ID and a valid research cursor.')
+    }
+    return service.researchJournal?.researchRuns(userId, before) ?? { items: [] }
+  }
+
+  if (segments[0] === 'chat-view' && segments.length === 1 && method === 'POST') {
+    await service.chatPresence.observe(body, null, searchSignal ?? new AbortController().signal)
+    return { ok: true }
   }
 
   if (segments[0] === 'processors' && segments[1] === 'check' && segments.length === 2 && method === 'POST') {

@@ -34,6 +34,8 @@ import { LexicalReader } from './lexical-reader.js'
 import { LexicalDispatch } from './lexical-dispatch.js'
 import { CitationWordStore } from './citation-word-store.js'
 import { WalCheckpoint } from './wal-checkpoint.js'
+import type { ResearchCall, ResearchJournal, ResearchJournalEntry, ResearchOutcome } from './research-journal.js'
+import { ResearchJournalStore } from './research-journal-store.js'
 
 export { searchTextOf } from './retrieval.js'
 
@@ -160,9 +162,10 @@ export function validateDocumentGeneration(doc: KnowledgeDocument, chunks: reado
 }
 
 /** The chunk store: bounded SQL reads, single-transaction writes. */
-export class ChunkDatabase implements RetrievalLane {
+export class ChunkDatabase implements RetrievalLane, ResearchJournal {
   private readonly path: string
   private readonly db: DatabaseSync
+  private readonly research: ResearchJournalStore
   private readonly vectorScan: VectorScan
   private readonly reader: LexicalReader
   private readonly dispatch: LexicalDispatch
@@ -244,10 +247,39 @@ export class ChunkDatabase implements RetrievalLane {
     this.migrateEvidenceColumns()
     this.migrateFromBundleLayout()
     this.citationWords = new CitationWordStore(this.db)
+    this.research = new ResearchJournalStore(this.db)
     this.reader = new LexicalReader(this.db)
     this.dispatch = new LexicalDispatch(this.db, this.reader, workerUrl)
     if (path && path !== ':memory:') this.backgroundCheckpoint = new WalCheckpoint(path)
   }
+
+  recordResearch(runId: string, userId: string | null, at: number): void {
+    this.research.recordResearch(runId, userId, at)
+  }
+
+  researchJob(id: string) { return this.research.researchJob(id) }
+
+  researchByStop(digest: string) { return this.research.researchByStop(digest) }
+
+  bindResearchStop(id: string, digest: string) { this.research.bindResearchStop(id, digest) }
+
+  admitResearchJob(job: Pick<ResearchJournalEntry, 'id' | 'owner' | 'fingerprint' | 'deadline' | 'stopDigest'>, payload: string, now: number, decision: 'confirm' | 'decline'): boolean {
+    return this.research.admitResearchJob(job, payload, now, decision)
+  }
+
+  researchTotals() { return this.research.researchTotals() }
+
+  researchRuns(userId: string, before?: string) { return this.research.researchRuns(userId, before) }
+
+  recordResearchCall(id: string, call: ResearchCall) { this.research.recordResearchCall(id, call) }
+
+  saveResearchJob(id: string, payload: string, now: number, finish?: ResearchOutcome, reservedSteps?: number): boolean {
+    return this.research.saveResearchJob(id, payload, now, finish, reservedSteps)
+  }
+
+  pruneResearchJobs(now: number) { this.research.pruneResearchJobs(now) }
+
+  researchUsage() { return this.research.researchUsage() }
 
   private migrateEvidenceColumns(): void {
     const columns = this.db.prepare('PRAGMA table_info(chunk)').all() as Array<{ name: string }>
