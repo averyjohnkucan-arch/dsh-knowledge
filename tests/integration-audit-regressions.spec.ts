@@ -4646,3 +4646,136 @@ describe('Audit #17A regressions: fail-closed TCP-RST/HTTP1.0/bridge-viewer fenc
     expect(service.getConfig().notificationWebhookUrl).toBe('https://hooks.example.com/global-secret-17a')
   })
 })
+
+describe('Audit #18A regressions: SharePoint status/base redaction & processing lane reason redaction (#1-#2)', () => {
+  it('redacts SharePoint delegated and lastSync.error on both GET /bases and GET /bases/:id/sharepoint/status for non-admin users while preserving them for admins (#1)', async () => {
+    const { service, call, login } = await startAdFixture()
+    const base = await service.createBase({ name: 'SpRedact18A', config: { shared: true } })
+    const rawStore = (service as unknown as { store: { putBase: (b: unknown) => Promise<void> } }).store
+    await rawStore.putBase({
+      ...base,
+      config: {
+        shared: true,
+        sharepoint: {
+          target: 'https://contoso.sharepoint.com/sites/eng',
+          driveId: 'drv-18a',
+          deltaToken: 'tok-secret-18a',
+          delegated: 'delegated-fingerprint-18a',
+          lastSync: {
+            startedAt: 1000,
+            finishedAt: 2000,
+            status: 'failed',
+            created: 0,
+            updated: 0,
+            unchanged: 0,
+            deleted: 0,
+            failed: 1,
+            error: 'Graph token error at /srv/secret/graph.json',
+          },
+        },
+      },
+    })
+
+    const alice = await login('alice', 'alice-password')
+    const bob = await login('bob', 'bob-password')
+    const oneDriveSpy = vi.spyOn(service.oneDrive, 'allowsBase').mockReturnValue(true)
+
+    try {
+      // Non-admin GET /bases strips delegated and lastSync.error:
+      const aliceBases = await call<Array<{ id: string; config?: { sharepoint?: Record<string, unknown> } }>>(
+        'GET', '/bases', { cookie: alice.cookie },
+      )
+      expect(aliceBases.status).toBe(200)
+      const aliceSp = aliceBases.data?.value?.find(b => b.id === base.id)?.config?.sharepoint
+      expect(aliceSp).toBeDefined()
+      expect(aliceSp?.delegated).toBeUndefined()
+      expect(aliceSp?.deltaToken).toBeUndefined()
+      expect((aliceSp?.lastSync as Record<string, unknown> | undefined)?.status).toBe('failed')
+      expect((aliceSp?.lastSync as Record<string, unknown> | undefined)?.error).toBeUndefined()
+      expect(aliceBases.text).not.toContain('delegated-fingerprint-18a')
+      expect(aliceBases.text).not.toContain('/srv/secret/graph.json')
+
+      // Non-admin GET /bases/:id/sharepoint/status strips delegated, source.lastSync.error, and top-level lastSync.error:
+      const aliceStatus = await call<{
+        source?: Record<string, unknown>
+        lastSync?: Record<string, unknown>
+      }>('GET', `/bases/${base.id}/sharepoint/status`, { cookie: alice.cookie })
+      expect(aliceStatus.status).toBe(200)
+      expect(aliceStatus.data?.value?.source?.delegated).toBeUndefined()
+      expect(aliceStatus.data?.value?.source?.deltaToken).toBeUndefined()
+      expect((aliceStatus.data?.value?.source?.lastSync as Record<string, unknown> | undefined)?.error).toBeUndefined()
+      expect(aliceStatus.data?.value?.lastSync?.status).toBe('failed')
+      expect(aliceStatus.data?.value?.lastSync?.error).toBeUndefined()
+      expect(aliceStatus.text).not.toContain('delegated-fingerprint-18a')
+      expect(aliceStatus.text).not.toContain('/srv/secret/graph.json')
+
+      // Admin still sees full SharePoint status including delegated and lastSync.error:
+      const bobStatus = await call<{
+        source?: Record<string, unknown>
+        lastSync?: Record<string, unknown>
+      }>('GET', `/bases/${base.id}/sharepoint/status`, { cookie: bob.cookie })
+      expect(bobStatus.status).toBe(200)
+      expect(bobStatus.data?.value?.source?.delegated).toBe('delegated-fingerprint-18a')
+      expect(bobStatus.data?.value?.lastSync?.error).toBe('Graph token error at /srv/secret/graph.json')
+    } finally {
+      oneDriveSpy.mockRestore()
+    }
+  })
+
+  it('redacts embedding lane reason on GET /processing and GET /pipeline for non-admin users while preserving it for admins (#2)', async () => {
+    const { service, call, login } = await startAdFixture()
+    const base = await service.createBase({ name: 'ProcRedact18A', config: { shared: true } })
+    const alice = await login('alice', 'alice-password')
+    const bob = await login('bob', 'bob-password')
+
+    const embSpy = vi.spyOn(service, 'embeddingStatus').mockReturnValue({
+      configured: true,
+      lanes: [
+        {
+          device: 'cpu',
+          backend: 'onnx',
+          enabled: true,
+          completed: 3,
+          pending: 0,
+          qualified: false,
+          blockedReason: 'Failed to load /opt/private/models/bge.onnx',
+          lastError: 'ENOENT /opt/private/models/bge.onnx',
+        },
+      ],
+    } as never)
+
+    try {
+      const aliceProc = await call<{ embedding?: { lanes?: Array<Record<string, unknown>> } }>(
+        'GET', '/processing', { cookie: alice.cookie },
+      )
+      expect(aliceProc.status).toBe(200)
+      expect(aliceProc.data?.value?.embedding?.lanes?.[0]?.device).toBe('cpu')
+      expect(aliceProc.data?.value?.embedding?.lanes?.[0]?.paused).toBe(true)
+      expect(aliceProc.data?.value?.embedding?.lanes?.[0]?.reason).toBeUndefined()
+      expect(aliceProc.text).not.toContain('/opt/private/models/bge.onnx')
+
+      const alicePipe = await call<{ processing?: { embedding?: { lanes?: Array<Record<string, unknown>> } } }>(
+        'GET', `/pipeline?baseId=${base.id}`, { cookie: alice.cookie },
+      )
+      expect(alicePipe.status).toBe(200)
+      expect(alicePipe.data?.value?.processing?.embedding?.lanes?.[0]?.device).toBe('cpu')
+      expect(alicePipe.data?.value?.processing?.embedding?.lanes?.[0]?.reason).toBeUndefined()
+      expect(alicePipe.text).not.toContain('/opt/private/models/bge.onnx')
+
+      // Admin still sees lane reason on both /processing and /pipeline:
+      const bobProc = await call<{ embedding?: { lanes?: Array<Record<string, unknown>> } }>(
+        'GET', '/processing', { cookie: bob.cookie },
+      )
+      expect(bobProc.status).toBe(200)
+      expect(bobProc.data?.value?.embedding?.lanes?.[0]?.reason).toBe('Failed to load /opt/private/models/bge.onnx')
+
+      const bobPipe = await call<{ processing?: { embedding?: { lanes?: Array<Record<string, unknown>> } } }>(
+        'GET', `/pipeline?baseId=${base.id}`, { cookie: bob.cookie },
+      )
+      expect(bobPipe.status).toBe(200)
+      expect(bobPipe.data?.value?.processing?.embedding?.lanes?.[0]?.reason).toBe('Failed to load /opt/private/models/bge.onnx')
+    } finally {
+      embSpy.mockRestore()
+    }
+  })
+})

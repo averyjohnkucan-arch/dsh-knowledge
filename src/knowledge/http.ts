@@ -55,7 +55,10 @@ import type {
   EmbeddingProvider,
   ImportUrlRequest,
   KnowledgeConfig,
+  ProcessingStatus,
   SearchRequest,
+  SharePointSource,
+  SharePointSyncRun,
   UpdateBaseRequest,
 } from './types.js'
 
@@ -554,7 +557,12 @@ async function route(
 
   // /local-model-status?model=...
   if (segments[0] === 'local-model-status' && method === 'GET') {
-    return service.getLocalModelStatus(query.get('model') ?? undefined)
+    const status = await service.getLocalModelStatus(query.get('model') ?? undefined)
+    if (authMode !== 'none' && user?.permissions.includes('settings') !== true
+      && (status.status === 'error' || status.runtimeState === 'error')) {
+      return { ...status, message: '' }
+    }
+    return status
   }
 
   // /probe-embedding-dimensions — embed one probe text and return the vector
@@ -674,7 +682,9 @@ async function route(
 
   // /processing (status, pause, resume)
   if (segments[0] === 'processing') {
-    if (segments.length === 1 && method === 'GET') return service.processingStatus()
+    if (segments.length === 1 && method === 'GET') {
+      return redactProcessingStatusForUser(service.processingStatus(), user, authMode)
+    }
     if (segments.length === 2 && segments[1] === 'pause' && method === 'POST') return service.pauseAllProcessing()
     if (segments.length === 2 && segments[1] === 'resume' && method === 'POST') return service.resumeAllProcessing()
     return undefined
@@ -691,6 +701,7 @@ async function route(
     if (authMode === 'none') return snapshot
     const isAdmin = user?.permissions.includes('settings') === true
     const hasSync = user?.permissions.includes('sync') === true
+    const processing = redactProcessingStatusForUser(snapshot.processing, user, authMode)
     let active = snapshot.active
     if (active.length > 0 && service.filterDocumentIds) {
       const allowed = await service.filterDocumentIds(user, active.map(item => item.documentId), searchSignal)
@@ -699,7 +710,7 @@ async function route(
     const fullAccess = isAdmin && (service.hasFullBaseAccess ? await service.hasFullBaseAccess(user, baseId, searchSignal) : true)
     const baseCanRepair = (snapshot.embedding as { canRepair?: boolean }).canRepair ?? true
     const embedding = { ...snapshot.embedding, canRepair: Boolean(baseCanRepair && hasSync) }
-    if (fullAccess) return { ...snapshot, embedding, active }
+    if (fullAccess) return { ...snapshot, processing, embedding, active }
     const redactSyncImport = <T extends { current: string; errors: unknown[]; warnings?: unknown }>(job: T | null) => {
       if (job === null) return null
       const { warnings: _w, ...rest } = job
@@ -713,6 +724,7 @@ async function route(
     if (isAdmin) {
       return {
         ...snapshot,
+        processing,
         import: snapshot.import,
         reindex: redactPrivateJob(snapshot.reindex, hasSync),
         embedding,
@@ -722,6 +734,7 @@ async function route(
     if (hasSync) {
       return {
         ...snapshot,
+        processing,
         import: redactSyncImport(snapshot.import),
         reindex: redactPrivateJob(snapshot.reindex, true),
         embedding,
@@ -730,6 +743,7 @@ async function route(
     }
     return {
       ...snapshot,
+      processing,
       import: redactPrivateJob(snapshot.import, false),
       reindex: redactPrivateJob(snapshot.reindex, false),
       embedding,
@@ -846,9 +860,13 @@ async function route(
       }
       if (segments[3] === 'status' && method === 'GET') {
         const status = service.sharePointStatus(baseId)
-        if (authMode !== 'none' && !user?.permissions.includes('settings') && status.source) {
-          const { deltaToken: _dt, deltaLink: _dl, continuation: _c, reconciliation: _r, ...safeSource } = status.source
-          return { ...status, source: safeSource }
+        if (authMode !== 'none' && user?.permissions.includes('settings') !== true) {
+          const safeLastSync = redactSharePointSyncRun(status.lastSync)
+          return {
+            ...status,
+            ...(status.source !== undefined ? { source: redactSharePointSourceForUser(status.source) } : {}),
+            ...(safeLastSync !== undefined ? { lastSync: safeLastSync } : {}),
+          }
         }
         return status
       }
@@ -1425,18 +1443,49 @@ function redactBasesForUser(bases: BaseSummary[], user: SessionUser | undefined)
       cfg.smb = safeSmb
     }
     if (base.config.sharepoint) {
-      const {
-        deltaToken: _dt,
-        deltaLink: _dl,
-        continuation: _c,
-        reconciliation: _r,
-        delegated: _del,
-        ...safeSp
-      } = base.config.sharepoint
-      cfg.sharepoint = safeSp
+      cfg.sharepoint = redactSharePointSourceForUser(base.config.sharepoint)
     }
     return { ...base, ...(sourceInfo ? { sourceInfo } : {}), config: cfg as BaseConfig }
   })
+}
+
+function redactSharePointSyncRun(run: SharePointSyncRun | undefined): SharePointSyncRun | undefined {
+  if (!run) return undefined
+  const { error: _err, ...safeRun } = run
+  return safeRun
+}
+
+function redactSharePointSourceForUser(source: SharePointSource): SharePointSource {
+  const {
+    deltaToken: _dt,
+    deltaLink: _dl,
+    continuation: _c,
+    reconciliation: _r,
+    delegated: _del,
+    lastSync,
+    ...safeSp
+  } = source
+  const safeLastSync = redactSharePointSyncRun(lastSync)
+  return {
+    ...safeSp,
+    ...(safeLastSync !== undefined ? { lastSync: safeLastSync } : {}),
+  }
+}
+
+function redactProcessingStatusForUser(
+  status: ProcessingStatus,
+  user: SessionUser | undefined,
+  authMode: AuthMode,
+): ProcessingStatus {
+  if (authMode === 'none' || user?.permissions.includes('settings') === true) return status
+  if (!status.embedding?.lanes) return status
+  return {
+    ...status,
+    embedding: {
+      ...status.embedding,
+      lanes: status.embedding.lanes.map(({ reason: _r, ...publicLane }) => publicLane),
+    },
+  }
 }
 
 /** Validate a caller-supplied model endpoint against SSRF before invoking it.
