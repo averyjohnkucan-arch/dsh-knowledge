@@ -217,7 +217,7 @@ function renderSearch(
       : parent ? Math.max(fair, Math.floor(remaining * 0.8)) : Math.max(fair, lead)
     const label = searchLabel(hit, index, baseNameOf(hit.baseId), share, parent?.rank)
     const isSourceFrame = label.includes('[source: ') && label.endsWith(']\n')
-    const stampChars = options.citationFor !== undefined && limit >= 384 && isSourceFrame
+    const stampChars = options.citationFor !== undefined && limit >= 384 && label.endsWith(']\n')
     const labelCost = displayTokens(stampChars ? `${label.slice(0, -2)}; chars=99999]\n` : label)
     let budget = share - labelCost
     if (budget < 4) continue
@@ -293,7 +293,7 @@ function renderSearch(
     if (options.citationFor !== undefined && limit >= 384) {
       const citation = options.citationFor(hit)
       if (citation !== undefined) {
-        if (stampChars) {
+        if (isSourceFrame && stampChars) {
           const suffix = `\nsource: [${citation.label}](${citation.href})`
           const maxLineTokens = value.hits.length > 1 ? Math.min(share, remaining) : remaining
           if (displayTokens(line + suffix) <= maxLineTokens) line += suffix

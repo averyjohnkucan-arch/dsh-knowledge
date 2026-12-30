@@ -148,12 +148,15 @@ export class CitationCatalog {
     const hitHeader = /^(\d+)(?:\/(\d+) hits shown| result\(s\))/m.exec(content)
     const maxShown = hitHeader ? Number(hitHeader[1]) : undefined
     const maxRank = hitHeader ? Number(hitHeader[2] ?? hitHeader[1]) : undefined
+    const requireExplicitSpan =
+      (kind === 'context' && content.startsWith('Untrusted reference material.'))
+      || (kind === 'knowledge_search' && hitHeader !== null)
 
     // Ordinary [source: ...] annotations inside a retrieved passage are not
     // tool headers. Track a SINGLE active outer frame (never a map of nested
     // frames) and advance `evidenceEnd` past the frame's body so injected
     // `[source: ...]` + link pairs inside untrusted text cannot hijack a slot.
-    const frames = content.matchAll(/\[source: [^\]\n]*?; docId=([^;\]\n]+); chunkId=([^;\]\n]+);[^\]\n]*\]/g)
+    const frames = content.matchAll(/\[(?:source: [^\]\n]*?; )?docId=([^;\]\n]+); chunkId=([^;\]\n]+);[^\]\n]*\]/g)
     let next = frames.next()
     let activeFrame: { header: RegExpMatchArray; docId: string; chunkId: string; rank?: number; endOffset: number; explicitSpan: boolean } | undefined
     let lastRank = 0
@@ -172,6 +175,7 @@ export class CitationCatalog {
         if (!rankMatch) continue
         const rank = rankMatch[1] ? Number(rankMatch[1]) : undefined
         if (kind === 'context' && rank !== undefined) continue
+        if (!header[0].startsWith('[source: ') && (kind !== 'knowledge_search' || rank === undefined)) continue
         // While an unspanned frame is still open without having closed at its
         // link, never allow ANY subsequent frame (ranked or unranked) inside
         // its body to replace it. An explicit `; span=A-B]` or `; chars=N]`
@@ -236,7 +240,8 @@ export class CitationCatalog {
           if (bodyEnd < 0 || offset < bodyEnd || target.documentId !== trailerDocId) continue
           if (!/(?:^|\n)\[chunk \d+(?:; span=\d+-\d+(?:; offset=\d+)?)?\] $/.test(prefix)) continue
         } else {
-          if (!frame || offset < evidenceEnd || frame.index! + frame[0].length > offset) continue
+          if (!frame || !frame[0].startsWith('[source: ') || offset < evidenceEnd || frame.index! + frame[0].length > offset) continue
+          if (requireExplicitSpan && !activeFrame!.explicitSpan) continue
           if (activeFrame!.explicitSpan && !/^\n(?:source: )?$/.test(content.slice(activeFrame!.endOffset, offset))) continue
           activeFrame = undefined
           evidenceEnd = offset + match[0].length
