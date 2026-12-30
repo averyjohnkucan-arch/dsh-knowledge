@@ -145,25 +145,45 @@ export class CitationCatalog {
     }))
 
     // Search results may announce a bounded hit count (`N/M hits shown` or `N result(s)`).
-    // Scan only leading header lines before the first hit body so untrusted
-    // document text (e.g. inside `measuredPassages()`) can never forge a header.
+    // Scan only leading header lines before the first hit body (skipping only
+    // known retrieval/rerank warning lines) so untrusted document text or
+    // 0-hit queries can never forge a header.
     let hitHeader: RegExpExecArray | null = null
+    let hitHeaderEnd = -1
     {
       let pos = 0
       for (let lineNo = 0; lineNo < 3 && pos < content.length; lineNo++) {
         const nl = content.indexOf('\n', pos)
-        const line = content.slice(pos, nl >= 0 ? nl : content.length)
-        if (line.startsWith('[') || /^\d+ docId=/.test(line)) break
+        const end = nl >= 0 ? nl : content.length
+        const line = content.slice(pos, end)
         const match = /^(\d+)(?:\/(\d+) hits shown| result\(s\))/.exec(line)
         if (match) {
           hitHeader = match
+          hitHeaderEnd = end
           break
         }
+        if (!/^(?:Retrieval incomplete \(|Rerank (?:degraded|skipped)\b)/.test(line)) break
         if (nl < 0) break
         pos = nl + 1
       }
     }
     if (kind === 'knowledge_search' && !linksOnly && !hitHeader && !content.startsWith('[source: ')) return
+
+    let searchSpanMode: 'span' | 'chars' | undefined
+    if (kind === 'knowledge_search' && !linksOnly && hitHeader !== null) {
+      const nextLineStart = hitHeaderEnd >= 0 && hitHeaderEnd < content.length ? hitHeaderEnd + 1 : -1
+      const nextLineEnd = nextLineStart >= 0 ? content.indexOf('\n', nextLineStart) : -1
+      const nextLine = nextLineStart >= 0
+        ? content.slice(nextLineStart, nextLineEnd >= 0 ? nextLineEnd : content.length)
+        : ''
+      if (nextLine === 'Cite each passage with its supplied link.') {
+        searchSpanMode = 'span'
+      } else if (content.endsWith(' Use the supplied source link when available. Otherwise cite the source label.]')) {
+        searchSpanMode = 'chars'
+      } else {
+        return
+      }
+    }
 
     const isAutoRetrieveContext = kind === 'context' && content.startsWith('Untrusted reference material.')
     if (isAutoRetrieveContext) {
@@ -200,7 +220,8 @@ export class CitationCatalog {
         if (!rankMatch) continue
         const rank = rankMatch[1] ? Number(rankMatch[1]) : undefined
         if (kind === 'context' && rank !== undefined) continue
-        if (!header[0].startsWith('[source: ') && (kind !== 'knowledge_search' || (!hitHeader) || (rank === undefined && beforeFrame !== ''))) continue
+        if (kind === 'knowledge_search' && hitHeader !== null && rank === undefined) continue
+        if (!header[0].startsWith('[source: ') && (kind !== 'knowledge_search' || !hitHeader)) continue
         // While an unspanned frame is still open without having closed at its
         // link, never allow ANY subsequent frame (ranked or unranked) inside
         // its body to replace it. An explicit `; span=A-B]` or `; chars=N]`
@@ -219,8 +240,10 @@ export class CitationCatalog {
         }
         const docId = header[1]!
         const chunkId = header[2]!
-        const span = /; span=(\d{1,9})-(\d{1,9})\]$/.exec(header[0])
-        const chars = !span && !isAutoRetrieveContext ? /; chars=(\d{1,9})\]$/.exec(header[0]) : null
+        const allowSpan = searchSpanMode !== 'chars'
+        const allowChars = !isAutoRetrieveContext && searchSpanMode !== 'span'
+        const span = allowSpan ? /; span=(\d{1,9})-(\d{1,9})\]$/.exec(header[0]) : null
+        const chars = !span && allowChars ? /; chars=(\d{1,9})\]$/.exec(header[0]) : null
         const start = headerIndex + header[0].length + 1
         const stop = span
           ? start + Number(span[2]) - Number(span[1])

@@ -155,9 +155,10 @@ function renderSearch(
   const warning = (unavailable.length ? `Retrieval incomplete (${unavailable.join(', ')} unavailable).\n` : '')
     + (rerankWarning ? fitPrefixToTokens(safeLabelValue(rerankWarning), limit < 512 ? 12 : 48) + '\n' : '')
   if (!value.hits.length) {
+    const safeQuery = value.query.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ')
     const message = value.evidenceStatus === 'insufficient'
       ? 'Insufficient evidence in the selected sources. Try a different query or report the gap.'
-      : `no matches for "${value.query}"`
+      : `no matches for "${safeQuery}"`
     return ensureWellFormed(fitPrefixToTokens(warning + message, limit))
   }
 
@@ -356,7 +357,8 @@ function searchLabel(hit: SearchHit, index: number, baseName: string | undefined
   const label = `${rank} [source: ${base}; ${ref}; title=${name}${heading}]\n`
   if (displayTokens(label) <= share * 0.55) return label
   const compact = `${rank} [${ref}; ${name}]\n`
-  return displayTokens(compact) <= share - 16 ? compact : `${parent ? rank : '\n'}[${ref}]\n`
+  const short = parent ? rank : `\n[${index + 1}]`
+  return displayTokens(compact) <= share - 16 ? compact : `${short} [${ref}]\n`
 }
 
 function evidenceText(hit: SearchHit): string {
@@ -769,6 +771,7 @@ export function safeLabelValue(value: string): string {
     .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ')
     .replace(/\[/g, '(')
     .replace(/\]/g, ')')
+    .replace(/;/g, ',')
     .replace(/\s{2,}/g, ' ')
     .trim()
   return normalized.length > LABEL_VALUE_LIMIT ? `${normalized.slice(0, snapSliceEnd(normalized, LABEL_VALUE_LIMIT - 3))}...` : normalized
