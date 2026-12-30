@@ -9,6 +9,11 @@
  * being consumed as metadata, so a source file cannot spoof citation pages or
  * hide text from its own index.
  *
+ * Tokens do not expire mid-processing on a wall-clock timeout: long-running
+ * OCR jobs (e.g. >10 minutes on CPU) keep their token valid until explicitly
+ * released or displaced past the bounded LRU cap, preventing raw markers from
+ * leaking into indexed chunks.
+ *
  * `N` is a one-based document page number. `pageIndex` in parsed blocks and
  * source spans is zero-based, so page 2 becomes index 1.
  * @module dsh-knowledge/knowledge/page-markers
@@ -21,20 +26,24 @@ export interface MarkedPage {
   readonly text: string
 }
 
+/** Upper bound on retained live tokens to prevent unbounded memory growth. */
 export const MAX_LIVE_TOKENS = 4096
 const liveTokens = new Set<string>()
 
 function touchToken(token: string): void {
+  if (!liveTokens.has(token)) return
   liveTokens.delete(token)
   liveTokens.add(token)
 }
 
 function isLiveToken(token: string, expectedToken?: string): boolean {
   if (expectedToken !== undefined && token !== expectedToken) return false
-  return liveTokens.has(token)
+  if (!liveTokens.has(token)) return false
+  touchToken(token)
+  return true
 }
 
-/** Register a marker token for one parse result using bounded LRU retention. */
+/** Register a marker token for one OCR or PDF parse result using bounded LRU retention. */
 export function createPageToken(): string {
   const token = randomUUID()
   while (liveTokens.size >= MAX_LIVE_TOKENS) {
@@ -46,7 +55,14 @@ export function createPageToken(): string {
   return token
 }
 
-/** Release a parse token once its marked pages have been consumed. */
+/** Refresh a live token's recency position during long-running multi-page work. */
+export function refreshPageToken(token: string): boolean {
+  if (!liveTokens.has(token)) return false
+  touchToken(token)
+  return true
+}
+
+/** Release a marker token once its marked pages have been consumed. */
 export function releasePageToken(token: string): void {
   liveTokens.delete(token)
 }
