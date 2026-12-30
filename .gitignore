@@ -19,3 +19,7 @@ scripts/eval-*.json
 docs/issues/
 deploy/dist/
 deploy/state/
+
+# Python runtime caches
+__pycache__/
+*.py[cod]
