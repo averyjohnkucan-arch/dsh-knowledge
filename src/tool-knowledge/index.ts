@@ -17,6 +17,7 @@ import { registerSearchTool } from './search-tool.js'
 import { registerLibraryTools } from './library-tools.js'
 import { registerDocumentTools } from './document-tools.js'
 import { registerPruneTool } from './prune-tool.js'
+import { registerIndexHost } from './index-host.js'
 
 export { knowledgeDestructiveApprovalReason } from './tool-access.js'
 export type { AnswerCheck, AnswerDecision, AnswerPrompt, GroundedAnswer } from './answer-check.js'
@@ -26,6 +27,8 @@ export {
   clipAroundQuery, clipRange, cropAroundRange, portableEvidence, renderKnowledgeDocumentPage, renderKnowledgeEvidence,
   renderKnowledgeReadResult, renderKnowledgeSearchResult, searchDiagnostics, SEARCH_RENDER_MAX_TOKENS,
 } from './render.js'
+export { channel, exchange, MAX_INDEX_EVENTS, privatePath, serveIndex, type Channel, type IndexEndpoint } from './index-channel.js'
+export { indexHandler, registerIndexHost } from './index-host.js'
 
 /** Services required before the tools can register. */
 export const inject = ['knowledge', 'tools', 'systemPrompt']
@@ -41,4 +44,5 @@ export function apply(ctx: Context): void {
   registerDocumentTools(ctx)
   registerPruneTool(ctx)
   registerAutoRetrieve(ctx)
+  registerIndexHost(ctx)
 }
